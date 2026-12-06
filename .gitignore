@@ -1,0 +1,35 @@
+# Build artifacts
+dist/
+build/
+*.exe
+*.zip
+*.toc
+*.pkg
+*.pyz
+*.pyc
+__pycache__/
+
+# Local data / secrets
+storage/
+backup/
+secret.key
+settings.json
+*.log
+startup.log
+error.log
+
+# Update packages (binary artifacts)
+update/
+updates/
+
+# Tools (large binary)
+tools/
+
+# Freebuff local metadata
+.freebuff/project-id
+.freebuff/.gitignore
+
+# OS
+.DS_Store
+Thumbs.db
+.settings_backup.json
