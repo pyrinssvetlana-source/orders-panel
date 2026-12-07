@@ -40,6 +40,9 @@ goto afterbuild
 :afterbuild
 if errorlevel 1 goto buildfail
 copy /Y config.txt dist\config.txt >nul
+copy /Y icon.ico dist\icon.ico >nul
+copy /Y icon-192.png dist\icon-192.png >nul
+copy /Y icon-512.png dist\icon-512.png >nul
 echo.
 if "%HASWEBVIEW%"=="1" (echo Готово: dist\OrdersPanel.exe - отдельное окно.) else (echo Готово: dist\OrdersPanel.exe - откроется в браузере. Окно консоли не закрывайте.)
 pause
