@@ -5232,7 +5232,7 @@ def intake_create(name, contact, title, desc="", deadline="", source="Заявк
     if c: cid = c["id"]
     else:
         cur = db().execute("INSERT INTO clients(name,phone,notes,regular,created) VALUES(?,?,?,0,?)",
-                           (name, contact, "Заявка", now()))
+                           (name, contact, "Заявка", iso_now()))
         cid = cur.lastrowid
     full = desc + (f"\n\nКонтакт: {contact}" if contact else "")
     cur = db().execute("INSERT INTO orders(title,client,client_id,description,deadline,status,source,folder,created,created_iso,updated_at) "
@@ -5507,14 +5507,13 @@ def documents_page():
     return render("documents", docs_html=body)
 
 # --- поиск (FTS5 с запасным LIKE) ---
-_FTS_OK = None
 def fts_ok():
-    global _FTS_OK
-    if _FTS_OK is None:
-        try:
-            db().execute("SELECT rowid FROM orders_fts LIMIT 1").fetchall(); _FTS_OK = True
-        except sqlite3.Error: _FTS_OK = False
-    return _FTS_OK
+    """Есть ли FTS5-таблица orders_fts (в редких сборках SQLite её нет)."""
+    try:
+        db().execute("SELECT rowid FROM orders_fts LIMIT 1").fetchall()
+        return True
+    except sqlite3.Error:
+        return False
 
 def search_index_order(o):
     if not fts_ok(): return
@@ -5542,17 +5541,18 @@ def search_rows(q, limit=40):
     mgr = can_view_all()
     if fts_ok():
         words = re.findall(r"[\w\-]+", q, re.UNICODE)[:6]
-        match = " ".join(w + "*" for w in words)
-        try:
-            sql = ("SELECT o.* FROM orders_fts f JOIN orders o ON o.id=f.rowid "
-                   "WHERE orders_fts MATCH ? AND o.archived=0" + ("" if mgr else " AND o.assignee_id=?") +
-                   " ORDER BY rank LIMIT ?")
-            args = [match] + ([] if mgr else [g.user["id"]]) + [limit]
-            for o in db().execute(sql, args).fetchall():
-                items.append({"label": f"№{o['id']} {o['title']}", "hint": "заказ · " + (o["client"] or ""),
-                              "url": url_for("order", oid=o["id"])})
-        except sqlite3.Error:
-            pass
+        if words:
+            match = " ".join(w + "*" for w in words)
+            try:
+                sql = ("SELECT o.* FROM orders_fts f JOIN orders o ON o.id=f.rowid "
+                       "WHERE orders_fts MATCH ? AND o.archived=0" + ("" if mgr else " AND o.assignee_id=?") +
+                       " ORDER BY rank LIMIT ?")
+                args = [match] + ([] if mgr else [g.user["id"]]) + [limit]
+                for o in db().execute(sql, args).fetchall():
+                    items.append({"label": f"№{o['id']} {o['title']}", "hint": "заказ · " + (o["client"] or ""),
+                                  "url": url_for("order", oid=o["id"])})
+            except sqlite3.Error:
+                pass
     if not items:
         like = f"%{q}%"
         sql = "SELECT * FROM orders WHERE archived=0 AND (title LIKE ? OR description LIKE ? OR client LIKE ?)"
@@ -5810,7 +5810,12 @@ def auto_notify_order(o, old, new):
     cl = get_client(o["client_id"]) if o["client_id"] else None
     if not cl or not (cl["email"] or "").strip(): return
     tpl = message_templates(o)
-    text = tpl.get("approve") if new == "На проверке" else tpl.get("ready") if new == "Выполнен" else ""
+    if new == "На проверке":
+        text = tpl.get("approve") or ""
+    elif new == "Выполнен":
+        text = tpl.get("ready") or ""
+    else:
+        text = ""
     if not text:
         text = f"Здравствуйте! Статус заказа №{o['id']} «{o['title']}»: {new}."
     try: client_notify(o, "auto:" + new, text, "email")
@@ -5862,8 +5867,8 @@ def telegram_command(msg):
             db().execute("UPDATE tasks SET status='Выполнена', updated=? WHERE id=?", (iso_now(), tid)); db().commit()
             audit("task_status", "task", tid, t["status"], "Выполнена", note="Telegram")
             telegram_send(chat, f"✔ Задача #{tid} «{t['title']}» выполнена.")
-    elif cmd == "/status" and len(parts) > 2 and parts[1].isdigit():
-        oid = int(parts[1]); status = " ".join(parts[2:]).strip()
+    elif cmd == "/status" and len(parts) > 2 and parts[1].lstrip("#").isdigit():
+        oid = int(parts[1].lstrip("#")); status = " ".join(parts[2:]).strip()
         o = db().execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
         if not o: telegram_send(chat, f"Заказ №{oid} не найден.")
         elif status not in STATUSES: telegram_send(chat, "Статусы: " + ", ".join(STATUSES))
