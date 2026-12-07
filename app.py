@@ -105,7 +105,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.6.2"
+APP_VERSION = "3.7.0"
 SOON_ARCHIVE_DAYS = 7                                # за сколько дней показывать «Скоро в архив»
 
 app = Flask(__name__)
@@ -514,9 +514,9 @@ def dashboard():
     html = """<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Дашборд</title>
 <style>body{font-family:system-ui,sans-serif;max-width:900px;margin:24px auto;padding:0 16px}
 h1{font-size:22px} .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:16px 0}
-.card{background:#f7f7f7;border-radius:10px;padding:14px} .card b{font-size:24px;display:block}
-.bar{height:14px;background:#1f6f5c;border-radius:4px;margin:2px 0} .row{display:flex;align-items:center;gap:8px}
-.mute{color:#666;font-size:12px}</style></head><body>
+.card{background:#f4f6f8;border-radius:10px;padding:14px} .card b{font-size:24px;display:block}
+.bar{height:14px;background:#0f766e;border-radius:4px;margin:2px 0} .row{display:flex;align-items:center;gap:8px}
+.mute{color:#64748b;font-size:12px}</style></head><body>
 <a href="{{ url_for('index') }}">← К заказам</a> · <a href="/reports">Отчёты</a> · <a href="/calendar">Календарь</a><h1>Дашборд</h1>
 <div class="grid">
 {% for s,c in status_counts.items() %}<div class="card"><span class="mute">{{ s }}</span><b>{{ c }}</b></div>{% endfor %}
@@ -591,22 +591,22 @@ def client_view(token):
     html = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Заказ №{{ o.id }}</title>
 <style>
-body{font-family:system-ui,'Segoe UI',sans-serif;max-width:760px;margin:24px auto;padding:0 16px;color:#1d2a26;line-height:1.5;background:#f4f6f4}
+body{font-family:system-ui,'Segoe UI',sans-serif;max-width:760px;margin:24px auto;padding:0 16px;color:#0f172a;line-height:1.5;background:#f4f6f4}
 h1{font-size:22px;margin-bottom:4px}h2{font-size:17px;margin:24px 0 8px}
-.mute{color:#66736d;font-size:13px}.st{display:inline-block;padding:2px 9px;border-radius:12px;background:#e8ece9;font-size:12px}
-.card{background:#fff;border:1px solid #d5dcd7;border-radius:10px;padding:14px;margin:10px 0}
-.file{background:#fff;border:1px solid #d5dcd7;border-radius:10px;padding:12px;margin:10px 0}
+.mute{color:#64748b;font-size:13px}.st{display:inline-block;padding:2px 9px;border-radius:12px;background:#e8ece9;font-size:12px}
+.card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin:10px 0}
+.file{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px;margin:10px 0}
 .frow{display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap}
-.fname{font-weight:600;color:#1f6f5c;text-decoration:none}
+.fname{font-weight:600;color:#0f766e;text-decoration:none}
 .appr{font-size:11px;padding:2px 8px;border-radius:10px;white-space:nowrap}
 .appr.pending{background:#fff3cd;color:#856404}.appr.approved{background:#d4edda;color:#155724}.appr.rejected{background:#f8d7da;color:#721c24}
 .preview{position:relative;display:inline-block;max-width:100%;cursor:crosshair;margin-top:8px}
-.preview img{max-width:100%;max-height:420px;display:block;border-radius:8px;border:1px solid #d5dcd7}
+.preview img{max-width:100%;max-height:420px;display:block;border-radius:8px;border:1px solid #e2e8f0}
 .dot{position:absolute;width:22px;height:22px;border-radius:50%;background:#b4472f;color:#fff;font-size:12px;
  display:flex;align-items:center;justify-content:center;transform:translate(-50%,-50%);box-shadow:0 0 0 2px #fff;cursor:help}
 .noteform{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}.noteform input{flex:1;min-width:180px;padding:7px;border:1px solid #ccd5cf;border-radius:6px}
-.noteform button,.btn{background:#1f6f5c;color:#fff;border:0;border-radius:6px;padding:7px 12px;cursor:pointer;text-decoration:none;font-size:13px}
-.btn.ghost{background:#fff;color:#1f6f5c;border:1px solid #1f6f5c}
+.noteform button,.btn{background:#0f766e;color:#fff;border:0;border-radius:6px;padding:7px 12px;cursor:pointer;text-decoration:none;font-size:13px}
+.btn.ghost{background:#fff;color:#0f766e;border:1px solid #0f766e}
 .note{font-size:13px;background:#fdf3f0;border-left:3px solid #b4472f;padding:6px 9px;margin:6px 0;border-radius:4px}
 .chat{max-height:320px;overflow-y:auto}.msg{padding:7px 10px;margin:5px 0;border-radius:9px;max-width:85%;font-size:14px}
 .msg.manager{background:#e8f0fe;margin-left:auto}.msg.client{background:#f1f3f1}
@@ -873,19 +873,19 @@ _PWA_ICON_CACHE = {}
 def _pwa_icon(size):
     if size in _PWA_ICON_CACHE: return _PWA_ICON_CACHE[size]
     from PIL import Image, ImageDraw
-    img = Image.new("RGB", (size, size), "#1f6f5c")
+    img = Image.new("RGB", (size, size), "#0f766e")
     d = ImageDraw.Draw(img)
     m = size // 5
     d.rounded_rectangle((m, m, size - m, size - m), radius=size // 8, fill="#ffffff")
-    d.text((size // 2, size // 2), "З", fill="#1f6f5c", anchor="mm",
+    d.text((size // 2, size // 2), "З", fill="#0f766e", anchor="mm",
            font_size=size // 2) if False else None
     # текст без шрифта: просто буква через default
     try:
         from PIL import ImageFont
         f = ImageFont.load_default(size=size // 2)
-        d.text((size // 2, size // 2), "З", fill="#1f6f5c", anchor="mm", font=f)
+        d.text((size // 2, size // 2), "З", fill="#0f766e", anchor="mm", font=f)
     except Exception:
-        d.text((size // 2, size // 2), "З", fill="#1f6f5c", anchor="mm")
+        d.text((size // 2, size // 2), "З", fill="#0f766e", anchor="mm")
     import io
     buf = io.BytesIO(); img.save(buf, format="PNG"); b = buf.getvalue()
     _PWA_ICON_CACHE[size] = b; return b
@@ -895,7 +895,7 @@ def pwa_manifest():
     from flask import jsonify
     return jsonify({
         "name": "Панель заказов", "short_name": "Заказы", "start_url": "/",
-        "display": "standalone", "background_color": "#eef1ee", "theme_color": "#1f6f5c",
+        "display": "standalone", "background_color": "#f4f6f8", "theme_color": "#0f766e",
         "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
                   {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}],
     })
@@ -3926,7 +3926,7 @@ def brief_page():
             "<label>Что нужно сделать</label><input name='title' required>"
             "<label>Желаемый срок</label><input type='date' name='deadline'>"
             "<label>Подробности</label><textarea name='description' rows='6'></textarea><button>Отправить заявку</button></form>")
-    return simple_page("Оставить заявку", body, "form{max-width:560px}label{display:block;margin:12px 0 4px;color:#66736d;font-size:14px}input,textarea,button{width:100%;padding:9px;box-sizing:border-box}button{margin-top:14px;background:#1f6f5c;color:#fff;border:0;border-radius:6px;cursor:pointer}")
+    return simple_page("Оставить заявку", body, "form{max-width:560px}label{display:block;margin:12px 0 4px;color:#64748b;font-size:14px}input,textarea,button{width:100%;padding:9px;box-sizing:border-box}button{margin-top:14px;background:#0f766e;color:#fff;border:0;border-radius:6px;cursor:pointer}")
 
 # --- портал клиента ---
 def ensure_portal_token(cid):
@@ -3996,7 +3996,7 @@ def calendar_page():
     for o in rows:
         if o["assignee_id"]: load[o["assignee_id"]] = load.get(o["assignee_id"], 0) + 1
     body += "<h2>Загрузка исполнителей (в месяце)</h2><ul>" + "".join(f"<li>{_html.escape(names.get(k, str(k)))} — {v}</li>" for k, v in sorted(load.items(), key=lambda x: -x[1])) + "</ul>"
-    return simple_page("Календарь сроков", body, "table.cal{table-layout:fixed;border-collapse:collapse;width:100%}table.cal td,table.cal th{border:1px solid #ccd5cf;padding:4px;vertical-align:top;height:96px;font-size:12px}table.cal td b{display:block;margin-bottom:4px}.ev{display:block;background:#e6f0ec;border-radius:4px;padding:2px 4px;margin:2px 0;font-size:11px;color:#1f6f5c;text-decoration:none}.ev span{color:#66736d}.ev.late{background:#f8e6e1;color:#b4472f}.bar{display:flex;gap:16px;align-items:center;margin:12px 0}.bar b{font-size:18px}td.empty{background:#f7f9f8}")
+    return simple_page("Календарь сроков", body, "table.cal{table-layout:fixed;border-collapse:collapse;width:100%}table.cal td,table.cal th{border:1px solid #ccd5cf;padding:4px;vertical-align:top;height:96px;font-size:12px}table.cal td b{display:block;margin-bottom:4px}.ev{display:block;background:#e6f0ec;border-radius:4px;padding:2px 4px;margin:2px 0;font-size:11px;color:#0f766e;text-decoration:none}.ev span{color:#64748b}.ev.late{background:#f8e6e1;color:#b4472f}.bar{display:flex;gap:16px;align-items:center;margin:12px 0}.bar b{font-size:18px}td.empty{background:#f7f9f8}")
 
 # --- отчёты и экспорт ---
 @app.route("/reports")
@@ -4044,7 +4044,7 @@ def reports_page():
     for p in pay[:20]:
         body += f"<tr><td>{_html.escape(p['created'] or '')}</td><td>№{p['order_id']} {_html.escape(p['otitle'] or '')}</td><td>{money(p['amount'])}</td><td>{_html.escape(p['note'] or '')}</td></tr>"
     body += "</table>"
-    return simple_page("Отчёты", body, "table{margin-bottom:18px}.kpi{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}.kpi div{flex:1;min-width:180px;background:#fff;border:1px solid #ccd5cf;border-radius:8px;padding:14px}.kpi span{display:block;color:#66736d;font-size:13px}.kpi b{font-size:22px}")
+    return simple_page("Отчёты", body, "table{margin-bottom:18px}.kpi{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}.kpi div{flex:1;min-width:180px;background:#fff;border:1px solid #ccd5cf;border-radius:8px;padding:14px}.kpi span{display:block;color:#64748b;font-size:13px}.kpi b{font-size:22px}")
 
 def csv_response(rows, header, name):
     import csv, io
@@ -4117,7 +4117,7 @@ def compare_versions(fid):
             f"<div class='cmp'><figure><figcaption>Версия A</figcaption><img src='{src(a)}' alt=''></figure>"
             f"<figure><figcaption>Версия B</figcaption><img src='{src(b)}' alt=''></figure></div>"
             f"<p class='mute'>Если файл не изображение, откроется его карточка или скачивание.</p>")
-    return simple_page(f"Сравнение версий: {r['name']}", body, ".row{display:flex;gap:8px;margin:12px 0}select,button{padding:8px}.cmp{display:flex;gap:12px;flex-wrap:wrap}.cmp figure{flex:1;min-width:280px;margin:0;background:#fff;border:1px solid #ccd5cf;border-radius:8px;padding:8px}.cmp img{width:100%;height:auto;display:block}.cmp figcaption{font-size:13px;color:#66736d;margin-bottom:6px}")
+    return simple_page(f"Сравнение версий: {r['name']}", body, ".row{display:flex;gap:8px;margin:12px 0}select,button{padding:8px}.cmp{display:flex;gap:12px;flex-wrap:wrap}.cmp figure{flex:1;min-width:280px;margin:0;background:#fff;border:1px solid #ccd5cf;border-radius:8px;padding:8px}.cmp img{width:100%;height:auto;display:block}.cmp figcaption{font-size:13px;color:#64748b;margin-bottom:6px}")
 
 @app.route("/file/<int:fid>/version/<int:vid>/img")
 def version_image(fid, vid):
@@ -4204,9 +4204,9 @@ def backups_cloud():
     return redirect(url_for("backups_page"))
 
 SIMPLE_CSS = """
-body{font-family:system-ui,'Segoe UI',sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;color:#1d2a26;background:#eef1ee;line-height:1.5}
-a{color:#1f6f5c}h1{font-size:22px}h2{font-size:17px;margin-top:22px}.mute{color:#66736d;font-size:13px}
-input,select,textarea,button{font:inherit}button{background:#1f6f5c;color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer}
+body{font-family:system-ui,'Segoe UI',sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;color:#0f172a;background:#f4f6f8;line-height:1.5}
+a{color:#0f766e}h1{font-size:22px}h2{font-size:17px;margin-top:22px}.mute{color:#64748b;font-size:13px}
+input,select,textarea,button{font:inherit}button{background:#0f766e;color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer}
 table{border-collapse:collapse;width:100%;margin:8px 0}th,td{border:1px solid #ccd5cf;padding:8px;text-align:left}
 """
 
@@ -4220,20 +4220,20 @@ def simple_page(title, body, css=""):
 # ---------- оформление ----------
 PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>{{ (section ~ ' — ') if section }}Панель заказов</title>
-<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#1f6f5c">
+<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#0f766e">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default">
 <link rel="apple-touch-icon" href="/icon-192.png">
 <style>
-:root{--bg:#eef1ee;--panel:#fff;--ink:#1d2a26;--mute:#66736d;--line:#d5dcd7;--accent:#1f6f5c;--accent-ink:#fff;--warn:#b4472f;--warn-bg:#f8e6e1;--soon:#8a6411;--soon-bg:#f6edd5}
-@media(prefers-color-scheme:dark){:root{--bg:#141a18;--panel:#1c2421;--ink:#e6ece8;--mute:#8d9b94;--line:#2c3733;--accent:#4fb89c;--accent-ink:#0c1512;--warn:#e47a62;--warn-bg:#3a211b;--soon:#e0b84f;--soon-bg:#372d14}}
+:root{--bg:#f4f6f8;--panel:#ffffff;--ink:#0f172a;--mute:#64748b;--line:#e2e8f0;--accent:#0f766e;--accent-2:#14b8a6;--accent-ink:#ffffff;--warn:#dc2626;--warn-bg:#fee2e2;--soon:#b45309;--soon-bg:#fef3c7;--radius:12px;--radius-sm:8px;--shadow:0 1px 2px rgba(15,23,42,.06),0 4px 12px rgba(15,23,42,.04);--shadow-lg:0 8px 24px rgba(15,23,42,.10);--ring:0 0 0 3px rgba(15,118,110,.25)}
+@media(prefers-color-scheme:dark){:root{--bg:#0b1220;--panel:#111827;--ink:#e5e7eb;--mute:#94a3b8;--line:#1f2937;--accent:#2dd4bf;--accent-2:#5eead4;--accent-ink:#042f2e;--warn:#f87171;--warn-bg:#450a0a;--soon:#fbbf24;--soon-bg:#422006;--radius:12px;--radius-sm:8px;--shadow:0 1px 2px rgba(0,0,0,.4),0 4px 12px rgba(0,0,0,.3);--shadow-lg:0 8px 24px rgba(0,0,0,.5);--ring:0 0 0 3px rgba(45,212,191,.25)}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Inter","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-header{background:var(--panel);border-bottom:1px solid var(--line);padding:12px 24px;display:flex;gap:18px;align-items:baseline;flex-wrap:wrap}
+header{position:sticky;top:0;z-index:30;background:color-mix(in srgb,var(--panel) 88%,transparent);backdrop-filter:saturate(140%) blur(10px);border-bottom:1px solid var(--line);padding:12px 24px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
 header h1{font-size:18px;margin:0}header .me{margin-left:auto;font-size:14px}
-main{max-width:1100px;margin:0 auto;padding:24px}
+main{max-width:1180px;margin:0 auto;padding:24px}
 .narrow{max-width:380px;margin:60px auto}
-.flash{background:var(--panel);border-left:4px solid var(--accent);padding:10px 14px;margin-bottom:16px;border-radius:4px}
+.flash{background:var(--panel);border-left:4px solid var(--accent);padding:12px 16px;margin-bottom:16px;border-radius:var(--radius-sm);box-shadow:var(--shadow)}
 .alert{padding:10px 14px;border-radius:5px;margin-bottom:8px;font-size:14px}
 .alert.late{background:var(--warn-bg);color:var(--warn)}.alert.soon{background:var(--soon-bg);color:var(--soon)}
 .tabs{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}
@@ -4243,7 +4243,7 @@ main{max-width:1100px;margin:0 auto;padding:24px}
 .filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}.filters input,.filters select{width:auto;flex:1;min-width:140px}.filters button{margin:0;flex:none}.filters a{align-self:center;font-size:13px}
 .stform{display:flex;gap:4px;align-items:center;margin-top:6px}.stform select{width:auto;padding:3px 6px;font-size:12px}.stform button{margin:0;padding:3px 8px;font-size:12px}
 .nf a{display:inline-block;color:var(--mute);white-space:nowrap}.nf a{margin-right:8px}.nf a:hover{color:var(--accent)}
-.dlg{border:1px solid var(--line);border-radius:8px;padding:18px;background:var(--panel);color:var(--ink);width:min(430px,92vw);max-height:90vh;overflow:auto}
+.dlg{border:1px solid var(--line);border-radius:var(--radius);padding:20px;background:var(--panel);color:var(--ink);width:min(460px,92vw);max-height:90vh;overflow:auto;box-shadow:var(--shadow-lg)}
 .dlg::backdrop{background:rgba(0,0,0,.45)}
 .dlg form{margin:0}.dlg .dlg-h{display:flex;align-items:center;gap:10px;margin-bottom:4px}.dlg .dlg-h h2{margin:0}
 .dlg-x{margin:0 0 0 auto;padding:3px 9px;background:transparent;color:var(--mute);border:1px solid var(--line);font-weight:400}
@@ -4251,18 +4251,17 @@ main{max-width:1100px;margin:0 auto;padding:24px}
 .grid{display:grid;grid-template-columns:1fr 340px;gap:24px;align-items:start}
 .grid.one{grid-template-columns:1fr}
 @media(max-width:860px){.grid{grid-template-columns:1fr}}
-.box{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:18px;margin-bottom:20px}
-.box h2{font-size:16px;margin:0 0 12px}
-table{width:100%;border-collapse:collapse}
+.box{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:20px;margin-bottom:20px;box-shadow:var(--shadow)}
+.box h2{font-size:17px;margin:0 0 14px;font-weight:600;letter-spacing:-.01em}
+table{width:100%;border-collapse:separate;border-spacing:0}
 .client-group td{background:var(--panel,#f4f6f4);font-size:13px;padding:6px 10px;border-top:2px solid var(--line,#d9e0dc)}
-th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-size:13px;color:var(--mute);font-weight:600}tr:last-child td{border-bottom:0}
+th,td{text-align:left;padding:11px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;color:var(--mute);font-weight:600;text-transform:uppercase;letter-spacing:.04em;background:var(--panel);position:sticky;top:0}tr:last-child td{border-bottom:0}
 tbody tr[data-href]{cursor:pointer}tbody tr[data-href]:hover{background:var(--bg)}
 .wrap{overflow-x:auto}
 label{display:block;font-size:13px;color:var(--mute);margin:10px 0 4px}
-input,select,textarea{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:5px;background:var(--bg);color:var(--ink);font:inherit}
+input,select,textarea{width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--bg);color:var(--ink);font:inherit;transition:border-color .15s,box-shadow .15s}input:hover,select:hover,textarea:hover{border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
 input:focus,select:focus,textarea:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-button{display:inline-block;margin-top:12px;padding:8px 14px;border:0;border-radius:5px;background:var(--accent);color:var(--accent-ink);font:inherit;font-weight:600;cursor:pointer}
+button{display:inline-block;margin-top:12px;padding:9px 16px;border:0;border-radius:var(--radius-sm);background:var(--accent);color:var(--accent-ink);font:inherit;font-weight:600;cursor:pointer;transition:transform .08s,filter .15s,box-shadow .15s;box-shadow:0 1px 2px rgba(0,0,0,.08)}button:hover{filter:brightness(1.08)}button:active{transform:translateY(1px)}
 button.ghost{background:transparent;color:var(--warn);border:1px solid var(--line);margin:0;padding:3px 9px;font-weight:500;font-size:13px}
 .st{display:inline-block;padding:2px 9px;border-radius:10px;font-size:12px;border:1px solid var(--line);white-space:nowrap}
 .st-Новый{border-color:var(--line);color:var(--mute)}.st-В\\ работе{border-color:var(--accent);color:var(--accent)}
@@ -4345,7 +4344,7 @@ input[type=checkbox],input[type=radio]{width:auto}.chk{display:flex;gap:8px;alig
 .prog{flex-basis:100%;display:flex;align-items:center;gap:10px}.prog i{display:block;height:6px;width:0;background:var(--accent);border-radius:3px}.prog span{font-size:12px}
 .viewer{position:fixed;inset:0;z-index:100;background:rgba(10,14,12,.93);display:flex;flex-direction:column;color:#eee}
 .v-bar{display:flex;gap:12px;align-items:center;padding:10px 16px;background:rgba(0,0,0,.45)}
-.v-bar a,.v-bar button{margin:0;padding:6px 12px;background:transparent;color:#eee;border:1px solid #666;border-radius:5px;font-size:14px;font-weight:400;cursor:pointer;text-decoration:none}
+.v-bar a,.v-bar button{margin:0;padding:6px 12px;background:transparent;color:#eee;border:1px solid #64748b;border-radius:5px;font-size:14px;font-weight:400;cursor:pointer;text-decoration:none}
 #v-title{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.v-sp{flex:1}.v-bar .mute{color:#aaa;white-space:nowrap}
 #v-body{flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;padding:10px 64px;min-height:0}
 .v-img{max-width:100%;max-height:100%;object-fit:contain;cursor:zoom-in}.v-img.zoom{max-width:none;max-height:none;cursor:zoom-out}
