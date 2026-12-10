@@ -9,7 +9,10 @@
 """
 import os, re, sys, time, io, json, hashlib, subprocess, shutil, socket, sqlite3, secrets, threading, webbrowser, zipfile
 import html as _html
-from datetime import datetime, date, timedelta
+import logging
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from logging.handlers import RotatingFileHandler
+from datetime import datetime, date, timedelta, timezone
 from contextlib import closing
 from functools import wraps
 from pathlib import Path
@@ -106,12 +109,13 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.11.0"
-SCHEMA_VERSION = 3                                     # версия схемы БД (см. MIGRATIONS)
+APP_VERSION = "3.14.1"
+SCHEMA_VERSION = 4                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
     2: "3.10: документы, деньги, безопасность",
     3: "3.11: отчёты по периодам, поиск, оплата, заявки, бот",
+    4: "3.14: права менеджеров, ответы клиентов, IMAP, шаблоны сообщений",
 }
 SOON_ARCHIVE_DAYS = 7                                # за сколько дней показывать «Скоро в архив»
 
@@ -123,6 +127,63 @@ app.config.update(MAX_CONTENT_LENGTH=2 * 1024**3, SESSION_COOKIE_SAMESITE="Lax",
                   SESSION_COOKIE_HTTPONLY=True)
 app.permanent_session_lifetime = timedelta(hours=max(1, int(cfg("SESSION_HOURS", "12") or 12)))
 app.config["PERMANENT_SESSION_LIFETIME"] = app.permanent_session_lifetime
+
+# ---------- журнал ----------
+log = logging.getLogger("orderspanel")
+
+def setup_logging():
+    """Один журнал с ротацией вместо четырёх файлов и print()."""
+    if log.handlers: return
+    log.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    try:
+        h = RotatingFileHandler(BASE / "app.log", maxBytes=2 * 1024 * 1024, backupCount=5, encoding="utf-8")
+        h.setFormatter(fmt); log.addHandler(h)
+    except OSError: pass
+    if sys.stderr is not None:
+        s = logging.StreamHandler(); s.setFormatter(fmt); log.addHandler(s)
+    app.logger.handlers = list(log.handlers)
+    app.logger.setLevel(logging.INFO)
+
+# ---------- защита форм (CSRF) ----------
+def csrf_token():
+    return session.get("_csrf", "")
+app.jinja_env.globals["csrf_token"] = csrf_token
+
+# клиентские страницы и вебхуки живут без входа: их защищают токены в ссылке и лимиты
+CSRF_SAFE_PREFIX = ("/s/", "/c/", "/pay/", "/intake/", "/brief", "/login/storage")
+
+def csrf_field():
+    t = csrf_token()
+    return f'<input type="hidden" name="_csrf" value="{t}">' if t else ""
+
+@app.before_request
+def csrf_protect():
+    """Меняющие данные формы без токена отклоняются."""
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"): return
+    if app.config.get("TESTING"): return
+    if any(request.path.startswith(p) for p in CSRF_SAFE_PREFIX): return
+    if request.mimetype not in ("application/x-www-form-urlencoded", "multipart/form-data"): return
+    sent, tok = request.form.get("_csrf", ""), session.get("_csrf", "")
+    if not tok or not sent or not secrets.compare_digest(sent, tok):
+        log.warning("Отклонена форма без CSRF-токена: %s %s", request.method, request.path)
+        abort(403)
+
+@app.after_request
+def csrf_inject(resp):
+    """Добавляет скрытое поле с токеном во все POST-формы страницы."""
+    if request.method != "GET" or resp.direct_passthrough: return resp
+    if not (resp.mimetype or "").startswith("text/html"): return resp
+    if any(request.path.startswith(p) for p in CSRF_SAFE_PREFIX): return resp
+    tok = csrf_token()
+    if not tok: return resp
+    try: html = resp.get_data(as_text=True)
+    except Exception: return resp
+    if "<form" not in html: return resp
+    field = f'<input type="hidden" name="_csrf" value="{tok}">'
+    new = re.sub(r"<form\b[^>]*\bmethod\s*=\s*[\"']?post\b[^>]*>", lambda m: m.group(0) + field, html, flags=re.I)
+    if new != html: resp.set_data(new)
+    return resp
 
 
 # ---------- база ----------
@@ -327,7 +388,8 @@ def init_db():
         # индексы по колонкам, которые появляются выше через ALTER (на новой базе их ещё нет)
         for stmt in ("CREATE INDEX IF NOT EXISTS idx_orders_arch ON orders(archived, status)",
                      "CREATE INDEX IF NOT EXISTS idx_orders_client ON orders(client_id)",
-                     "CREATE INDEX IF NOT EXISTS idx_orders_assignee ON orders(assignee_id)"):
+                     "CREATE INDEX IF NOT EXISTS idx_orders_assignee ON orders(assignee_id)",
+                     "CREATE INDEX IF NOT EXISTS idx_clients_regular ON clients(regular)"):
             try: c.execute(stmt)
             except sqlite3.Error: pass
         if not c.execute("SELECT COUNT(*) FROM services").fetchone()[0]:
@@ -338,6 +400,11 @@ def init_db():
                                 ("orders", "act_no", "TEXT"), ("orders", "pay_token", "TEXT"),
                                 ("users", "session_epoch", "INTEGER DEFAULT 0"),
                                 ("users", "telegram_chat_id", "TEXT")):
+            if col not in [r[1] for r in c.execute(f"PRAGMA table_info({table})")]:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+        for table, col, typ in (("client_outbox", "replied", "INTEGER DEFAULT 0"),
+                                ("client_outbox", "replied_at", "TEXT"),
+                                ("users", "permissions", "TEXT")):
             if col not in [r[1] for r in c.execute(f"PRAGMA table_info({table})")]:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
         for oid, created, upd in c.execute("SELECT id, created, updated_at FROM orders WHERE created_iso IS NULL").fetchall():
@@ -389,9 +456,12 @@ def make_backup(tag="auto"):
             for f in ("orders.db", "secret.key", "settings.json"):
                 p = d / f
                 if p.exists(): zf.write(p, f)
-        with sqlite3.connect(d / "orders.db") as c:
-            if c.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+        con = sqlite3.connect(d / "orders.db")
+        try:
+            if con.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise RuntimeError("integrity check failed")
+        finally:
+            con.close()
     except Exception:
         shutil.rmtree(d, ignore_errors=True)
         try: zip_path.unlink(missing_ok=True)
@@ -491,6 +561,9 @@ def check_for_update():
 def apply_update(new_exe):
     """Создаёт updater-батник, запускает его и завершает приложение."""
     import subprocess, tempfile
+    snap = make_backup("before-update")
+    if not snap:
+        raise RuntimeError("не удалось создать снимок базы перед обновлением")
     target = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
     bat = Path(tempfile.gettempdir()) / "orderspanel_update.bat"
     bat.write_text(
@@ -509,6 +582,7 @@ def apply_update(new_exe):
 @app.before_request
 def load_user():
     g.user = None
+    if "_csrf" not in session: session["_csrf"] = secrets.token_urlsafe(24)
     if request.endpoint in ("static", "pwa_manifest", "pwa_sw", "pwa_icon"): return
     if (request.path.startswith("/s/") or request.path.startswith("/brief")
             or request.path.startswith("/c/") or request.path.startswith("/intake/")
@@ -518,7 +592,9 @@ def load_user():
         return
     uid = session.get("uid")
     if uid: g.user = db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
-    if g.user and int(session.get("epoch", 0)) != int(g.user["session_epoch"] or 0):
+    try: epoch = int(session.get("epoch", 0))
+    except (TypeError, ValueError): epoch = -1          # испорченное значение в cookie — сессию считаем старой
+    if g.user and epoch != int(g.user["session_epoch"] or 0):
         session.clear(); g.user = None                  # пароль сменили или «вышли на всех устройствах»
     if not g.user and request.endpoint not in ("login", "setup", "login_storage"):
         return redirect(url_for("login"))
@@ -531,6 +607,44 @@ def manager_only(f):
     return w
 
 def is_mgr(): return bool(g.user) and g.user["role"] == "manager"
+
+PERM_LIST = (("money", "Суммы, маржа, документы и отчёты"),
+             ("delete", "Удаление заказов, клиентов и файлов"),
+             ("settings", "Настройки, сотрудники, снимки, обновление"),
+             ("export", "Выгрузка и экспорт"))
+
+def has_perm(p):
+    """Права менеджера. Пустой список = все права (как раньше)."""
+    u = getattr(g, "user", None)
+    if not u: return False
+    if u["role"] == "viewer": return False
+    raw = u["permissions"] if "permissions" in u.keys() else None
+    if raw is None or str(raw).strip() == "":
+        return u["role"] == "manager"
+    return p in [x.strip() for x in str(raw).split(",") if x.strip()]
+
+def perm_checked(u, key):
+    raw = u["permissions"] if "permissions" in u.keys() else None
+    if raw is None or str(raw).strip() == "": return u["role"] == "manager"
+    return key in [x.strip() for x in str(raw).split(",")]
+
+app.jinja_env.globals["has_perm"] = has_perm
+app.jinja_env.globals["perm_checked"] = perm_checked
+app.jinja_env.globals["PERM_LIST"] = PERM_LIST
+
+@app.before_request
+def perm_guard():
+    """Закрывает разделы, если у менеджера убрано право."""
+    if not getattr(g, "user", None) or app.config.get("TESTING"): return
+    ep = request.endpoint or ""
+    if ep in ("delete_order", "client_delete", "cost_delete", "file_delete", "section_delete") and not has_perm("delete"):
+        abort(403)
+    if ep.startswith("export") or ep == "portable_zip" or ep == "import_page":
+        if not has_perm("export"): abort(403)
+    if ep.startswith(("settings_", "backups_", "update_")) or ep in ("users", "user_add", "user_password", "user_delete", "user_perms", "security_page", "diagnostics_page"):
+        if not has_perm("settings"): abort(403)
+    if ep in ("dashboard", "reports_page", "documents_page") and not has_perm("money"):
+        abort(403)
 
 def can_view_all(): return bool(g.user) and g.user["role"] in ("manager", "viewer")
 
@@ -577,7 +691,7 @@ def share_order(oid):
 @manager_only
 def add_message(oid):
     o = get_order(oid)
-    text = request.form.get("text", "").strip()
+    text = request.form.get("text", "").strip()[:4000]
     if text:
         db().execute("INSERT INTO messages(order_id,author_type,author_name,text,created) VALUES(?,?,?,?,?)",
             (oid, "manager", (g.user["full_name"] or g.user["username"]), text, datetime.now().strftime("%d.%m.%Y %H:%M")))
@@ -589,11 +703,13 @@ def add_message(oid):
 @app.route("/s/<token>/message", methods=["POST"])
 def client_message(token):
     o = client_order_or_404(token)
-    text = request.form.get("text", "").strip()
+    if not rate_limit("client_msg", 20, 600):
+        return simple_page("Сообщение", "<p>Слишком много сообщений. Попробуйте через несколько минут.</p>"), 429
+    text = request.form.get("text", "").strip()[:2000]
     if text:
         db().execute("INSERT INTO messages(order_id,author_type,author_name,text,created) VALUES(?,?,?,?,?)",
             (o["id"], "client", o["client"] or "Клиент", text, datetime.now().strftime("%d.%m.%Y %H:%M")))
-        db().commit(); touch(o["id"])
+        db().commit(); touch(o["id"]); mark_client_replied(o["id"])
         push(f"💬 Клиент по заказу №{o['id']}: {text[:300]}")
     return redirect(url_for("client_view", token=token) + "#chat")
 
@@ -1046,10 +1162,11 @@ def pwa_icon(size):
 @app.route("/sw.js")
 def pwa_sw():
     from flask import Response
-    js = """const CACHE='orders-v1';
+    js = """const CACHE='orders-v2';
 self.addEventListener('install',function(e){e.waitUntil(caches.open(CACHE).then(function(c){return c.addAll(['/manifest.webmanifest','/icon-192.png','/icon-512.png']);}));self.skipWaiting();});
 self.addEventListener('activate',function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==CACHE;}).map(function(k){return caches.delete(k);}));}));self.clients.claim();});
-self.addEventListener('fetch',function(e){var r=e.request;if(r.method!=='GET')return;e.respondWith(fetch(r).then(function(res){if(res.ok&&r.url.indexOf(self.location.origin)===0){var c=res.clone();caches.open(CACHE).then(function(ca){ca.put(r,c);});}return res;}).catch(function(){return caches.match(r);}));});
+self.addEventListener('fetch',function(e){var r=e.request;if(r.method!=='GET')return;if(r.mode==='navigate')return;  // страницы не кэшируем: иначе после обновления видна старая версия и старый токен формы
+e.respondWith(fetch(r).then(function(res){if(res.ok&&r.url.indexOf(self.location.origin)===0){var c=res.clone();caches.open(CACHE).then(function(ca){ca.put(r,c);});}return res;}).catch(function(){return caches.match(r);}));});
 """
     return Response(js, mimetype="application/javascript")
 
@@ -1060,7 +1177,7 @@ def setup():
     if db().execute("SELECT COUNT(*) FROM users").fetchone()[0]: return redirect(url_for("login"))
     if request.method == "POST":
         u, p = request.form["username"].strip(), request.form["password"]
-        if not u or len(p) < 6: flash("Логин обязателен, пароль не короче 6 символов")
+        if not u or len(p) < 8: flash("Логин обязателен, пароль не короче 8 символов")
         else:
             db().execute("INSERT INTO users(username,full_name,password_hash,role) VALUES(?,?,?,'manager')",
                 (u, request.form.get("full_name", "").strip() or u, generate_password_hash(p)))
@@ -1116,7 +1233,7 @@ def login():
         return render("login", need_totp=need, login_name=username)
     return render("login")
 
-@app.route("/logout")
+@app.route("/logout", methods=["POST"])
 def logout():
     session.clear(); return redirect(url_for("login"))
 
@@ -1181,8 +1298,8 @@ def users():
 @manager_only
 def user_add():
     f = request.form; u = f["username"].strip()
-    if not u or len(f["password"]) < 6 or f["role"] not in ROLES:
-        flash("Логин обязателен, пароль не короче 6 символов")
+    if not u or len(f["password"]) < 8 or f["role"] not in ROLES:
+        flash("Логин обязателен, пароль не короче 8 символов")
     elif db().execute("SELECT 1 FROM users WHERE username=?", (u,)).fetchone():
         flash("Такой логин уже есть")
     else:
@@ -1195,7 +1312,7 @@ def user_add():
 @manager_only
 def user_password(uid):
     p = request.form["password"]
-    if len(p) < 6: flash("Пароль не короче 6 символов")
+    if len(p) < 8: flash("Пароль не короче 8 символов")
     else:
         db().execute("UPDATE users SET password_hash=?, session_epoch=COALESCE(session_epoch,0)+1 WHERE id=?",
                      (generate_password_hash(p), uid))
@@ -1219,6 +1336,22 @@ def user_name(uid):
         audit("rename", "user", uid, old, name)
     return redirect(request.referrer or url_for("users"))
 
+@app.route("/users/<int:uid>/perms", methods=["POST"])
+@manager_only
+def user_perms(uid):
+    u = db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone() or abort(404)
+    if u["role"] != "manager":
+        flash("Права настраиваются только у менеджеров")
+    else:
+        chosen = [k for k, _ in PERM_LIST if request.form.get(k)]
+        if uid == g.user["id"] and "settings" not in chosen:
+            flash("Нельзя убрать у себя право «Настройки» — иначе вы потеряете доступ к этой странице")
+            return redirect(url_for("users"))
+        db().execute("UPDATE users SET permissions=? WHERE id=?", (",".join(chosen) or "none", uid)); db().commit()
+        audit("perms", "user", uid, note=", ".join(chosen) or "нет прав")
+        flash("Права сохранены")
+    return redirect(url_for("users"))
+
 @app.route("/users/<int:uid>/delete", methods=["POST"])
 @manager_only
 def user_delete(uid):
@@ -1237,6 +1370,19 @@ FROZEN = getattr(sys, "frozen", False)           # True, если запущен
 SELF = Path(sys.executable if FROZEN else __file__).resolve()
 UPDATE_TMP, UPDATE_BAT = BASE / "update_tmp", BASE / "update.bat"
 IS_URL = lambda x: bool(re.match(r"https?://", x))
+
+def update_source():
+    """Источник обновлений: папка, version.json или адрес. Относительный путь — от папки программы."""
+    src = (cfg("UPDATE_SOURCE", "") or "").strip()
+    if src and not IS_URL(src) and not Path(src).is_absolute():
+        src = str(BASE / src)
+    return src
+
+def update_meta_path():
+    """Путь к version.json (или адрес) либо None, если источник не задан."""
+    src = update_source()
+    if not src: return None
+    return str(Path(src) / "version.json") if not IS_URL(src) and Path(src).is_dir() else src
 
 def vtuple(v): return tuple(int(x) for x in re.findall(r"\d+", v or "0"))
 
@@ -1278,16 +1424,41 @@ def check_update_file(p, meta=None):
     return ver
 
 def check_update():
-    """Читает version.json из UPDATE_SOURCE (адрес сайта или папка, в т.ч. сетевая)."""
-    src = cfg("UPDATE_SOURCE", "")
-    if not src: raise ValueError("в config.txt не задан UPDATE_SOURCE")
-    if not IS_URL(src) and Path(src).is_dir(): src = str(Path(src) / "version.json")
-    if IS_URL(src):
-        from urllib.request import urlopen
-        with urlopen(src, timeout=20) as r: m = json.loads(r.read().decode("utf-8-sig"))
-    else: m = json.loads(Path(src).read_text(encoding="utf-8-sig"))
+    """Читает version.json из источника обновлений."""
+    loc = update_meta_path()
+    if not loc: raise ValueError("в config.txt не задан UPDATE_SOURCE")
+    try:
+        if IS_URL(loc):
+            from urllib.request import urlopen
+            with urlopen(loc, timeout=20) as r: m = json.loads(r.read().decode("utf-8-sig"))
+        else: m = json.loads(Path(loc).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        raise ValueError(f"источник обновлений недоступен: {loc} ({e})")
     v = str(m.get("version", "0"))
-    return {"loc": src, "m": m, "version": v, "newer": vtuple(v) > vtuple(APP_VERSION), "notes": m.get("notes", "")}
+    return {"loc": loc, "m": m, "version": v, "newer": vtuple(v) > vtuple(APP_VERSION), "notes": m.get("notes", "")}
+
+UPDATE_CHECK = {"next": 0.0, "info": None, "busy": False}
+UPDATE_EVERY, UPDATE_RETRY = 6 * 3600, 30 * 60   # при успехе — раз в 6 часов, после ошибки — через 30 минут
+UPDATE_LOCK = threading.Lock()
+
+def remote_update_check():
+    """Фоновая проверка источника обновлений. Не блокирует страницы и запуск."""
+    with UPDATE_LOCK:
+        if UPDATE_CHECK["busy"] or time.monotonic() < UPDATE_CHECK["next"]: return
+        UPDATE_CHECK["busy"] = True
+    def work():
+        info = None
+        try: info = check_update()
+        except Exception as e: log.info("Проверка обновлений не удалась: %s", e)
+        with UPDATE_LOCK:
+            if info is not None: UPDATE_CHECK["info"] = info if info["newer"] else None
+            UPDATE_CHECK["next"] = time.monotonic() + (UPDATE_EVERY if info is not None else UPDATE_RETRY)
+            UPDATE_CHECK["busy"] = False
+    threading.Thread(target=work, daemon=True).start()
+
+def update_notice():
+    """Сведения о новой версии для плашки на главной странице или None."""
+    with UPDATE_LOCK: return UPDATE_CHECK["info"]
 
 def download_update(info):
     key = "exe" if FROZEN else "script"
@@ -1312,6 +1483,10 @@ def verify_update(p):
 def install_update(p, meta=None):
     check_update_file(p, meta)
     verify_update(p)
+    snap = make_backup("before-update")          # страховка перед сменой версии и схемы базы
+    if not snap:
+        raise RuntimeError("не удалось создать снимок базы перед обновлением")
+    log.info("Снимок перед обновлением: %s", snap.name)
     bk = BASE / "backup"; bk.mkdir(exist_ok=True)       # копия текущей версии на случай отката
     shutil.copy2(SELF, bk / f"{SELF.stem}_v{APP_VERSION}_{datetime.now():%Y%m%d_%H%M%S}{SELF.suffix}")
     if FROZEN:                                          # exe нельзя заменить на ходу: меняет скрипт после выхода
@@ -1466,8 +1641,67 @@ def update_build_status():
     from flask import jsonify
     return jsonify(state=BUILD["state"], log=BUILD["log"], error=BUILD["error"])
 
+PORTABLE_CONFIG = """# Папка данных на новом компьютере. Укажите свой путь или оставьте строку закрытой:
+# тогда папка storage создастся рядом с программой.
+# STORAGE_ROOT=D:\\Заказы
+
+HOST=127.0.0.1
+PORT=5000
+
+# Обновления: папка updates рядом с программой
+UPDATE_SOURCE=updates
+"""
+
+PORTABLE_README = """ПАНЕЛЬ ЗАКАЗОВ — ПЕРЕНОС НА ДРУГОЙ КОМПЬЮТЕР
+
+1. Скопируйте эту папку на новый компьютер, например в C:\\OrdersPanel.
+2. Откройте config.txt блокнотом.
+   - Если нужна отдельная папка для заказов, уберите # в строке STORAGE_ROOT
+     и укажите свой путь, например STORAGE_ROOT=D:\\Заказы.
+   - Если строку не менять, папка storage создастся рядом с программой.
+3. Запустите OrdersPanel.exe двойным щелчком.
+4. Если Windows покажет синее окно SmartScreen, нажмите «Подробнее»,
+   затем «Выполнить в любом случае».
+5. Программа откроет окно с адресом http://127.0.0.1:5000.
+
+ПЕРЕНОС СТАРЫХ ЗАКАЗОВ
+- Скопируйте с этого компьютера папку данных: orders.db, secret.key и файлы заказов.
+- Укажите путь к ней в строке STORAGE_ROOT файла config.txt.
+- Не запускайте две копии программы с одной и той же папкой данных.
+
+ОБНОВЛЕНИЯ
+- Папка updates рядом с программой. В ней лежат version.json и OrdersPanel.exe новой версии.
+- Меню «Обновление» в программе проверит и установит новую версию.
+"""
+
+@app.route("/portable.zip")
+@manager_only
+def portable_zip():
+    """Пакет для другого компьютера: программа, пустой config.txt и инструкция."""
+    import tempfile
+    tmp = Path(tempfile.gettempdir()) / f"orderspanel_portable_{secrets.token_hex(4)}.zip"
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+            if FROZEN:
+                zf.write(SELF, "OrdersPanel.exe", compress_type=zipfile.ZIP_STORED)
+            else:
+                zf.write(SELF, "app.py", compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("config.txt", PORTABLE_CONFIG)
+            zf.writestr("ПРОЧТИ_МЕНЯ.txt", PORTABLE_README)
+        resp = send_file(tmp, as_attachment=True, download_name=f"OrdersPanel_{APP_VERSION}.zip")
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        flash(f"Не удалось собрать пакет: {e}")
+        return redirect(url_for("update_page"))
+    def _cleanup(p):
+        try: p.unlink(missing_ok=True)
+        except OSError: pass
+    resp.call_on_close(lambda: _cleanup(tmp))
+    threading.Timer(120, _cleanup, args=(tmp,)).start()
+    return resp
+
 def update_view(**kw):
-    return render("update", mode="exe" if FROZEN else "script", src=cfg("UPDATE_SOURCE", ""),
+    return render("update", mode="exe" if FROZEN else "script", src=update_source(),
                   found=safe_find(), base_dir=BASE, **kw)
 
 @app.route("/update")
@@ -1658,7 +1892,7 @@ def start_archive_scheduler():
         while True:
             try:
                 with app.app_context(): run_auto_archive()
-            except Exception as e: print("Ошибка автоархивации:", e)
+            except Exception as e: log.warning("Ошибка автоархивации: %s", e)
             time.sleep(3600)
     threading.Thread(target=loop, daemon=True).start()
 
@@ -2603,6 +2837,15 @@ def files_bulk(oid):
 # ---------- синхронизация папок: файлы, добавленные или удалённые прямо в Windows ----------
 SYNC_LOCK = threading.RLock()
 LAST_SYNC = [0.0]
+SYNC_STAMP = {}                                     # метки папок: быстрый режим не перебирает неизменённые заказы
+
+def dirs_stamp(o):
+    base = order_base(o)
+    parts = []
+    for sub in KINDS.values():
+        try: parts.append((sub, (base / sub).stat().st_mtime_ns))
+        except OSError: parts.append((sub, None))
+    return tuple(parts)
 SYNC_FRESH = 3                                          # файлы моложе N секунд пропускаем: возможно, ещё копируются
 SYNC_SKIP_NAMES = {"thumbs.db", "desktop.ini", ".ds_store"}
 SYNC_SKIP_SUFFIX = (".tmp", ".part", ".crdownload", ".download", ".partial", ".packing")
@@ -2611,10 +2854,13 @@ def sync_skip(name):
     n = name.lower()
     return n.startswith((".", "~$")) or n in SYNC_SKIP_NAMES or n.endswith(SYNC_SKIP_SUFFIX)
 
-def sync_order(o):
-    """Приводит список файлов заказа в соответствие с папками на диске. True, если что-то изменилось."""
+def sync_order(o, quick=False):
+    """Приводит список файлов заказа в соответствие с папками на диске. True, если что-то изменилось.
+    quick=True: пропускает заказ, если папки не менялись с прошлого прохода."""
     base = order_base(o)
     if not base.is_dir(): return False                   # папки нет (диск отключён, заказ переносится): ничего не удаляем
+    stamp = dirs_stamp(o)
+    if quick and SYNC_STAMP.get(o["id"]) == stamp: return False
     c, changed, t_now = db(), False, time.time()
     with SYNC_LOCK:
         for kind, sub in KINDS.items():
@@ -2637,18 +2883,20 @@ def sync_order(o):
                           (o["id"], kind, name, st.st_size, datetime.fromtimestamp(st.st_mtime).strftime("%d.%m.%Y %H:%M")))
                 changed = True
         if changed: c.commit()
+    SYNC_STAMP[o["id"]] = stamp
     if changed and not o["archived"]: touch(o["id"])
     return changed
 
-def sync_all(max_age=0):
-    """Синхронизирует все заказы (и активные, и в архиве). max_age: не чаще, чем раз в N секунд."""
+def sync_all(max_age=0, full=False):
+    """Синхронизирует все заказы (и активные, и в архиве). max_age: не чаще, чем раз в N секунд.
+    full=True — полный обход (фоновая задача), иначе только изменившиеся папки."""
     if time.time() - LAST_SYNC[0] < max_age: return 0
     n = 0
     with SYNC_LOCK:
         LAST_SYNC[0] = time.time()
         for o in db().execute("SELECT * FROM orders").fetchall():
-            try: n += 1 if sync_order(o) else 0
-            except Exception as e: print(f"Синхронизация файлов заказа №{o['id']}: {e}")
+            try: n += 1 if sync_order(o, quick=not full) else 0
+            except Exception as e: log.warning("Синхронизация файлов заказа №%s: %s", o["id"], e)
     return n
 
 def start_file_sync():
@@ -2659,8 +2907,8 @@ def start_file_sync():
         time.sleep(5)
         while True:
             try:
-                with app.app_context(): sync_all()
-            except Exception as e: print("Ошибка синхронизации файлов:", e)
+                with app.app_context(): sync_all(full=True)
+            except Exception as e: log.warning("Ошибка синхронизации файлов: %s", e)
             time.sleep(every)
     threading.Thread(target=loop, daemon=True).start()
 
@@ -2826,16 +3074,36 @@ def settings_docs():
         save_settings(st); flash("Реквизиты сохранены" + (" (срок сессии — после перезапуска)" if request.form.get("SESSION_HOURS") else ""))
     except OSError as e:
         flash(f"Не удалось сохранить: {e}")
-    return redirect(url_for("settings_page"))
+    return redirect(url_for("settings_docs_page"))
 
 @app.route("/settings")
 @manager_only
 def settings_page():
+    return render("settings", st=load_settings())
+
+@app.route("/settings/general")
+@manager_only
+def settings_general_page():
     try: free = human(shutil.disk_usage(STORAGE_ROOT).free)
     except OSError: free = "?"
-    return render("settings", net=network_info(), stor_src=storage_source(), free=free, note=STORAGE_NOTE,
-                  settings_file=SETTINGS, st=load_settings(),
+    return render("settings_general", net=network_info(), stor_src=storage_source(), free=free, note=STORAGE_NOTE,
+                  settings_file=SETTINGS, st=load_settings())
+
+@app.route("/settings/notifications")
+@manager_only
+def settings_notifications_page():
+    return render("settings_notifications", st=load_settings(),
                   intake_url=url_for("intake_webhook", token=intake_token(), _external=True))
+
+@app.route("/settings/docs", methods=["GET"])
+@manager_only
+def settings_docs_page():
+    return render("settings_docs", st=load_settings())
+
+@app.route("/settings/intake")
+@manager_only
+def settings_intake_page():
+    return render("settings_intake", intake_url=url_for("intake_webhook", token=intake_token(), _external=True))
 
 @app.route("/backups")
 @manager_only
@@ -2968,7 +3236,7 @@ def template_apply(tid):
 @app.route("/settings/storage", methods=["POST"])
 @manager_only
 def settings_storage():
-    back = redirect(url_for("settings_page"))
+    back = redirect(url_for("settings_general_page"))
     if os.environ.get("STORAGE_ROOT"):
         flash("Папка задана переменной окружения STORAGE_ROOT - из программы её не сменить"); return back
     raw = request.form.get("path", "").strip().strip('"')
@@ -2993,7 +3261,7 @@ def settings_storage():
     try: st = load_settings(); st["STORAGE_ROOT"] = str(new); save_settings(st)
     except OSError as e: flash(f"Не удалось сохранить настройку: {e}"); return back
     threading.Timer(1.5, lambda: do_restart(plain=True)).start()
-    return render("settings", done=True)
+    return render("settings_general", done=True)
 
 RUN_HOST, RUN_PORT = None, None                       # реальные адрес и порт запущенного сервера
 
@@ -3032,7 +3300,7 @@ def firewall_ps(port):
 @app.route("/settings/network", methods=["POST"])
 @manager_only
 def settings_network():
-    back = redirect(url_for("settings_page"))
+    back = redirect(url_for("settings_general_page"))
     if os.environ.get("HOST") or os.environ.get("PORT"):
         flash("Адрес или порт заданы переменной окружения - из программы их не сменить"); return back
     port = request.form.get("port", "").strip()
@@ -3042,12 +3310,12 @@ def settings_network():
     try: save_settings(st)
     except OSError as e: flash(f"Не удалось сохранить настройку: {e}"); return back
     threading.Timer(1.5, lambda: do_restart(plain=True)).start()
-    return render("settings", done=True)
+    return render("settings_general", done=True)
 
 @app.route("/settings/firewall", methods=["POST"])
 @manager_only
 def settings_firewall():
-    back = redirect(url_for("settings_page"))
+    back = redirect(url_for("settings_general_page"))
     if os.name != "nt" or request.remote_addr not in ("127.0.0.1", "::1"):
         flash("Правило брандмауэра добавляется только на самом компьютере с программой под Windows"); return back
     try:
@@ -3062,31 +3330,64 @@ def settings_notify():
     st = load_settings()
     for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_FROM", "SMTP_TO", "BACKUP_CLOUD_DIR", "HOURLY_RATE",
               "COMPANY_NAME", "COMPANY_INN", "COMPANY_ADDRESS", "COMPANY_PHONE", "COMPANY_EMAIL", "COMPANY_BANK", "COMPANY_SIGN", "QUOTE_TERMS", "SESSION_HOURS",
-              "PAY_LINK_TEMPLATE", "AUTO_NOTIFY_STATUSES"):
+              "PAY_LINK_TEMPLATE", "AUTO_NOTIFY_STATUSES", "IMAP_HOST", "IMAP_PORT", "IMAP_USER",
+              "IMAP_FOLDER", "IMAP_INTERVAL", "REPLY_REMIND_DAYS"):
         v = (request.form.get(k) or "").strip()
         if v: st[k] = v
         else: st.pop(k, None)
     st["AUTO_NOTIFY"] = "1" if request.form.get("AUTO_NOTIFY") else "0"
     st["AUTO_REMIND_DEBT"] = "1" if request.form.get("AUTO_REMIND_DEBT") else "0"
     st.setdefault("AUTO_NOTIFY_STATUSES", "На проверке,Выполнен")
+    st["IMAP_SSL"] = "1" if request.form.get("IMAP_SSL") else "0"
     pw = (request.form.get("SMTP_PASS") or "").strip()
     if pw: st["SMTP_PASS"] = pw
     if request.form.get("clear_smtp_pass"): st.pop("SMTP_PASS", None)
+    ipw = (request.form.get("IMAP_PASS") or "").strip()
+    if ipw: st["IMAP_PASS"] = ipw
+    if request.form.get("clear_imap_pass"): st.pop("IMAP_PASS", None)
     try:
         save_settings(st); flash("Настройки уведомлений сохранены")
+        tok = (st.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        if tok and not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", tok):
+            flash("Telegram: токен выглядит неверно. Нужен набор вида 123456:ABC… из @BotFather, а не имя бота")
     except OSError as e:
         flash(f"Не удалось сохранить: {e}")
-    return redirect(url_for("settings_page"))
+    return redirect(url_for("settings_notifications_page"))
+
+@app.route("/settings/imap-check", methods=["POST"])
+@manager_only
+def settings_imap_check():
+    if not imap_configured():
+        flash("Заполните IMAP-сервер, логин и пароль")
+        return redirect(url_for("settings_notifications_page"))
+    try:
+        n, err = fetch_imap_replies(limit=10)
+        flash(f"Почта проверена. Новых ответов клиентов: {n}" + (f". {err}" if err else ""))
+    except Exception as e:
+        flash(f"Ошибка IMAP: {e}")
+    return redirect(url_for("settings_notifications_page"))
 
 @app.route("/settings/test-notify", methods=["POST"])
 @manager_only
 def settings_test_notify():
-    try:
-        notify_external("🔔 Тестовое уведомление из панели заказов")
-        flash("Уведомление отправлено (проверьте Telegram/почту)")
-    except Exception as e:
-        flash(f"Ошибка отправки: {e}")
-    return redirect(url_for("settings_page"))
+    ok, errors = notify_external("🔔 Тестовое уведомление из панели заказов")
+    if ok and errors: flash("Отправлено. Ошибки других каналов: " + "; ".join(errors))
+    elif ok: flash("Уведомление отправлено (проверьте Telegram/почту)")
+    elif errors: flash("Не отправлено: " + "; ".join(errors))
+    else: flash("Каналы не настроены: заполните Telegram или почту")
+    return redirect(url_for("settings_notifications_page"))
+
+@app.route("/settings/test-email", methods=["POST"])
+@manager_only
+def settings_test_email():
+    to = (request.form.get("to") or "").strip()
+    if not to:
+        flash("Укажите адрес для проверки")
+        return redirect(url_for("settings_notifications_page"))
+    ok, err = smtp_send(to, "Проверка почты из панели заказов",
+                        "Это тестовое письмо. Почта настроена верно.")
+    flash(f"Письмо отправлено на {to}" if ok else f"Не отправлено: {err}")
+    return redirect(url_for("settings_notifications_page"))
 
 class JsApi:                                              # диалог выбора папки для окна программы
     def pick_folder(self):
@@ -3121,6 +3422,32 @@ def client_dir(c):
     else: leaf = c["folder"]
     return STORAGE_ROOT / CLIENTS_DIR / leaf
 
+def client_photo_path(c):
+    """Путь к файлу фото клиента. None, если файла нет или он пустой."""
+    if not c["photo"]: return None
+    p = client_dir(c) / c["photo"]
+    try:
+        if p.is_file() and p.stat().st_size > 0: return p
+    except OSError: pass
+    return None
+
+def image_ok(path):
+    """Проверка по первым байтам: файл похож на PNG, JPG, GIF или WEBP."""
+    try: head = Path(path).read_bytes()[:12]
+    except OSError: return False
+    return (head.startswith(b"\x89PNG\r\n\x1a\n") or head.startswith(b"\xff\xd8\xff")
+            or head.startswith(b"GIF87a") or head.startswith(b"GIF89a")
+            or (head[:4] == b"RIFF" and head[8:12] == b"WEBP"))
+
+def clean_photos():
+    """Убирает из БД записи о фото, если файла нет. Возвращает число исправленных."""
+    fixed = 0
+    for c in db().execute("SELECT * FROM clients WHERE photo IS NOT NULL AND photo<>''").fetchall():
+        if not client_photo_path(c):
+            db().execute("UPDATE clients SET photo=NULL WHERE id=?", (c["id"],)); fixed += 1
+    if fixed: db().commit()
+    return fixed
+
 def save_photo(c, f):
     if not f or not f.filename: return False
     ext = Path(f.filename).suffix.lower()
@@ -3129,6 +3456,9 @@ def save_photo(c, f):
     d = client_dir(c); d.mkdir(parents=True, exist_ok=True)
     if c["photo"]: (d / c["photo"]).unlink(missing_ok=True)
     name = f"фото_{int(time.time())}{ext}"; f.save(d / name)
+    if not image_ok(d / name):                          # файл не картинка: не сохраняем запись
+        (d / name).unlink(missing_ok=True)
+        flash("Фото: файл повреждён или это не картинка. Фото не заменено."); return False
     db().execute("UPDATE clients SET photo=? WHERE id=?", (name, c["id"])); db().commit()
     return True
 
@@ -3136,14 +3466,19 @@ def save_photo(c, f):
 @manager_only
 def clients():
     reg, q = request.args.get("regular") == "1", request.args.get("q", "").strip().lower()
+    clean_photos()
     rows = db().execute("SELECT c.*, (SELECT COUNT(*) FROM orders o WHERE o.client_id=c.id) n FROM clients c "
                         + ("WHERE regular=1" if reg else "")).fetchall()
     rows = sorted([r for r in rows if not q or q in f"{r['name']} {r['phone'] or ''} {r['email'] or ''}".lower()],
                   key=lambda r: r["name"].lower())
-    return render("clients", rows=rows, reg=reg, q=q)
+    try: page = max(1, int(request.args.get("page", "1")))
+    except ValueError: page = 1
+    per = 50
+    pages = max(1, (len(rows) + per - 1) // per)
+    if page > pages: page = pages
+    rows = rows[(page - 1) * per: page * per]
+    return render("clients", rows=rows, reg=reg, q=q, page=page, pages=pages, per=per)
 
-@app.route("/clients/add", methods=["POST"])
-@manager_only
 def find_client_dupe(phone="", email="", exclude=None):
     """Похожий клиент по телефону или почте (защита от дублей)."""
     phone = re.sub(r"\D", "", phone or "")
@@ -3172,6 +3507,7 @@ def client_add():
 @app.route("/client/<int:cid>")
 @manager_only
 def client(cid):
+    clean_photos()
     c = get_client(cid)
     orders = db().execute("SELECT * FROM orders WHERE client_id=? ORDER BY id DESC", (cid,)).fetchall()
     portal_url = url_for("client_portal", token=ensure_portal_token(cid), _external=True) if request.args.get("portal") else None
@@ -3179,11 +3515,14 @@ def client(cid):
                               "WHERE o.client_id=?", (cid,)).fetchone()[0] or 0)
     amount = sum(float(o["amount"] or 0) for o in orders)
     active = [o for o in orders if not o["archived"]]
+    try:
+        last_days = ((date.today() - datetime.strptime(orders[-1]["created"], "%d.%m.%Y %H:%M").date()).days
+                     if orders else 0)
+    except (TypeError, ValueError):
+        last_days = 0
     stats = {"count": len(orders), "amount": amount, "paid": paid, "debt": amount - paid,
              "avg": (amount / len(active)) if active else 0,
-             "last": orders[0]["created"] if orders else "",
-             "days": ((date.today() - datetime.strptime(orders[-1]["created"], "%d.%m.%Y %H:%M").date()).days
-                      if orders else 0)}
+             "last": orders[0]["created"] if orders else "", "days": last_days}
     # история клиента одним списком: заказы, оплаты, письма (п.11)
     pays = db().execute("SELECT p.*, o.title otitle FROM payments p JOIN orders o ON o.id=p.order_id "
                         "WHERE o.client_id=? ORDER BY p.id DESC LIMIT 50", (cid,)).fetchall()
@@ -3199,8 +3538,16 @@ def client(cid):
         events.append((m["created"] or "", f"Письмо клиенту ({m['event'] or 'сообщение'}): {m['status']}",
                        url_for("order", oid=m["order_id"]) if m["order_id"] else ""))
     events.sort(key=lambda x: x[0] or "", reverse=True)
+    msgs = db().execute("SELECT m.*, o.title otitle FROM messages m JOIN orders o ON o.id=m.order_id "
+                        "WHERE o.client_id=? ORDER BY m.id DESC LIMIT 100", (cid,)).fetchall()
+    for m in msgs:
+        who = "клиент" if m["author_type"] == "client" else (m["author_name"] or "менеджер")
+        events.append((m["created"] or "", f"Сообщение ({who}) по заказу №{m['order_id']}: {m['text'][:80]}",
+                       url_for("order", oid=m["order_id"])))
+    events.sort(key=lambda x: _feed_key(x[0]), reverse=True)
+    merge_targets = [x for x in all_clients() if x["id"] != cid]
     return render("client", c=c, orders=orders, portal_url=portal_url, stats=stats,
-                  timeline=events[:60], ltv=paid, repeat=len(orders) >= 2,
+                  timeline=events[:60], ltv=paid, repeat=len(orders) >= 2, merge_targets=merge_targets,
                   rec_from=date.today().replace(month=1, day=1).isoformat())
 
 @app.route("/client/<int:cid>/edit", methods=["POST"])
@@ -3219,14 +3566,60 @@ def client_edit(cid):
     save_photo(get_client(cid), request.files.get("photo"))
     flash("Сохранено"); return redirect(url_for("client", cid=cid))
 
+def phone_digits(v):
+    """Цифры номера в международном виде: 8XXXXXXXXXX -> 7XXXXXXXXXX, 10 цифр -> 7 + цифры."""
+    d = re.sub(r"\D", "", v or "")
+    if len(d) == 11 and d.startswith("8"): return "7" + d[1:]
+    if len(d) == 10: return "7" + d
+    return d
+
+@app.route("/client/<int:cid>/merge", methods=["POST"])
+@manager_only
+def client_merge(cid):
+    """Объединить дубль: заказы, письма, шаблоны и контакты переходят к другому клиенту."""
+    c = get_client(cid)
+    try: tid = int(request.form.get("target") or 0)
+    except (TypeError, ValueError): tid = 0
+    if not tid or tid == cid:
+        flash("Выберите клиента, с которым объединить")
+        return redirect(url_for("client", cid=cid))
+    t = get_client(tid)
+    src_dir = client_dir(c)
+    n = db().execute("SELECT COUNT(*) FROM orders WHERE client_id=?", (cid,)).fetchone()[0]
+    moved_photo = ""
+    if not t["photo"] and c["photo"]:
+        src = client_dir(c) / c["photo"]
+        if src.is_file():
+            dst_dir = client_dir(t); dst_dir.mkdir(parents=True, exist_ok=True)
+            dst = dst_dir / f"photo_{cid}{src.suffix.lower()}"
+            try:
+                shutil.copy2(src, dst); moved_photo = dst.name
+            except OSError:
+                moved_photo = ""
+    portal = t["portal_token"] or c["portal_token"] or None
+    db().execute("UPDATE orders SET client_id=?, client=? WHERE client_id=?", (tid, t["name"], cid))
+    db().execute("UPDATE client_outbox SET client_id=? WHERE client_id=?", (tid, cid))
+    db().execute("UPDATE order_templates SET client_id=? WHERE client_id=?", (tid, cid))
+    db().execute("UPDATE clients SET phone=?,email=?,telegram=?,whatsapp=?,notes=?,regular=?,portal_token=?,photo=COALESCE(photo,?) WHERE id=?",
+                 (t["phone"] or c["phone"] or "", t["email"] or c["email"] or "",
+                  t["telegram"] or c["telegram"] or "", t["whatsapp"] or c["whatsapp"] or "",
+                  t["notes"] or c["notes"] or "", 1 if (t["regular"] or c["regular"]) else 0,
+                  portal, moved_photo or None, tid))
+    db().execute("DELETE FROM clients WHERE id=?", (cid,)); db().commit()
+    shutil.rmtree(src_dir, ignore_errors=True)
+    audit("merge", "client", tid, old=f"клиент №{cid} {c['name']}", new=f"клиент №{tid} {t['name']}",
+          note=f"перенесено заказов: {n}")
+    flash(f"Клиент «{c['name']}» объединён с «{t['name']}». Перенесено заказов: {n}")
+    return redirect(url_for("client", cid=tid))
+
 def chat_url(kind, v):
     """Ссылка на чат: WhatsApp - по номеру, Telegram - по @нику, номеру или ссылке."""
     v = (v or "").strip()
     if not v: return None
     if kind == "wa":
-        d = re.sub(r"\D", "", v); return f"https://wa.me/{d}" if d else None
+        d = phone_digits(v); return f"https://wa.me/{d}" if d else None
     if IS_URL(v): return v
-    if re.fullmatch(r"\+?[\d\s()\-]{6,}", v): return "https://t.me/+" + re.sub(r"\D", "", v)
+    if re.fullmatch(r"\+?[\d\s()\-]{6,}", v): return "https://t.me/+" + phone_digits(v)
     v = re.sub(r"^(?:t|telegram)\.me/", "", v)
     nick = re.sub(r"\W", "", v.lstrip("@")); return f"https://t.me/{nick}" if nick else None
 
@@ -3243,11 +3636,14 @@ def client_chat(cid, kind):
 @app.route("/client/<int:cid>/photo")
 def client_photo(cid):
     c = get_client(cid)
-    if not c["photo"]: abort(404)
+    if not c["photo"]:
+        app.logger.warning("Фото клиента №%s: в БД запись есть, файл не указан", cid); abort(404)
     if not is_mgr() and not db().execute("SELECT 1 FROM orders WHERE client_id=? AND assignee_id=?",
-                                         (cid, g.user["id"])).fetchone(): abort(403)
+                                         (cid, g.user["id"])).fetchone():
+        app.logger.warning("Фото клиента №%s: нет доступа у пользователя №%s", cid, g.user["id"]); abort(403)
     p = (client_dir(c) / c["photo"]).resolve()
-    if STORAGE_ROOT not in p.parents or not p.exists(): abort(404)
+    if STORAGE_ROOT not in p.parents or not p.exists():
+        app.logger.warning("Фото клиента №%s: файл %s не найден", cid, c["photo"]); abort(404)
     return send_file(p)
 
 @app.route("/client/<int:cid>/delete", methods=["POST"])
@@ -3290,8 +3686,17 @@ def index():
     sync_all(4)
     status, q = request.args.get("status", ""), request.args.get("q", "").strip()
     ex, due = request.args.get("exec", ""), request.args.get("due", "")
-    sort = request.args.get("sort", "new")
-    group = request.args.get("group") == "1"
+    # сортировка запоминается в сессии, если пользователь отправил форму фильтров
+    saved_view = session.get("index_view") or {}
+    if "sort" in request.args:
+        sort = request.args.get("sort", "new")
+        if sort not in ("new", "old", "deadline", "status"): sort = "new"
+        group = request.args.get("group") == "1"
+        session["index_view"] = {"sort": sort, "group": group}
+    else:
+        sort = saved_view.get("sort", "new")
+        if sort not in ("new", "old", "deadline", "status"): sort = "new"
+        group = bool(saved_view.get("group"))
     client = request.args.get("client", "")
     hasf = request.args.get("has", "")
     dpre = (request.args.get("d") or "").strip()        # дата из календаря для нового заказа
@@ -3364,12 +3769,17 @@ def index():
     tcounts = {r["order_id"]: (r["open"], r["total"]) for r in db().execute(
         "SELECT order_id, SUM(status<>'Выполнена' AND status<>'Отменена') open, COUNT(*) total FROM tasks GROUP BY order_id")}
     names = {u["id"]: u["full_name"] for u in db().execute("SELECT id, full_name FROM users")}
-    return render("index", orders=orders, counts=counts, total=len(allo), alerts=alerts, nfiles=nfiles,
+    remote_upd = None
+    if is_mgr():
+        if not app.config.get("TESTING"): remote_update_check()
+        remote_upd = update_notice()
+    return render("index", remote_upd=remote_upd, orders=orders, counts=counts, total=len(allo), alerts=alerts, nfiles=nfiles,
                   late_n=sum(1 for _, d in alerts if d[0] == "late"), names=names, statuses=STATUSES,
                   my_statuses=STATUSES if is_mgr() else (EXECUTOR_STATUSES if g.user["role"] == "executor" else []),
                   status=status, q=q, ex=ex, due=due, sort=sort, group=group, client=client, hasf=hasf, client_counts=client_counts, execs=executors() if is_mgr() else [],
                   regs={r["id"]: r["regular"] for r in db().execute("SELECT id, regular FROM clients")},
                   cmap=cmap, cls=all_clients() if is_mgr() else [],
+                  last_orders=({r['client_id']: r for r in db().execute("SELECT o.* FROM orders o JOIN (SELECT client_id, MAX(id) AS mid FROM orders WHERE client_id IS NOT NULL GROUP BY client_id) t ON t.mid=o.id")} if is_mgr() else {}),
                   tcounts=tcounts, new_deadline=dpre, new_open=bool(dpre),
                   page=page, pages=pages, per=per, filters=user_filters(), purl=index_page_url,
                   saved_query=request.query_string.decode("utf-8", "ignore"),
@@ -3410,6 +3820,29 @@ def new():
     flash(f"Заказ №{oid} создан, папка: {folder}")
     return redirect(url_for("order", oid=oid))
 
+def _feed_key(s):
+    """Ключ сортировки для двух форматов времени в истории общения."""
+    s = (s or "").strip()
+    for fmt, n in (("%d.%m.%Y %H:%M", 16), ("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16)):
+        try: return datetime.strptime(s[:n], fmt)
+        except (TypeError, ValueError): pass
+    return datetime.min
+
+def comm_feed(msgs, outbox):
+    """Одна лента: сообщения клиента и отправки из окна «Клиенту»."""
+    items = []
+    for m in msgs:
+        items.append({"kind": "msg", "at": m["created"] or "", "sort": _feed_key(m["created"]),
+                      "author": m["author_name"] or "", "author_type": m["author_type"], "text": m["text"] or ""})
+    for m in outbox:
+        label = CHANNEL_LABELS.get(m["channel"], m["channel"] or "")
+        event = EVENT_LABELS.get(m["event"], m["event"] or "")
+        items.append({"kind": "out", "at": m["created"] or "", "sort": _feed_key(m["created"]),
+                      "label": f"{label}: {event}", "status": m["status"], "error": m["error"] or "",
+                      "who": m["who"] or "", "text": m["body"] or ""})
+    items.sort(key=lambda x: x["sort"])
+    return items
+
 @app.route("/order/<int:oid>")
 def order(oid):
     o = get_order(oid)
@@ -3419,6 +3852,9 @@ def order(oid):
     files = db().execute("SELECT * FROM files WHERE order_id=? ORDER BY id DESC", (oid,)).fetchall()
     ex = db().execute("SELECT full_name FROM users WHERE id=?", (o["assignee_id"],)).fetchone()
     _tasks = tasks_for(oid)
+    msgs = db().execute("SELECT * FROM messages WHERE order_id=? ORDER BY id ASC", (oid,)).fetchall()
+    outbox = db().execute("SELECT * FROM client_outbox WHERE order_id=? ORDER BY id DESC LIMIT 20", (oid,)).fetchall()
+    feed = comm_feed(msgs, outbox)
     return render("order", o=o, statuses=STATUSES, execs=executors(), users=all_users(), cls=all_clients(), base=order_base(o), targets=[(k, KIND_LABELS[k]) for k in KINDS if can_upload_kind(o, k)],
                   target_kinds=[k for k in KINDS if can_upload_kind(o, k)], local=is_local(), arch_note=archive_note(o) if is_mgr() and not o["archived"] else "",
                   cl=get_client(o["client_id"]) if o["client_id"] else None, assignee=ex["full_name"] if ex else None,
@@ -3434,10 +3870,9 @@ def order(oid):
                   qreplies=db().execute("SELECT * FROM quick_replies ORDER BY id DESC LIMIT 12").fetchall(),
                   costs=costs_for(oid), margin=order_margin(o), doc_statuses=DOC_STATUSES,
                   audit_rows=db().execute("SELECT * FROM audit WHERE entity='order' AND entity_id=? ORDER BY id DESC LIMIT 60", (oid,)).fetchall(),
-                  outbox=db().execute("SELECT * FROM client_outbox WHERE order_id=? ORDER BY id DESC LIMIT 20", (oid,)).fetchall(),
+                  outbox=outbox, feed=feed, msgs=msgs,
                   notify_texts=message_templates(o), notify_url=session.pop("notify_url", ""),
-                  pay_url=pay_link_url(o, order_debt(o)), pay_token=ensure_pay_token(o),
-                  msgs=db().execute("SELECT * FROM messages WHERE order_id=? ORDER BY id ASC", (oid,)).fetchall())
+                  pay_url=pay_link_url(o, order_debt(o)), pay_token=ensure_pay_token(o))
 
 @app.route("/order/<int:oid>/edit", methods=["POST"])
 @manager_only
@@ -3798,8 +4233,18 @@ def money(v):
     return f"{v:,.2f}".replace(",", " ").replace(".", ",") + " ₽"
 app.jinja_env.filters["money"] = money
 
+def parse_money(v, default=0.0, lo=None):
+    """Сумма из формы: допускает запятую и пробелы, округляет до копеек."""
+    try:
+        d = Decimal(str(v if v is not None else "").replace(",", ".").replace("\u00a0", "").replace(" ", ""))
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+    d = d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    x = float(d)
+    return max(lo, x) if lo is not None else x
+
 def order_paid(oid):
-    return db().execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE order_id=?", (oid,)).fetchone()[0] or 0
+    return round(float(db().execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE order_id=?", (oid,)).fetchone()[0] or 0), 2)
 
 def order_seconds(oid):
     total = 0
@@ -3819,8 +4264,8 @@ def hourly_rate():
 @manager_only
 def order_finance(oid):
     o = get_order(oid)
-    try: amount = float((request.form.get("amount") or "0").replace(",", "."))
-    except ValueError: flash("Сумма должна быть числом"); return redirect(url_for("order", oid=oid))
+    amount = parse_money(request.form.get("amount"), default=None)
+    if amount is None: flash("Сумма должна быть числом"); return redirect(url_for("order", oid=oid))
     db().execute("UPDATE orders SET amount=? WHERE id=?", (amount, oid)); db().commit(); touch(oid)
     audit("amount", "order", oid, o["amount"], amount)
     flash("Стоимость заказа сохранена")
@@ -3830,8 +4275,7 @@ def order_finance(oid):
 @manager_only
 def order_payment(oid):
     o = get_order(oid)
-    try: amount = float((request.form.get("amount") or "0").replace(",", "."))
-    except ValueError: amount = 0
+    amount = parse_money(request.form.get("amount"), 0)
     if amount <= 0:
         flash("Сумма платежа должна быть больше нуля"); return redirect(url_for("order", oid=oid))
     note = (request.form.get("note") or "").strip()
@@ -3992,7 +4436,9 @@ def client_file_raw(token, fid):
 def client_annotate(token, fid):
     o = client_order_or_404(token)
     f = db().execute("SELECT * FROM files WHERE id=? AND order_id=?", (fid, o["id"])).fetchone() or abort(404)
-    text = (request.form.get("text") or "").strip()
+    if not rate_limit("annotate", 30, 600):
+        return simple_page("Замечание", "<p>Слишком много замечаний. Попробуйте через несколько минут.</p>"), 429
+    text = (request.form.get("text") or "").strip()[:1000]
     if not text: flash("Напишите замечание"); return redirect(url_for("client_view", token=token) + "#files")
     try: x = max(0.0, min(100.0, float(request.form.get("x") or 50))); y = max(0.0, min(100.0, float(request.form.get("y") or 50)))
     except ValueError: x = y = 50.0
@@ -4011,31 +4457,47 @@ def annotation_delete(oid, aid):
 
 # --- уведомления вне панели ---
 def notify_external(text):
+    """Отправляет уведомление. Возвращает (сколько каналов сработало, список ошибок)."""
+    ok, errors = 0, []
     token, chat = cfg("TELEGRAM_BOT_TOKEN", ""), cfg("TELEGRAM_CHAT_ID", "")
+    if token and not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token.strip()):
+        errors.append("Telegram: токен выглядит неверно (нужен вид 123456:ABC…)")
+        token = ""
+    chat_bad = False
+    if chat and (chat.startswith("http") or "/" in chat):
+        errors.append("Telegram: chat_id выглядит неверно (нужен number или @канал, а не ссылка)")
+        chat, chat_bad = "", True
     if token and chat:
         try:
             from urllib.request import urlopen, Request
             from urllib.parse import urlencode
             data = urlencode({"chat_id": chat, "text": text}).encode()
             urlopen(Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data), timeout=15).read()
-        except Exception:
-            pass
+            ok += 1
+        except Exception as e:
+            errors.append("Telegram: " + str(e)[:200])
+    elif token and not chat and not chat_bad:
+        errors.append("Telegram: не указан chat_id")
     host, user = cfg("SMTP_HOST", ""), cfg("SMTP_USER", "")
     if host:
         try:
             import smtplib
             from email.mime.text import MIMEText
             from email.header import Header
+            to = cfg("SMTP_TO", "")
+            if not to: raise ValueError("не указан адрес «Кому»")
             msg = MIMEText(text, "plain", "utf-8")
             msg["Subject"] = Header("Панель заказов", "utf-8")
             msg["From"] = cfg("SMTP_FROM", "") or user
-            msg["To"] = cfg("SMTP_TO", "")
+            msg["To"] = to
             port = int(cfg("SMTP_PORT", "465"))
             srv = smtplib.SMTP_SSL(host, port, timeout=20) if port == 465 else smtplib.SMTP(host, port, timeout=20)
             if user: srv.login(user, cfg("SMTP_PASS", ""))
             srv.send_message(msg); srv.quit()
-        except Exception:
-            pass
+            ok += 1
+        except Exception as e:
+            errors.append("Почта: " + str(e)[:200])
+    return ok, errors
 
 def push(text):
     """Внешнее уведомление в фоне, чтобы не тормозить запрос."""
@@ -4126,8 +4588,7 @@ def trash_restore(tid):
 def services_page():
     if request.method == "POST":
         name = (request.form.get("name") or "").strip()
-        try: price = float((request.form.get("price") or "0").replace(",", "."))
-        except ValueError: price = 0
+        price = parse_money(request.form.get("price"), 0)
         if name:
             db().execute("INSERT INTO services(name,price,unit) VALUES(?,?,?)", (name, price, request.form.get("unit", "шт"))); db().commit()
             flash("Услуга добавлена")
@@ -4182,7 +4643,7 @@ def quote_page(oid):
              f"<select name='service_id'>" + "".join(f"<option value='{s['id']}'>{_html.escape(s['name'])} — {money(s['price'])}</option>" for s in services) + "</select>"
              "<input name='qty' value='1' style='max-width:90px'><button>Добавить позицию</button></form>")
     body += (f"<div class='actions'><form method='post' action='{url_for('order_finance', oid=oid)}' style='display:inline'><input type='hidden' name='amount' value='{total:.2f}'><button>Записать сумму в заказ</button></form>"
-             f"<a class='btn' href='{url_for('order', oid=oid)}#notify'>✉ Отправить клиенту</a></div>")
+             f"<a class='btn' href='{url_for('order', oid=oid)}#msg'>✉ Отправить клиенту</a></div>")
     return simple_page(f"КП по заказу №{oid}", body, ".row{display:flex;gap:8px;margin:12px 0;flex-wrap:wrap}input,select,button{padding:8px}.actions{margin-top:16px;display:flex;gap:8px;flex-wrap:wrap}a.btn{display:inline-block;padding:8px 14px;border:1px solid #ccd5cf;border-radius:6px;color:#0f766e}details.box{margin:12px 0}@media print{body{background:#fff}a,form,.actions{display:none!important}}")
 
 @app.route("/order/<int:oid>/quote/add", methods=["POST"])
@@ -4192,8 +4653,7 @@ def quote_item_add(oid):
     sid = request.form.get("service_id", "")
     s = db().execute("SELECT * FROM services WHERE id=?", (int(sid),)).fetchone() if sid.isdigit() else None
     if not s: flash("Выберите услугу"); return redirect(url_for("quote_page", oid=oid))
-    try: qty = max(0.01, float((request.form.get("qty") or "1").replace(",", ".")))
-    except ValueError: qty = 1
+    qty = max(0.01, parse_money(request.form.get("qty"), 1))
     db().execute("INSERT INTO quote_items(order_id,name,qty,price) VALUES(?,?,?,?)", (oid, s["name"], qty, s["price"]))
     db().commit()
     return redirect(url_for("quote_page", oid=oid))
@@ -4423,7 +4883,7 @@ def calendar_ics():
                            f"Заказ №{t['order_id']}" + (f" · {t['order_title']}" if t["order_title"] else ""),
                            f"task-{t['id']}"))
     events.sort(key=lambda e: e[0])
-    stamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//OrdersPanel//Calendar//RU",
              "CALSCALE:GREGORIAN", "X-WR-CALNAME:Панель заказов"]
     for d, summary, desc, uid in events:
@@ -4668,8 +5128,11 @@ def verify_backup(p):
             import tempfile
             with tempfile.TemporaryDirectory() as td:
                 zf.extract("orders.db", td)
-                with sqlite3.connect(Path(td) / "orders.db") as c:
-                    if c.execute("PRAGMA integrity_check").fetchone()[0] != "ok": return False, "база внутри повреждена"
+                con = sqlite3.connect(Path(td) / "orders.db")
+                try:
+                    if con.execute("PRAGMA integrity_check").fetchone()[0] != "ok": return False, "база внутри повреждена"
+                finally:
+                    con.close()                      # на Windows без close() временную папку не удалить
         return True, "база целая"
     except Exception as e:
         return False, str(e)
@@ -4715,6 +5178,35 @@ def simple_page(title, body, css=""):
             f"<title>{_html.escape(title)}</title><style>{SIMPLE_CSS}{css}</style></head><body>"
             f"<p><a href='{url_for('index')}'>&larr; К заказам</a></p><h1>{_html.escape(title)}</h1>{msgs}{body}</body></html>")
 
+# ---------- страницы ошибок на русском ----------
+def _public_error(code, title, text):
+    """Простая страница ошибки. Работает и для клиентских ссылок, где входа нет."""
+    return simple_page(title, f"<p>{text}</p><p><a href='{url_for('index')}'>Перейти к заказам</a></p>"), code
+
+@app.errorhandler(403)
+def error_403(_e):
+    return _public_error(403, "Доступ закрыт", "У вас нет прав на это действие.")
+
+@app.errorhandler(404)
+def error_404(_e):
+    return _public_error(404, "Страница не найдена", "Страница удалена или адрес введён с ошибкой.")
+
+@app.errorhandler(405)
+def error_405(_e):
+    return _public_error(405, "Действие не разрешено", "Так это действие открыть нельзя. Вернитесь назад и повторите с кнопки.")
+
+@app.errorhandler(413)
+def error_413(_e):
+    return _public_error(413, "Файл слишком большой", "Файл больше допустимого размера. Загрузите файл меньшего размера.")
+
+@app.errorhandler(500)
+def error_500(e):
+    try: app.logger.error("Ошибка 500", exc_info=getattr(e, "original_exception", None))
+    except Exception: pass
+    try: db().rollback()
+    except Exception: pass
+    return _public_error(500, "Ошибка программы", "Программа не смогла выполнить действие. Попробуйте ещё раз. Если ошибка повторится, покажите файл app.log из папки программы.")
+
 # ---------- документы, заявки, деньги, безопасность (3.10) ----------
 DOC_STATUSES = ["Черновик", "Отправлено", "Согласовано", "Отказ"]
 
@@ -4740,7 +5232,7 @@ def quote_number(o):
 
 def quote_totals(o):
     items = db().execute("SELECT * FROM quote_items WHERE order_id=? ORDER BY id", (o["id"],)).fetchall()
-    base = sum(float(i["qty"] or 0) * float(i["price"] or 0) for i in items)
+    base = round(sum(float(i["qty"] or 0) * float(i["price"] or 0) for i in items), 2)
     try: disc = float(o["quote_discount"] or 0)
     except (TypeError, ValueError): disc = 0
     disc = max(0.0, min(disc, 100.0))
@@ -4914,6 +5406,102 @@ def smtp_send(to, subject, text, html_body=None):
     except Exception as ex:
         return False, str(ex)[:300]
 
+CHANNEL_LABELS = {"email": "Почта", "tg": "Telegram", "wa": "WhatsApp"}
+EVENT_LABELS = {"custom": "Своё сообщение", "approve": "Материалы готовы", "ready": "Заказ готов",
+                "remind": "Напоминание о сроке", "debt": "Напоминание об оплате"}
+app.jinja_env.globals["CHANNEL_LABELS"] = CHANNEL_LABELS
+app.jinja_env.globals["EVENT_LABELS"] = EVENT_LABELS
+
+def mark_client_replied(oid):
+    """Клиент ответил: снимаем флажок «ждём ответа» со всех отправок заказа."""
+    try:
+        db().execute("UPDATE client_outbox SET replied=1, replied_at=? WHERE order_id=? AND COALESCE(replied,0)=0",
+                     (iso_now(), oid)); db().commit()
+    except sqlite3.Error:
+        pass
+
+def _mail_text(msg, limit=4000):
+    """Текст письма без HTML и без цитат предыдущих писем."""
+    parts = []
+    walk = msg.walk() if msg.is_multipart() else [msg]
+    for part in walk:
+        if part.get_content_type() != "text/plain": continue
+        if "attachment" in (part.get("Content-Disposition") or ""): continue
+        raw = part.get_payload(decode=True) or b""
+        try: parts.append(raw.decode(part.get_content_charset() or "utf-8", "replace"))
+        except (LookupError, UnicodeError): parts.append(raw.decode("utf-8", "replace"))
+    lines = [ln for ln in "\n".join(parts).splitlines() if not ln.strip().startswith(">")]
+    return "\n".join(lines).strip()[:limit]
+
+def imap_configured():
+    return bool(cfg("IMAP_HOST", "") and cfg("IMAP_USER", "") and cfg("IMAP_PASS", ""))
+
+def fetch_imap_replies(limit=20):
+    """Читает непрочитанные письма и добавляет ответы клиентов в историю заказов."""
+    import imaplib, email as _email
+    from email.header import decode_header, make_header
+    from email.utils import parseaddr
+    host = cfg("IMAP_HOST", "")
+    try: port = int(cfg("IMAP_PORT", "993") or 993)
+    except (TypeError, ValueError): port = 993
+    user, password = cfg("IMAP_USER", ""), cfg("IMAP_PASS", "")
+    folder = cfg("IMAP_FOLDER", "INBOX") or "INBOX"
+    if not (host and user and password): return 0, "IMAP не настроен"
+    srv = (imaplib.IMAP4_SSL(host, port, timeout=30) if str(cfg("IMAP_SSL", "1")) != "0"
+           else imaplib.IMAP4(host, port, timeout=30))
+    n = 0
+    try:
+        srv.login(user, password)
+        srv.select(folder)
+        typ, data = srv.search(None, "UNSEEN")
+        ids = (data[0].split() if data and data[0] else [])[-max(1, int(limit)):]
+        for iid in ids:
+            typ, msgdata = srv.fetch(iid, "(RFC822)")
+            raw = next((x[1] for x in msgdata if isinstance(x, tuple)), None)
+            if not raw: continue
+            msg = _email.message_from_bytes(raw)
+            frm = (parseaddr(msg.get("From", ""))[1] or "").strip().lower()
+            try: subj = str(make_header(decode_header(msg.get("Subject") or ""))).strip()
+            except (LookupError, UnicodeError): subj = msg.get("Subject") or ""
+            if not frm:
+                srv.store(iid, "+FLAGS", "\\Seen"); continue
+            cl = db().execute("SELECT * FROM clients WHERE lower(COALESCE(email,''))=?", (frm,)).fetchone()
+            if not cl:
+                srv.store(iid, "+FLAGS", "\\Seen"); continue
+            o = db().execute("SELECT * FROM orders WHERE client_id=? ORDER BY (status<>'Выполнен'), id DESC LIMIT 1",
+                             (cl["id"],)).fetchone()
+            if not o:
+                srv.store(iid, "+FLAGS", "\\Seen"); continue
+            text = _mail_text(msg) or subj or "(письмо без текста)"
+            body = f"Письмо с почты" + (f" · {subj}" if subj else "") + f"\n{text}"
+            db().execute("INSERT INTO messages(order_id,author_type,author_name,text,created) VALUES(?,?,?,?,?)",
+                         (o["id"], "client", f"{cl['name']} (почта)", body[:4000],
+                          datetime.now().strftime("%d.%m.%Y %H:%M")))
+            db().commit(); touch(o["id"]); mark_client_replied(o["id"])
+            push(f"✉ Ответ клиента «{cl['name']}» по заказу №{o['id']}: {text[:200]}")
+            srv.store(iid, "+FLAGS", "\\Seen")
+            n += 1
+        return n, ""
+    finally:
+        try: srv.logout()
+        except Exception: pass
+
+def imap_loop():
+    """Фоновая проверка почты, если IMAP настроен."""
+    time.sleep(90)
+    while True:
+        try:
+            if imap_configured():
+                with app.app_context():
+                    n, err = fetch_imap_replies()
+                    if err: log.warning("IMAP: %s", err)
+                    elif n: log.info("IMAP: добавлено ответов клиентов: %s", n)
+        except Exception as e:
+            log.warning("IMAP: %s", e)
+        try: minutes = max(1, int(cfg("IMAP_INTERVAL", "10") or 10))
+        except (TypeError, ValueError): minutes = 10
+        time.sleep(minutes * 60)
+
 def client_notify(o, event, text, channel="email", subject="", to=""):
     cl = get_client(o["client_id"]) if o["client_id"] else None
     to = (to or (cl["email"] if cl else "") or "").strip()
@@ -4927,67 +5515,143 @@ def client_notify(o, event, text, channel="email", subject="", to=""):
     db().commit()
     return ok, err, to
 
+MSG_TEMPLATE_LABELS = {"approve": "Материалы готовы к согласованию", "ready": "Заказ готов",
+                     "remind": "Напоминание о сроке", "debt": "Напоминание об оплате",
+                     "custom": "Своё сообщение"}
+MSG_TEMPLATE_DEFAULTS = {
+    "approve": "Здравствуйте! По заказу №{id} «{title}» готовы материалы для согласования.\n"
+               "Посмотреть и оставить замечания: {link}",
+    "ready": "Здравствуйте! Заказ №{id} «{title}» готов. Все файлы доступны по ссылке: {link}",
+    "remind": "Здравствуйте! Напоминаем о заказе №{id} «{title}»{deadline}. Ссылка: {link}",
+    "debt": "Здравствуйте! Напоминаем об оплате по заказу №{id} «{title}». Сумма к оплате: {debt}",
+    "custom": "Здравствуйте, {hi}!",
+}
+
+def saved_msg_templates():
+    try:
+        d = json.loads(kv_get("msg_templates", "") or "{}")
+    except (TypeError, ValueError):
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+def _fill_tpl(t, vals):
+    for k, v in vals.items(): t = str(t).replace("{" + k + "}", str(v))
+    return t
+
 def message_templates(o):
-    """Готовые тексты для клиента."""
+    """Готовые тексты для клиента. Меняются в Настройки → Шаблоны сообщений."""
     link = url_for("client_view", token=ensure_share_token(o["id"]), _external=True)
     cl = get_client(o["client_id"]) if o["client_id"] else None
     hi = (cl["name"] if cl else (o["client"] or "")) or "Здравствуйте"
-    return {
-        "approve": (f"Здравствуйте! По заказу №{o['id']} «{o['title']}» готовы материалы для согласования.\n"
-                    f"Посмотреть и оставить замечания: {link}"),
-        "ready": (f"Здравствуйте! Заказ №{o['id']} «{o['title']}» готов. Все файлы доступны по ссылке: {link}"),
-        "remind": (f"Здравствуйте! Напоминаем о заказе №{o['id']} «{o['title']}»"
-                   + (f", срок {o['deadline']}" if o["deadline"] else "") + f". Ссылка: {link}"),
-        "debt": (f"Здравствуйте! Напоминаем об оплате по заказу №{o['id']} «{o['title']}». "
-                 f"Сумма к оплате: {money(max(0, float(o['amount'] or 0) - order_paid(o['id'])))}"),
-        "custom": f"Здравствуйте, {hi}!",
-    }
+    vals = {"id": o["id"], "title": o["title"], "link": link, "hi": hi,
+            "deadline": (f", срок {o['deadline']}" if o["deadline"] else ""),
+            "debt": money(max(0, float(o["amount"] or 0) - order_paid(o["id"])))}
+    saved = saved_msg_templates()
+    return {k: _fill_tpl(saved.get(k) or d, vals) for k, d in MSG_TEMPLATE_DEFAULTS.items()}
+
+@app.route("/settings/messages", methods=["GET", "POST"])
+@manager_only
+def settings_messages():
+    if request.method == "POST":
+        if request.form.get("reset"):
+            kv_set("msg_templates", "")
+            flash("Шаблоны возвращены к стандартным")
+        else:
+            d = {k: (request.form.get(k) or "").strip()[:5000] for k in MSG_TEMPLATE_DEFAULTS}
+            kv_set("msg_templates", json.dumps(d, ensure_ascii=False))
+            flash("Шаблоны сохранены")
+        return redirect(url_for("settings_messages"))
+    return render("settings_messages", defaults=MSG_TEMPLATE_DEFAULTS, saved=saved_msg_templates(),
+                  labels=MSG_TEMPLATE_LABELS)
 
 @app.route("/order/<int:oid>/notify", methods=["POST"])
 @manager_only
 def order_notify(oid):
     o = get_order(oid)
     channel = request.form.get("channel", "email")
+    if channel not in ("email", "tg", "wa"):
+        flash("Неизвестный канал отправки")
+        return redirect(url_for("order", oid=oid) + "#msg")
     event = request.form.get("event", "custom")
-    text = (request.form.get("text") or "").strip() or message_templates(o).get(event, "")
-    subject = (request.form.get("subject") or f"Заказ №{o['id']}: {o['title']}").strip()
-    if not text: flash("Пустое сообщение"); return redirect(url_for("order", oid=oid) + "#notify")
+    text = (request.form.get("text") or "").strip()[:8000] or message_templates(o).get(event, "")
+    subject = ((request.form.get("subject") or f"Заказ №{o['id']}: {o['title']}").strip())[:300]
+    if not text: flash("Пустое сообщение"); return redirect(url_for("order", oid=oid) + "#msg")
     if channel == "email":
         ok, err, to = client_notify(o, event, text, "email", subject)
         flash(f"Письмо отправлено на {to}" if ok else f"Не отправлено: {err}")
-    else:
-        cl = get_client(o["client_id"]) if o["client_id"] else None
-        val = (cl["telegram"] if channel == "tg" else cl["whatsapp"]) if cl else ""
-        url = chat_url("tg" if channel == "tg" else "wa", val or "") if val else None
-        db().execute("INSERT INTO client_outbox(order_id,client_id,channel,event,status,error,created,who,subject,body) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                     (o["id"], o["client_id"], channel, event, "manual", None, iso_now(), actor(), subject, text)); db().commit()
-        flash("Текст скопирован — вставьте его в чат с клиентом" if not url else "Открываю чат с клиентом")
-        if url:
-            session["notify_url"] = url
-    return redirect(url_for("order", oid=oid) + "#notify")
+        return redirect(url_for("order", oid=oid) + "#msg")
+    cl = get_client(o["client_id"]) if o["client_id"] else None
+    val = (cl["telegram"] if channel == "tg" else cl["whatsapp"]) if cl else ""
+    url = chat_url("tg" if channel == "tg" else "wa", val or "") if val else None
+    title = "Telegram" if channel == "tg" else "WhatsApp"
+    err = None if url else f"У клиента не указан {title}"
+    db().execute("INSERT INTO client_outbox(order_id,client_id,channel,event,status,error,created,who,subject,body) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                 (o["id"], o["client_id"], channel, event, "manual" if url else "error", err,
+                  iso_now(), actor(), subject, text)); db().commit()
+    if not url:
+        flash(f"Не отправлено: {err}. Заполните контакт в карточке клиента")
+        return redirect(url_for("order", oid=oid) + "#msg")
+    return redirect(url)                         # сразу открываем чат с клиентом
+
+@app.route("/order/<int:oid>/replied", methods=["POST"])
+@manager_only
+def order_replied(oid):
+    o = get_order(oid)
+    mark_client_replied(oid)
+    audit("replied", "order", oid, note="клиент ответил")
+    flash("Отмечено: клиент ответил")
+    return redirect(url_for("order", oid=oid) + "#msg")
+
+@app.route("/order/<int:oid>/outbox/<int:mid>/resend", methods=["POST"])
+@manager_only
+def outbox_resend(oid, mid):
+    """Повторная отправка из журнала: почта - сразу, Telegram/WhatsApp - открыть чат."""
+    o = get_order(oid)
+    m = db().execute("SELECT * FROM client_outbox WHERE id=? AND order_id=?", (mid, oid)).fetchone() or abort(404)
+    channel = m["channel"] or "email"
+    body = (m["body"] or "").strip()
+    if not body:
+        flash("В этой записи нет текста — повторить нельзя")
+        return redirect(url_for("order", oid=oid) + "#msg")
+    if channel == "email":
+        ok, err, to = client_notify(o, m["event"] or "custom", body, "email", m["subject"] or "")
+        flash(f"Письмо отправлено на {to}" if ok else f"Не отправлено: {err}")
+        return redirect(url_for("order", oid=oid) + "#msg")
+    cl = get_client(o["client_id"]) if o["client_id"] else None
+    val = (cl["telegram"] if channel == "tg" else cl["whatsapp"]) if cl else ""
+    url = chat_url("tg" if channel == "tg" else "wa", val or "") if val else None
+    title = "Telegram" if channel == "tg" else "WhatsApp"
+    err = None if url else f"У клиента не указан {title}"
+    db().execute("INSERT INTO client_outbox(order_id,client_id,channel,event,status,error,created,who,subject,body) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                 (o["id"], o["client_id"], channel, m["event"], "manual" if url else "error", err,
+                  iso_now(), actor(), m["subject"], body)); db().commit()
+    if not url:
+        flash(f"Не отправлено: {err}")
+        return redirect(url_for("order", oid=oid) + "#msg")
+    return redirect(url)
 
 # --- затраты и маржа ---
 def costs_for(oid):
     return db().execute("SELECT * FROM order_costs WHERE order_id=? ORDER BY id DESC", (oid,)).fetchall()
 
 def costs_sum(oid):
-    return float(db().execute("SELECT COALESCE(SUM(amount),0) FROM order_costs WHERE order_id=?", (oid,)).fetchone()[0] or 0)
+    return round(float(db().execute("SELECT COALESCE(SUM(amount),0) FROM order_costs WHERE order_id=?", (oid,)).fetchone()[0] or 0), 2)
 
 def order_margin(o):
     sec = order_seconds(o["id"]); rate = hourly_rate()
-    time_cost = sec / 3600 * rate
+    time_cost = round(sec / 3600 * rate, 2)
     extra = costs_sum(o["id"])
-    amount = float(o["amount"] or 0)
+    amount = round(float(o["amount"] or 0), 2)
+    cost = round(time_cost + extra, 2)
     return {"hours": sec / 3600, "rate": rate, "time_cost": time_cost, "extra": extra,
-            "cost": time_cost + extra, "amount": amount, "margin": amount - time_cost - extra}
+            "cost": cost, "amount": amount, "margin": round(amount - cost, 2)}
 
 @app.route("/order/<int:oid>/cost/add", methods=["POST"])
 @manager_only
 def cost_add(oid):
     o = get_order(oid)
     title = (request.form.get("title") or "").strip()
-    try: amount = float((request.form.get("amount") or "0").replace(",", "."))
-    except ValueError: amount = 0
+    amount = parse_money(request.form.get("amount"), 0)
     if not title or not amount:
         flash("Укажите название и сумму затраты"); return redirect(url_for("order", oid=oid) + "#money")
     db().execute("INSERT INTO order_costs(order_id,title,amount,created,who) VALUES(?,?,?,?,?)",
@@ -5027,7 +5691,7 @@ def repeat_order(oid, days=None):
         db().execute("INSERT INTO tasks(order_id,title,description,assignee_id,due,status,priority,created,updated,created_by) "
                      "VALUES(?,?,?,?,?,?,?,?,?,?)",
                      (nid, t["title"], t["description"], t["assignee_id"], due_t, "Новая", t["priority"],
-                      iso_now(), iso_now(), (getattr(g, "user", None) or {}).get("id")))
+                      iso_now(), iso_now(), (g.user["id"] if getattr(g, "user", None) else None)))
     db().commit()
     audit("repeat", "order", nid, note=f"повтор заказа №{oid}")
     return nid
@@ -5095,11 +5759,26 @@ def burning_items(uid=None):
                          f"AND t.due IS NOT NULL AND t.due<>'' AND {twhere} ORDER BY t.due", targs).fetchall()
     return orders, tasks
 
+def awaiting_replies():
+    """Заказы, где отправили клиенту, а ответа нет дольше N дней."""
+    try: days = max(1, int(cfg("REPLY_REMIND_DAYS", "2") or 2))
+    except (TypeError, ValueError): days = 2
+    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    where, args = ("1=1", []) if can_view_all() else ("o.assignee_id=?", [g.user["id"] if g.user else -1])
+    return db().execute(
+        "SELECT o.*, MAX(c.created) last_at, COUNT(c.id) n FROM orders o "
+        "JOIN client_outbox c ON c.order_id=o.id "
+        f"WHERE o.archived=0 AND o.status<>'Выполнен' AND COALESCE(c.replied,0)=0 "
+        f"AND c.status IN ('ok','manual') AND {where} "
+        "GROUP BY o.id HAVING MAX(c.created)<=? ORDER BY last_at", args + [cutoff]).fetchall()
+
 @app.route("/today")
 def today_page():
     orders, tasks = burning_items()
+    try: rdays = max(1, int(cfg("REPLY_REMIND_DAYS", "2") or 2))
+    except (TypeError, ValueError): rdays = 2
     return render("today", orders=orders, tasks=tasks, today=date.today().isoformat(),
-                  soon=(date.today() + timedelta(days=7)).isoformat(),
+                  soon=(date.today() + timedelta(days=7)).isoformat(), awaiting=awaiting_replies(), reply_days=rdays,
                   names={u["id"]: u["full_name"] for u in db().execute("SELECT id, full_name FROM users")})
 
 @app.route("/board")
@@ -5301,7 +5980,7 @@ def rate_limit(kind, limit, seconds, ip=None):
         return True
 
 def order_debt(o):
-    return max(0.0, float(o["amount"] or 0) - float(order_paid(o["id"]) or 0))
+    return round(max(0.0, float(o["amount"] or 0) - float(order_paid(o["id"]) or 0)), 2)
 
 # --- оплата по ссылке ---
 def ensure_pay_token(o):
@@ -5352,7 +6031,9 @@ def pay_report(token):
     recent = db().execute("SELECT 1 FROM pay_links WHERE order_id=? AND reported>?",
                           (o["id"], (datetime.now() - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"))).fetchone()
     if not recent:
-        db().execute("INSERT INTO pay_links(order_id,token,amount,created,reported,note,who) VALUES(?,?,?,?,?,?,?)",
+        db().execute("INSERT INTO pay_links(order_id,token,amount,created,reported,note,who) VALUES(?,?,?,?,?,?,?) "
+                     "ON CONFLICT(token) DO UPDATE SET order_id=excluded.order_id, amount=excluded.amount, "
+                     "reported=excluded.reported, note=excluded.note, who=excluded.who",
                      (o["id"], token, amount, iso_now(), iso_now(), "клиент сообщил об оплате", "клиент"))
         db().execute("INSERT INTO payments(order_id,amount,note,who,created) VALUES(?,?,?,?,?)",
                      (o["id"], amount, "онлайн: сообщено клиентом", "клиент", iso_now()))
@@ -5894,7 +6575,7 @@ def api_notif():
 
 # ---------- оформление ----------
 PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>{{ (section ~ ' — ') if section }}Панель заказов</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="csrf" content="{{ csrf_token() }}"><title>{{ (section ~ ' — ') if section }}Панель заказов</title>
 <link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#232629">
 <link rel="icon" href="/icon-192.png" sizes="192x192" type="image/png">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -5916,19 +6597,21 @@ main{max-width:1180px;margin:0 auto;padding:24px}
 .tab{padding:6px 12px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);font-size:14px}
 .tab.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}.tab b{margin-left:6px;opacity:.7}
 .alerts{margin-bottom:12px}.alerts>summary{cursor:pointer;background:var(--panel);border:1px solid var(--line);border-radius:5px;padding:9px 14px;font-size:14px}.alerts[open]>summary{margin-bottom:8px}.alerts .late-t{color:var(--warn);font-weight:600}
-.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}.filters input,.filters select{width:auto;flex:1;min-width:140px}.filters button{margin:0;flex:none}.filters a{align-self:center;font-size:13px}
+.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}.filters input:not([type=checkbox]):not([type=radio]),.filters select{width:auto;flex:1;min-width:140px}.filters button{margin:0;flex:none}.filters a{align-self:center;font-size:13px}.filters .chk{flex:0 0 auto;min-width:0}.filters .chk input[type=checkbox]{flex:none;min-width:0;width:46px}
 .stform{display:flex;gap:4px;align-items:center;margin-top:6px}.stform select{width:auto;padding:3px 6px;font-size:12px}.stform button{margin:0;padding:3px 8px;font-size:12px}
 .nf a{display:inline-block;color:var(--mute);white-space:nowrap}.nf a{margin-right:8px}.nf a:hover{color:var(--accent)}
 .dlg{border:1px solid var(--line);border-radius:var(--radius);padding:20px;background:var(--panel);color:var(--ink);width:min(460px,92vw);max-height:90vh;overflow:auto;box-shadow:var(--shadow-lg)}
 .dlg::backdrop{background:rgba(0,0,0,.45)}
 .dlg form{margin:0}.dlg .dlg-h{display:flex;align-items:center;gap:10px;margin-bottom:4px}.dlg .dlg-h h2{margin:0}
 .dlg-x{margin:0 0 0 auto;padding:3px 9px;background:transparent;color:var(--mute);border:1px solid var(--line);font-weight:400}
+.client-info{display:none;margin:6px 0 10px;padding:8px;border:1px solid var(--line);border-radius:6px;font-size:13px}.client-info a{font-size:12px}
 .tabs .newbtn{margin:0 0 0 auto;padding:6px 12px;font-size:14px}
-.grid{display:grid;grid-template-columns:1fr 340px;gap:24px;align-items:start}
+.grid{display:grid;grid-template-columns:1fr 340px;gap:24px;align-items:start}.grid>div{min-width:0}
 .grid.one{grid-template-columns:1fr}
 @media(max-width:860px){.grid{grid-template-columns:1fr}}
 .box{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:20px;margin-bottom:20px;box-shadow:var(--shadow)}
 .box h2{font-size:17px;margin:0 0 14px;font-weight:600;letter-spacing:-.01em}
+.paybox{padding:0}.paybox>summary{list-style:none;cursor:pointer;padding:20px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}.paybox>summary::-webkit-details-marker{display:none}.paybox>summary h2{margin:0}.paybox-summeta{margin-left:auto;font-size:13px}.paybox[open]>summary{border-bottom:1px solid var(--line)}.paybox-body{padding:16px 20px 20px}.paybox>summary::after{content:'▾';font-size:14px;color:var(--mute);transition:transform .15s}.paybox:not([open])>summary::after{transform:rotate(-90deg)}
 table{width:100%;border-collapse:separate;border-spacing:0}
 .client-group td{background:var(--panel,#f4f6f4);font-size:13px;padding:6px 10px;border-top:2px solid var(--line,#d9e0dc)}
 th,td{text-align:left;padding:11px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;color:var(--mute);font-weight:600;text-transform:uppercase;letter-spacing:.04em;background:var(--panel);position:sticky;top:0}tr:last-child td{border-bottom:0}
@@ -5948,6 +6631,7 @@ button.ghost{background:transparent;color:var(--warn);border:1px solid var(--lin
 .row{display:flex;gap:10px}.row>*{flex:1}.inline{display:flex;gap:6px;margin:0}.inline input{width:140px}.inline button{margin:0;padding:3px 9px}
 input[type=checkbox],input[type=radio]{width:auto}.chk{display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px}
 .ph{width:84px;height:84px;object-fit:cover;border-radius:50%;border:1px solid var(--line);flex:none}.ph.sm{width:40px;height:40px}
+.ph[hidden],.ini[hidden]{display:none!important}
 .cl{display:flex;gap:14px;align-items:flex-start}.star{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
 .who{display:flex;gap:10px;align-items:center}
 .av-wrap{position:relative;display:inline-block;outline:none;flex:none;cursor:default}
@@ -5964,6 +6648,7 @@ input[type=checkbox],input[type=radio]{width:auto}.chk{display:flex;gap:8px;alig
 .drawer a{display:block;padding:11px 20px;color:var(--ink)}.drawer a:hover{background:var(--bg);text-decoration:none}
 .drawer a.cur{border-left:3px solid var(--accent);padding-left:17px;color:var(--accent);font-weight:600}
 .d-head{padding:4px 20px 14px}.d-sep{height:1px;background:var(--line);margin:8px 0}.d-foot{margin-top:auto;padding:14px 20px 4px;font-size:12px;word-break:break-all}
+.drawer .d-link{display:block;width:100%;padding:11px 20px;text-align:left;background:none;border:0;color:var(--ink);font:inherit;cursor:pointer}.drawer .d-link:hover{background:var(--bg)}
 @media(prefers-reduced-motion:reduce){.drawer,.scrim{transition:none}}
 .crumb{border-left:1px solid var(--line);padding-left:16px;font-size:17px}.crumb b{color:var(--accent)}
 .pfmenu{position:relative;align-self:center}
@@ -5973,11 +6658,18 @@ input[type=checkbox],input[type=radio]{width:auto}.chk{display:flex;gap:8px;alig
 .pfpanel[hidden]{display:none}
 .pfpanel a{display:flex;justify-content:space-between;gap:16px;padding:9px 16px;color:var(--ink)}.pfpanel a:hover{background:var(--bg);text-decoration:none}
 .badge{display:inline-block;min-width:22px;padding:0 7px;border-radius:11px;background:var(--line);color:var(--ink);font-size:12px;font-weight:600;text-align:center;line-height:20px}
-.badge.warn{background:var(--warn);color:var(--accent-ink)}.badge.ok{background:var(--accent);color:var(--accent-ink)}
+.badge.warn{background:var(--warn);color:var(--accent-ink)}.badge.ok{background:var(--accent);color:var(--accent-ink)}.badge.portfolio{background:var(--soon);color:var(--accent-ink);text-decoration:none;white-space:nowrap}
+.hpill{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;font-size:13px;font-weight:600;white-space:nowrap;text-decoration:none;color:var(--ink);background:linear-gradient(180deg,#373c42,#282c30);border:1px solid rgba(255,255,255,.07);box-shadow:var(--raise)}
+.hpill:hover{background:linear-gradient(180deg,#3d434a,#2c3035);box-shadow:var(--raise),0 0 14px rgba(47,168,255,.18)}
+.hpill.late{color:#ff9a9a;border-color:rgba(255,90,90,.35);box-shadow:var(--raise),0 0 14px rgba(255,70,70,.18)}
+.hpill.late:hover{background:linear-gradient(180deg,#3d434a,#2c3035);box-shadow:var(--raise),0 0 16px rgba(255,70,70,.28)}
+.hpill.soon{color:var(--soon);border-color:rgba(255,196,0,.3);box-shadow:var(--raise),0 0 14px rgba(255,196,0,.15)}
+.hpill.soon:hover{background:linear-gradient(180deg,#3d434a,#2c3035);box-shadow:var(--raise),0 0 16px rgba(255,196,0,.25)}
 .pfc{font-size:13px;white-space:nowrap}.pfc.ok{color:var(--accent)}.pfc.no{color:var(--warn)}
 .ovbox{overflow:visible}
-@media(max-width:700px){main{padding:12px}.box{padding:12px}header{padding:10px 12px;gap:8px}.me{display:none}.crumb{padding-left:8px;font-size:14px}.ovbox{overflow-x:auto}.pfpanel{min-width:0;max-width:92vw}.taskpop{min-width:0;max-width:92vw}.dlg{width:94vw;padding:14px}.row{flex-direction:column}.inline{flex-wrap:wrap}.filters input,.filters select{min-width:0;flex:1 1 100%}.fhead{flex-direction:column;align-items:stretch}.ftools{margin-left:0;justify-content:flex-start}.thumbs img{height:90px}.smp{width:84px;height:100px}.taskbtn{padding:5px 10px;font-size:13px}.box table{min-width:0} .box{overflow-x:auto}.th-wrap{overflow-x:auto}}
+@media(max-width:700px){main{padding:12px}.box{padding:12px}header{padding:10px 12px;gap:8px}.me{display:none}.crumb{padding-left:8px;font-size:14px}.ovbox{overflow-x:auto}.pfpanel{min-width:0;max-width:92vw}.taskpop{min-width:0;max-width:92vw}.dlg{width:94vw;padding:14px}.row{flex-direction:column}.inline{flex-wrap:wrap}.filters input,.filters select{min-width:0;flex:1 1 100%}.fhead{flex-direction:column;align-items:stretch}.ftools{margin-left:0;justify-content:flex-start}.thumbs img{height:90px}.smp{width:84px;height:100px}.taskbtn{padding:5px 10px;font-size:13px}.box table{min-width:0} .box{overflow-x:auto}.th-wrap{overflow-x:auto}.paybox>summary{padding:14px}.paybox-body{padding:12px 14px 14px}}
 @media(max-width:480px){main{padding:8px}header h1{font-size:16px}.crumb{font-size:13px}table{font-size:12px}th,td{padding:6px 4px}.box{padding:10px}.narrow{margin:20px auto}.tabs .tab{padding:5px 9px;font-size:13px}.badge{font-size:11px}.pfbtn{padding:5px 9px;font-size:13px}}
+@media(max-width:700px){.kpi{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.kpi>div{min-width:0}input,select,textarea{font-size:16px}button{min-height:40px}.tabs{flex-wrap:nowrap;overflow-x:auto}.taskpop{position:fixed!important;left:8px!important;right:8px!important;top:auto!important;bottom:8px;width:auto!important;max-width:none!important;max-height:72vh}.grid{gap:14px}}
 .thumbs{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.thumbs img{height:150px;border:1px solid var(--line);border-radius:4px}
 .smp{width:120px;height:150px;object-fit:cover;border:1px solid var(--line);border-radius:4px;flex:none}
 .sw{display:flex;gap:6px;margin:6px 0}.sw span{width:22px;height:22px;border-radius:50%;border:1px solid var(--line)}
@@ -6075,7 +6767,7 @@ button.ghost:hover,.taskbtn:hover,.pfbtn:hover,.tl:hover{background:linear-gradi
 .burger span{background:#d3dbe4}
 .badge{background:#3a4046;color:#cfd8e1;border-radius:999px;box-shadow:inset 1px 1px 3px rgba(0,0,0,.45)}
 .badge.warn{background:linear-gradient(180deg,#ff8a8a,#e54848);color:#200606;box-shadow:0 0 12px rgba(255,122,122,.5)}
-.badge.ok{background:var(--blue);color:var(--accent-ink);box-shadow:0 0 12px rgba(47,168,255,.45)}
+.badge.ok{background:var(--blue);color:var(--accent-ink);box-shadow:0 0 12px rgba(47,168,255,.45)}.badge.portfolio{background:var(--soon);color:var(--accent-ink);box-shadow:none;text-decoration:none}
 .st{border-radius:999px;padding:3px 11px;font-weight:600;letter-spacing:.01em}
 th{color:#93a1af;background:rgba(36,40,44,.92);letter-spacing:.06em}
 th,td{border-bottom:1px solid rgba(255,255,255,.055)}
@@ -6097,6 +6789,7 @@ tbody tr[data-href]:hover{background:rgba(47,168,255,.07)}
 .drawer{background:linear-gradient(180deg,#2c3035,#212428);border-right:1px solid rgba(255,255,255,.06);box-shadow:14px 0 44px rgba(0,0,0,.6)}
 .drawer a{border-radius:12px;margin:2px 10px;padding:11px 14px}
 .drawer a:hover{background:rgba(255,255,255,.05)}
+.drawer .d-link{border-radius:12px;margin:2px 10px;padding:11px 14px;width:calc(100% - 20px)}.drawer .d-link:hover{background:rgba(255,255,255,.05)}
 .drawer a.cur{border-left:0;padding-left:14px;background:rgba(47,168,255,.14);color:#8fd6ff;box-shadow:inset 0 0 0 1px rgba(47,168,255,.28),0 0 18px rgba(47,168,255,.14)}
 .d-sep{background:rgba(255,255,255,.07)}
 .pfpanel,.taskpop,.pop,.fmenu-list{border-radius:16px;border:1px solid rgba(255,255,255,.07);background:linear-gradient(180deg,#30353a,#262a2e);box-shadow:var(--shadow-lg)}
@@ -6104,7 +6797,7 @@ tbody tr[data-href]:hover{background:rgba(47,168,255,.07)}
 .fmenu-list button{background:transparent;border:0;box-shadow:none;border-radius:8px;color:var(--ink)}
 .fmenu-list button.danger{color:#ff9a9a}
 .fmode button{border-radius:0;box-shadow:none;background:transparent}.fmode button.on{background:var(--blue);color:var(--accent-ink)}
-.chk input[type=checkbox]{appearance:none;-webkit-appearance:none;position:relative;width:46px;height:25px;flex:none;border-radius:999px;background:#22262a;border:1px solid #373c42;box-shadow:inset 3px 3px 7px rgba(0,0,0,.55),inset -2px -2px 5px rgba(255,255,255,.04);cursor:pointer;transition:background .2s,box-shadow .2s}
+.chk input[type=checkbox]{appearance:none;-webkit-appearance:none;position:relative;width:46px;min-width:0;height:25px;flex:none;border-radius:999px;background:#22262a;border:1px solid #373c42;box-shadow:inset 3px 3px 7px rgba(0,0,0,.55),inset -2px -2px 5px rgba(255,255,255,.04);cursor:pointer;transition:background .2s,box-shadow .2s}
 .chk input[type=checkbox]::after{content:"";position:absolute;top:2px;left:2px;width:19px;height:19px;border-radius:50%;background:linear-gradient(180deg,#4d545c,#2f343a);box-shadow:1px 1px 4px rgba(0,0,0,.6);transition:transform .2s,background .2s}
 .chk input[type=checkbox]:checked{background:rgba(47,168,255,.16);border-color:rgba(47,168,255,.55);box-shadow:inset 0 0 14px rgba(47,168,255,.35),0 0 14px rgba(47,168,255,.3)}
 .chk input[type=checkbox]:checked::after{transform:translateX(21px);background:linear-gradient(180deg,#7ad4ff,#0b8dff);box-shadow:0 0 12px rgba(47,168,255,.85)}
@@ -6179,7 +6872,6 @@ table.cal td{max-height:96px;overflow:auto}
 <nav class="drawer" id="drawer" aria-label="Главное меню" aria-hidden="true">
   <div class="d-head"><b>{{ user.full_name }}</b><br><span class="mute">{{ ROLES[user.role] }}</span></div>
   <a href="{{ url_for('index') }}" class="{{ 'cur' if request.endpoint in ('index', 'order') }}">Заказы</a>
-  <a href="{{ url_for('search_page') }}" class="{{ 'cur' if request.endpoint == 'search_page' }}">Поиск по всему</a>
   <a href="{{ url_for('today_page') }}" class="{{ 'cur' if request.endpoint == 'today_page' }}">Сегодня и просрочки</a>
   <a href="{{ url_for('board_page') }}" class="{{ 'cur' if request.endpoint == 'board_page' }}">Доска заказов</a>
   <a href="{{ url_for('calendar_page') }}" class="{{ 'cur' if request.endpoint == 'calendar_page' }}">Календарь</a>
@@ -6191,25 +6883,25 @@ table.cal td{max-height:96px;overflow:auto}
   <a href="{{ url_for('clients') }}" class="{{ 'cur' if request.endpoint in ('clients', 'client') and not request.args.get('regular') }}">Клиенты</a>
   <a href="{{ url_for('clients', regular=1) }}" class="{{ 'cur' if request.endpoint == 'clients' and request.args.get('regular') }}">★ Постоянные клиенты</a>
   <div class="d-sep"></div>
-  <a href="{{ url_for('users') }}" class="{{ 'cur' if request.endpoint == 'users' }}">Сотрудники</a>
-  <a href="{{ url_for('backups_page') }}" class="{{ 'cur' if request.endpoint == 'backups_page' }}">Снимки</a>
+  {% if has_perm('settings') %}<a href="{{ url_for('users') }}" class="{{ 'cur' if request.endpoint == 'users' }}">Сотрудники</a>
+  <a href="{{ url_for('backups_page') }}" class="{{ 'cur' if request.endpoint == 'backups_page' }}">Снимки</a>{% endif %}
   <a href="{{ url_for('templates_page') }}" class="{{ 'cur' if request.endpoint == 'templates_page' }}">Шаблоны</a>
-  <a href="{{ url_for('reports_page') }}" class="{{ 'cur' if request.endpoint == 'reports_page' }}">Отчёты</a>
-  <a href="{{ url_for('documents_page') }}" class="{{ 'cur' if request.endpoint == 'documents_page' }}">Документы и долги</a>
+  {% if has_perm('money') %}<a href="{{ url_for('reports_page') }}" class="{{ 'cur' if request.endpoint == 'reports_page' }}">Отчёты</a>
+  <a href="{{ url_for('documents_page') }}" class="{{ 'cur' if request.endpoint == 'documents_page' }}">Документы и долги</a>{% endif %}
   <a href="{{ url_for('workload_page') }}" class="{{ 'cur' if request.endpoint == 'workload_page' }}">Загрузка сотрудников</a>
-  <a href="{{ url_for('import_page') }}" class="{{ 'cur' if request.endpoint == 'import_page' }}">Импорт и выгрузка</a>
+  {% if has_perm('export') %}<a href="{{ url_for('import_page') }}" class="{{ 'cur' if request.endpoint == 'import_page' }}">Импорт и выгрузка</a>{% endif %}
   <a href="{{ url_for('services_page') }}" class="{{ 'cur' if request.endpoint == 'services_page' }}">Услуги и цены</a>
   <a href="{{ url_for('trash_page') }}" class="{{ 'cur' if request.endpoint == 'trash_page' }}">Корзина</a>
   <a href="{{ url_for('audit_page') }}" class="{{ 'cur' if request.endpoint == 'audit_page' }}">Журнал</a>
-  <a href="{{ url_for('security_page') }}" class="{{ 'cur' if request.endpoint == 'security_page' }}">Вход и 2FA</a>
+  {% if has_perm('settings') %}<a href="{{ url_for('security_page') }}" class="{{ 'cur' if request.endpoint == 'security_page' }}">Вход и 2FA</a>
   <a href="{{ url_for('diagnostics_page') }}" class="{{ 'cur' if request.endpoint == 'diagnostics_page' }}">Диагностика файлов</a>
-  <a href="{{ url_for('settings_page') }}" class="{{ 'cur' if request.endpoint == 'settings_page' }}">Настройки</a>
+  <a href="{{ url_for('settings_page') }}" class="{{ 'cur' if request.endpoint == 'settings_page' }}">Настройки</a>{% endif %}
   <a href="{{ url_for('agent_page') }}" class="{{ 'cur' if request.endpoint == 'agent_page' }}">ИИ-агент</a>
-  <a href="{{ url_for('update_page') }}" class="{{ 'cur' if request.endpoint == 'update_page' }}">Обновление</a>
+  {% if has_perm('settings') %}<a href="{{ url_for('update_page') }}" class="{{ 'cur' if request.endpoint == 'update_page' }}">Обновление</a>{% endif %}
   {% endif %}
   <div class="d-sep"></div>
   <a href="#" onclick="if(window.askNotify)window.askNotify();return false">🔔 Уведомления в браузере</a>
-  <a href="{{ url_for('logout') }}">Выйти</a>
+  <form method="post" action="{{ url_for('logout') }}"><button class="d-link" type="submit">Выйти</button></form>
   <div class="d-foot mute">📁 {{ root }}<br>Версия {{ APP_VERSION }}</div>
 </nav>
 <script>
@@ -6227,8 +6919,10 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!p.hidden){
 <main>
 {% for m in get_flashed_messages() %}<div class="flash">{{ m }}</div>{% endfor %}
 
+{% macro cphoto(c, cls='ph sm') %}{% if c.photo %}<img class="{{ cls }}" src="{{ url_for('client_photo', cid=c.id) }}" alt="{{ c.name }}" onerror="this.hidden=true;this.nextElementSibling.hidden=false">{% endif %}<span class="{{ cls }} ini"{% if c.photo %} hidden{% endif %} aria-hidden="true">{{ (c.name or '?')[:1]|upper }}</span>{% endmacro %}
+{% macro emptybox(text) %}<div class="empty">{{ text }}</div>{% endmacro %}
 {% macro avatar(c) %}{% if c %}<span class="av-wrap" tabindex="0">
-  {% if c.photo %}<img class="ph sm" src="{{ url_for('client_photo', cid=c.id) }}" alt="">{% else %}<span class="ph sm ini">{{ c.name[:1]|upper }}</span>{% endif %}
+  {{ cphoto(c) }}
   <span class="pop"><b>{{ c.name }}</b>{% if c.regular %} <span class="st star">★ Постоянный</span>{% endif %}
   {% if user.role == 'manager' %}{% if c.phone %}<br>📞 {{ c.phone }}{% endif %}{% if c.email %}<br>✉ {{ c.email }}{% endif %}{% if c.telegram %}<br>Telegram: {{ c.telegram }}{% endif %}{% if c.whatsapp %}<br>WhatsApp: {{ c.whatsapp }}{% endif %}{% if c.notes %}<br><i class="mute">{{ c.notes[:120] }}</i>{% endif %}{% endif %}</span></span>
 {% else %}<span class="ph sm ini none" title="Клиент не указан">?</span>{% endif %}{% endmacro %}
@@ -6237,7 +6931,7 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!p.hidden){
   <h2>{{ 'Вход' if view == 'login' else 'Первый запуск: создайте менеджера' }}</h2>
   {% if view == 'setup' %}<label>Имя</label><input name="full_name">{% endif %}
   <label>Логин</label><input name="username" value="{{ login_name or '' }}" required autofocus>
-  <label>Пароль{{ ' (от 6 символов)' if view == 'setup' }}</label><input type="password" name="password" required>
+  <label>Пароль{{ ' (от 8 символов)' if view == 'setup' }}</label><input type="password" name="password" minlength="8" required>
   {% if need_totp %}<label>Код 2FA (6 цифр)</label><input name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" required>{% endif %}
   <button>{{ 'Войти' if view == 'login' else 'Создать' }}</button>
   {% if view == 'login' %}<p class="mute" style="margin-bottom:0">Нужен дизайн? <a href="/brief">Оставить заявку</a></p>{% endif %}
@@ -6262,20 +6956,29 @@ if(stb)stb.onclick=async function(){var r=await window.pywebview.api.pick_folder
 {% elif view == 'users' %}
 <div class="grid">
   <div class="box wrap"><h2>Сотрудники</h2>
-    <table><tr><th>Имя</th><th>Логин</th><th>Роль</th><th>Новый пароль</th><th></th></tr>
+    <table><tr><th>Имя</th><th>Логин</th><th>Роль</th><th>Права менеджера</th><th>Новый пароль</th><th></th></tr>
     {% for r in rows %}<tr><td><form class="inline" method="post" action="{{ url_for('user_name', uid=r.id) }}"><input name="name" value="{{ r.full_name }}" style="width:120px"><button>✓</button></form></td><td>{{ r.username }}</td><td>{{ ROLES[r.role] }}</td>
-      <td><form class="inline" method="post" action="{{ url_for('user_password', uid=r.id) }}"><input type="password" name="password" placeholder="от 6 символов"><button>Сменить</button></form></td>
+      <td>{% if r.role == 'manager' %}<form method="post" action="{{ url_for('user_perms', uid=r.id) }}" style="font-size:12px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">{% for k, label in PERM_LIST %}<label class="chk" title="{{ label }}" style="margin:0"><input type="checkbox" name="{{ k }}" {{ 'checked' if perm_checked(r, k) }}> {{ 'Деньги' if k == 'money' else ('Удаление' if k == 'delete' else ('Настройки' if k == 'settings' else 'Выгрузка')) }}</label>{% endfor %}<button style="padding:2px 6px;font-size:12px;margin:0">✓</button></form>{% else %}—{% endif %}</td>
+      <td><form class="inline" method="post" action="{{ url_for('user_password', uid=r.id) }}"><input type="password" name="password" placeholder="от 8 символов" minlength="8"><button>Сменить</button></form></td>
       <td>{% if r.id != user.id %}<form method="post" action="{{ url_for('user_delete', uid=r.id) }}" onsubmit="return confirm('Удалить сотрудника?')"><button class="ghost">Удалить</button></form>{% endif %}</td></tr>{% endfor %}</table></div>
   <form class="box" method="post" action="{{ url_for('user_add') }}"><h2>Новый сотрудник</h2>
     <label>Имя</label><input name="full_name"><label>Логин</label><input name="username" required>
-    <label>Пароль</label><input type="password" name="password" required>
+    <label>Пароль</label><input type="password" name="password" minlength="8" required>
     <label>Роль</label><select name="role"><option value="executor">Исполнитель</option><option value="manager">Менеджер</option><option value="viewer">Наблюдатель (только чтение)</option></select>
     <button>Добавить</button></form>
 </div>
 
 {% elif view == 'settings' %}
-{% if done %}<div class="box"><div class="alert soon">Настройки сохранены. Программа перезапустится через пару секунд.</div></div>
-{% else %}
+<div class="grid">
+  <a class="box" href="{{ url_for('settings_general_page') }}" style="text-decoration:none;color:inherit"><h2>Общие настройки</h2><p class="mute">Имя, папка хранилища, доступ по сети, брандмауэр.</p></a>
+  <a class="box" href="{{ url_for('settings_notifications_page') }}" style="text-decoration:none;color:inherit"><h2>Уведомления</h2><p class="mute">Telegram, почта, оплата, стоимость часа, автоподстановка.</p></a>
+  <a class="box" href="{{ url_for('settings_messages') }}" style="text-decoration:none;color:inherit"><h2>Шаблоны сообщений</h2><p class="mute">Готовые тексты клиенту: согласование, готово, напоминания.</p></a>
+  <a class="box" href="{{ url_for('settings_docs_page') }}" style="text-decoration:none;color:inherit"><h2>Реквизиты</h2><p class="mute">Данные для КП, счетов и документов.</p></a>
+  <a class="box" href="{{ url_for('settings_intake_page') }}" style="text-decoration:none;color:inherit"><h2>Приём заявок</h2><p class="mute">Вебхук, команды Telegram-бота.</p></a>
+</div>
+
+{% elif view == 'settings_general' %}
+{% if done %}<div class="box"><div class="alert soon">Настройки сохранены. Программа перезапустится через пару секунд.</div></div>{% else %}
 <div class="grid"><div class="box"><h2>Имя</h2>
   <p class="mute">Текущее имя: <b>{{ user.full_name }}</b></p>
   <form method="post" action="{{ url_for('user_name', uid=user.id) }}" class="row" style="align-items:end;margin-top:12px">
@@ -6312,6 +7015,17 @@ if(stb)stb.onclick=async function(){var r=await window.pywebview.api.pick_folder
       <p class="mute">Появится запрос Windows на права администратора.</p>{% endif %}
     <p class="mute">Вручную (командная строка от администратора):<br><code>netsh advfirewall firewall add rule name="OrdersPanel" dir=in action=allow protocol=TCP localport={{ net.port }} profile=private,domain</code></p>
   {% endif %}</div>
+<script>
+const b=document.getElementById('browse');
+function show(){if(window.pywebview&&window.pywebview.api)b.style.display='inline-block'}
+window.addEventListener('pywebviewready',show);show();
+b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)document.getElementById('path').value=r};
+</script>
+{% endif %}
+
+{% elif view == 'settings_notifications' %}
+{% if done %}<div class="box"><div class="alert soon">Настройки сохранены. Программа перезапустится через пару секунд.</div></div>{% else %}
+<div class="grid">
 <div class="box"><h2>Уведомления в Telegram и на почту</h2>
   <p class="mute">Когда заполнено, панель присылает сообщения о новых сообщениях клиента, замечаниях, согласовании файлов, платежах и просроченных сроках. Пустое поле выключает канал.</p>
   <form method="post" action="{{ url_for('settings_notify') }}">
@@ -6323,6 +7037,16 @@ if(stb)stb.onclick=async function(){var r=await window.pywebview.api.pick_folder
       <div><label>Пароль</label><input type="password" name="SMTP_PASS" value="" placeholder="{{ 'сохранён' if st.get('SMTP_PASS') else 'не задан' }}"></div></div>
     <div class="row"><div><label>От кого</label><input name="SMTP_FROM" value="{{ st.get('SMTP_FROM','') }}"></div>
       <div><label>Кому</label><input name="SMTP_TO" value="{{ st.get('SMTP_TO','') }}"></div></div>
+    <h2 style="margin-top:18px">Ответы клиентов с почты (IMAP)</h2>
+    <p class="mute">Панель читает непрочитанные письма и добавляет их в историю заказа. Укажите тот же ящик, с которого отправляете письма.</p>
+    <label>IMAP-сервер</label><input name="IMAP_HOST" value="{{ st.get('IMAP_HOST','') }}" placeholder="imap.yandex.ru">
+    <div class="row"><div><label>Порт</label><input name="IMAP_PORT" value="{{ st.get('IMAP_PORT','993') }}"></div>
+      <div><label>Логин</label><input name="IMAP_USER" value="{{ st.get('IMAP_USER','') }}"></div>
+      <div><label>Папка</label><input name="IMAP_FOLDER" value="{{ st.get('IMAP_FOLDER','INBOX') }}"></div></div>
+    <label>Пароль IMAP</label><input type="password" name="IMAP_PASS" value="" placeholder="{{ 'сохранён' if st.get('IMAP_PASS') else 'не задан' }}">
+    <div class="row"><div><label>Проверять каждые, минут</label><input name="IMAP_INTERVAL" value="{{ st.get('IMAP_INTERVAL','10') }}"></div></div>
+    <label class="chk"><input type="checkbox" name="IMAP_SSL" {{ 'checked' if st.get('IMAP_SSL','1') != '0' }}> Защищённое соединение (SSL)</label>
+    <label class="chk"><input type="checkbox" name="clear_imap_pass"> Удалить сохранённый пароль IMAP</label>
     <label>Папка облачной копии снимков (полный путь)</label><input name="BACKUP_CLOUD_DIR" value="{{ st.get('BACKUP_CLOUD_DIR','') }}" placeholder="D:/Backup/Заказы">
     <label>Шаблон ссылки на оплату (необязательно)</label>
     <input name="PAY_LINK_TEMPLATE" value="{{ st.get('PAY_LINK_TEMPLATE','') }}" placeholder="https://pay.example.ru/?sum={sum}&order={order}">
@@ -6331,9 +7055,28 @@ if(stb)stb.onclick=async function(){var r=await window.pywebview.api.pick_folder
     <label>На какие статусы отправлять</label><input name="AUTO_NOTIFY_STATUSES" value="{{ st.get('AUTO_NOTIFY_STATUSES','На проверке,Выполнен') }}">
     <label class="chk"><input type="checkbox" name="AUTO_REMIND_DEBT" {{ 'checked' if st.get('AUTO_REMIND_DEBT') == '1' }}> Напоминать клиенту о долге (не чаще раза в 7 дней)</label>
     <label>Стоимость часа работы, ₽ (для расчёта себестоимости и маржи)</label><input name="HOURLY_RATE" value="{{ st.get('HOURLY_RATE','') }}" placeholder="например, 800">
+    <label>Сколько дней ждать ответа клиента</label><input name="REPLY_REMIND_DAYS" value="{{ st.get('REPLY_REMIND_DAYS','2') }}" inputmode="numeric" style="max-width:120px">
     <label class="chk"><input type="checkbox" name="clear_smtp_pass"> Удалить сохранённый пароль почты</label>
     <button>Сохранить уведомления</button></form>
-  <form method="post" action="{{ url_for('settings_test_notify') }}"><button class="ghost" style="color:var(--ink)">Отправить тестовое сообщение</button></form></div>
+  <form method="post" action="{{ url_for('settings_test_notify') }}" style="display:inline"><button class="ghost" style="color:var(--ink)">Отправить тестовое сообщение</button></form>
+  <form method="post" action="{{ url_for('settings_imap_check') }}" style="display:inline"><button class="ghost" style="color:var(--ink)">Проверить почту сейчас</button></form>
+  <form method="post" action="{{ url_for('settings_test_email') }}" class="row" style="align-items:end;margin-top:10px">
+    <div style="flex:1"><label>Проверка почты: адрес</label><input name="to" value="{{ st.get('SMTP_TO','') }}" placeholder="you@example.ru"></div>
+    <button style="margin:0;flex:none">Отправить тестовое письмо</button></form></div>
+</div>
+{% endif %}
+
+{% elif view == 'settings_messages' %}
+<div class="grid"><div class="box"><h2>Шаблоны сообщений клиенту</h2>
+  <p class="mute">Эти тексты появляются в окне «Клиенту». Подстановки: {id} — номер заказа, {title} — название, {link} — ссылка для клиента, {hi} — имя клиента, {deadline} — срок, {debt} — долг.</p>
+  <form method="post">
+    {% for k, label in labels.items() %}<label>{{ label }}</label><textarea name="{{ k }}" rows="4">{{ saved.get(k) or defaults[k] }}</textarea>{% endfor %}
+    <button>Сохранить шаблоны</button></form>
+  <form method="post" style="margin-top:8px" onsubmit="return confirm('Вернуть стандартные тексты?')"><input type="hidden" name="reset" value="1"><button class="ghost" style="color:var(--ink)">Вернуть стандартные</button></form></div></div>
+
+{% elif view == 'settings_docs' %}
+{% if done %}<div class="box"><div class="alert soon">Настройки сохранены. Программа перезапустится через пару секунд.</div></div>{% else %}
+<div class="grid">
 <div class="box"><h2>Реквизиты для КП и счёта</h2>
   <p class="mute">Попадают в документ и PDF. Пустые поля не печатаются.</p>
   <form method="post" action="{{ url_for('settings_docs') }}">
@@ -6347,6 +7090,12 @@ if(stb)stb.onclick=async function(){var r=await window.pywebview.api.pick_folder
     <label>Условия оплаты и сроки</label><textarea name="QUOTE_TERMS" rows="3">{{ st.get('QUOTE_TERMS','') }}</textarea>
     <label>Срок сессии, часов</label><input name="SESSION_HOURS" inputmode="numeric" value="{{ st.get('SESSION_HOURS','12') }}" style="max-width:120px">
     <button>Сохранить реквизиты</button></form></div>
+</div>
+{% endif %}
+
+{% elif view == 'settings_intake' %}
+{% if done %}<div class="box"><div class="alert soon">Настройки сохранены. Программа перезапустится через пару секунд.</div></div>{% else %}
+<div class="grid">
 <div class="box"><h2>Приём заявок</h2>
   <p class="mute">Публичная форма для клиентов: <a href="/brief">/brief</a> — заявка сразу становится заказом.</p>
   <label>Адрес вебхука (Telegram-бот или форма на сайте)</label>
@@ -6356,14 +7105,8 @@ if(stb)stb.onclick=async function(){var r=await window.pywebview.api.pick_folder
   <p class="mute">Привяжите вебхук выше к боту. Команды работают только для chat_id из поля «Telegram: chat_id».</p>
   <p><code>/today</code> — сроки на сегодня и просроченные · <code>/tasks</code> — открытые задачи ·
      <code>/done 12</code> — выполнить задачу · <code>/status 5 В работе</code> — сменить статус заказа · <code>/help</code></p></div>
-<script>
-const b=document.getElementById('browse');
-function show(){if(window.pywebview&&window.pywebview.api)b.style.display='inline-block'}
-window.addEventListener('pywebviewready',show);show();
-b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)document.getElementById('path').value=r};
-</script>
+</div>
 {% endif %}
-
 {% elif view == 'agent' %}
 {% if not has_pil %}<div class="alert late">Не установлена библиотека Pillow: страницы портфолио нарисовать нельзя. Установите её (pip install pillow) или пересоберите программу через build_exe.bat.</div>{% endif %}
 <div class="grid">
@@ -6478,6 +7221,7 @@ ab.onclick=async function(){var r=await window.pywebview.api.pick_folder();if(r)
     <div style="flex:1"><label>Папка облачной копии (полный путь)</label><input name="path" value="{{ cloud }}" placeholder="D:/Backup/Заказы"></div>
     <button style="margin:0;flex:none">Скопировать последний снимок</button>
   </form>
+  <p class="mute">Перед каждым обновлением программы снимок создаётся автоматически.</p>
   {% if items %}<table><tr><th>Файл</th><th>Размер</th><th>Дата</th><th></th></tr>
   {% for it in items %}<tr><td>{{ it.name }}</td><td>{{ it.size }}</td><td>{{ it.mtime }}</td>
     <td><form method="post" action="{{ url_for('backups_restore') }}" style="display:inline"><input type="hidden" name="name" value="{{ it.name }}"><button class="ghost">Восстановить</button></form></td></tr>{% endfor %}</table>
@@ -6586,7 +7330,10 @@ tick();
     <label>Файл новой версии — {{ 'OrdersPanel.exe' if mode == 'exe' else 'app.py' }}</label>
     <input type="file" name="file" accept="{{ '.exe' if mode == 'exe' else '.py' }}" required>
     <label>Файл version.json (из той же папки)</label>
-    <input type="file" name="meta" accept=".json,application/json" required><button>Установить</button></form></div>
+    <input type="file" name="meta" accept=".json,application/json" required><button>Установить</button></form>
+  <div class="box"><h2>Перенос на другой компьютер</h2>
+    <p class="mute">Пакет: программа, пустой config.txt и инструкция. Заказы и файлы копируются отдельно из папки данных.</p>
+    <p><a class="tab" href="{{ url_for('portable_zip') }}">⬇ Скачать пакет для другого компьютера</a></p></div></div>
 
 {% elif view == 'clients' %}
 <div class="tabs"><a class="tab {{ 'on' if not reg }}" href="{{ url_for('clients') }}">Все клиенты</a><a class="tab {{ 'on' if reg }}" href="{{ url_for('clients', regular=1) }}">★ Постоянные клиенты</a></div>
@@ -6594,10 +7341,11 @@ tick();
   <div class="box wrap">
     <form method="get" class="row" style="margin-bottom:10px"><input name="q" value="{{ q }}" placeholder="Поиск по имени, телефону, e-mail">{% if reg %}<input type="hidden" name="regular" value="1">{% endif %}</form>
     {% if rows %}<table><tr><th></th><th>Клиент</th><th>Контакты</th><th>Заказов</th></tr>
-    {% for r in rows %}<tr><td>{% if r.photo %}<img class="ph sm" src="{{ url_for('client_photo', cid=r.id) }}" alt="">{% endif %}</td>
+    {% for r in rows %}<tr><td>{{ cphoto(r) }}</td>
       <td><a href="{{ url_for('client', cid=r.id) }}"><b>{{ r.name }}</b></a>{% if r.regular %} <span class="st star">★</span>{% endif %}</td>
       <td class="mute">{{ r.phone or '' }}<br>{{ r.email or '' }}{% if r.telegram %}<br>TG: {{ r.telegram }}{% endif %}{% if r.whatsapp %}<br>WA: {{ r.whatsapp }}{% endif %}</td><td>{{ r.n }}</td></tr>{% endfor %}</table>
-    {% else %}<div class="empty">{{ 'Постоянных клиентов пока нет. Отметьте клиента в его карточке.' if reg else 'Клиентов пока нет.' }}</div>{% endif %}
+    {% if pages > 1 %}<div class="pager"><a class="tab {{ 'off' if page <= 1 }}" href="{{ url_for('clients', regular=1 if reg else None, q=q or None, page=page - 1) if page > 1 else '#' }}">←</a><span class="mute">Страница {{ page }} из {{ pages }}</span><a class="tab {{ 'off' if page >= pages }}" href="{{ url_for('clients', regular=1 if reg else None, q=q or None, page=page + 1) if page < pages else '#' }}">→</a><span class="mute">по {{ per }} на странице</span></div>{% endif %}
+    {% else %}{{ emptybox('Постоянных клиентов пока нет. Отметьте клиента в его карточке.' if reg else 'Клиентов пока нет.') }}{% endif %}
   </div>
   <form class="box" method="post" action="{{ url_for('client_add') }}" enctype="multipart/form-data"><h2>Новый клиент</h2>
     <label>Имя / компания</label><input name="name" required><label>Телефон</label><input name="phone">
@@ -6623,10 +7371,10 @@ tick();
   <div class="box wrap"><h2>Заказы клиента</h2>
     {% if orders %}<table><tr><th>№</th><th>Заказ</th><th>Срок</th><th>Статус</th></tr>
     {% for o in orders %}<tr><td>{{ o.id }}</td><td><a href="{{ url_for('order', oid=o.id) }}"><b>{{ o.title }}</b></a>{% if o.archived %} <span class="st">📦 архив</span>{% endif %}</td><td>{{ o.deadline or '—' }}</td><td><span class="st st-{{ o.status }}">{{ o.status }}</span></td></tr>{% endfor %}</table>
-    {% else %}<div class="empty">Заказов пока нет.</div>{% endif %}</div>
+    {% else %}{{ emptybox('Заказов пока нет.') }}{% endif %}</div>
   <div>
     <form class="box" method="post" action="{{ url_for('client_edit', cid=c.id) }}" enctype="multipart/form-data"><h2>Клиент №{{ c.id }}</h2>
-      {% if c.photo %}<img class="ph" src="{{ url_for('client_photo', cid=c.id) }}" alt=""><label class="chk"><input type="checkbox" name="remove_photo"> Удалить фото</label>{% endif %}
+      {{ cphoto(c, 'ph') }}{% if c.photo %}<label class="chk"><input type="checkbox" name="remove_photo"> Удалить фото</label>{% endif %}
       <label>{{ 'Заменить фото' if c.photo else 'Фото клиента' }}</label><input type="file" name="photo" accept="image/*">
       <label>Имя / компания</label><input name="name" value="{{ c.name }}" required><label>Телефон</label><input name="phone" value="{{ c.phone or '' }}">
       <label>E-mail</label><input name="email" value="{{ c.email or '' }}">
@@ -6639,6 +7387,12 @@ tick();
       <p class="mute">Скопируйте ссылку и отправьте клиенту.</p>{% endif %}
       <form method="post" action="{{ url_for('client_portal_create', cid=c.id) }}"><button class="ghost" style="color:var(--ink)">{{ 'Показать ссылку' if not portal_url else 'Обновить ссылку' }}</button></form></div>
     <form method="post" action="{{ url_for('client_delete', cid=c.id) }}" onsubmit="return confirm('Удалить клиента?')"><button class="ghost">Удалить клиента</button></form>
+    {% if merge_targets %}<form method="post" action="{{ url_for('client_merge', cid=c.id) }}" onsubmit="return confirm('Объединить клиентов? Эта карточка будет удалена, заказы и письма перейдут к выбранному клиенту.')">
+      <h2>Объединить дубль</h2>
+      <label>Перенести всё к клиенту</label>
+      <select name="target" required><option value="">— выберите клиента —</option>{% for t in merge_targets %}<option value="{{ t.id }}">{{ t.name }}{% if t.phone %} · {{ t.phone }}{% endif %}</option>{% endfor %}</select>
+      <button class="ghost" style="margin-top:8px">Объединить</button>
+      <p class="mute">Заказы, письма, шаблоны и контакты перейдут к выбранному клиенту. Эта карточка удалится.</p></form>{% endif %}
   </div>
 </div>
 <div class="box" style="margin-top:16px"><h2>История клиента</h2>
@@ -6647,10 +7401,11 @@ tick();
     <button style="margin:0;flex:none">Скачать акт сверки (PDF)</button></form>
   {% if timeline %}<table><tr><th>Когда</th><th>Событие</th></tr>
   {% for at, text, url in timeline %}<tr><td class="mute" style="white-space:nowrap">{{ at[:16] }}</td><td>{% if url %}<a href="{{ url }}">{{ text }}</a>{% else %}{{ text }}{% endif %}</td></tr>{% endfor %}
-  </table>{% else %}<div class="empty">Событий пока нет.</div>{% endif %}</div>
+  </table>{% else %}{{ emptybox('Событий пока нет.') }}{% endif %}</div>
 
 {% elif view == 'index' %}
-{% if upd %}<div class="alert soon">Найдено обновление программы: версия <b>{{ upd.version }}</b>. <a href="{{ url_for('update_page') }}">Установить</a></div>{% endif %}
+{% if remote_upd %}<div class="alert soon" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-left:4px solid var(--soon)">⬆ <span>Доступно обновление программы: версия <b>{{ remote_upd.version }}</b>{% if remote_upd.notes %} — {{ remote_upd.notes }}{% endif %}</span><a href="{{ url_for('update_page') }}" style="font-weight:600;white-space:nowrap">Обновить →</a></div>{% endif %}
+{% if upd and not (remote_upd and remote_upd.version == upd.version) %}<div class="alert soon">Найдено обновление программы: версия <b>{{ upd.version }}</b>. <a href="{{ url_for('update_page') }}">Установить</a></div>{% endif %}
 {% if arch and arch.n %}<div class="alert soon">Скоро в архив: заказов — <b>{{ arch.n }}</b>. <a href="{{ url_for('archive_page', tab='soon') }}">Посмотреть</a></div>{% endif %}
 {% if alerts %}<details class="alerts">
   <summary>Сроки: <b>{{ alerts|length }}</b>{% if late_n %} · <span class="late-t">просрочено {{ late_n }}</span>{% endif %}{% if alerts|length > late_n %} · скоро {{ alerts|length - late_n }}{% endif %}</summary>
@@ -6727,23 +7482,65 @@ tick();
       {% set tc = tcounts.get(o.id) %}<td>{% if tc %}<a href="{{ url_for('order', oid=o.id) }}#sec-tasks" title="Задачи заказа">{{ tc[0] }}/{{ tc[1] }}</a>{% else %}<span class="mute">—</span>{% endif %}</td>
       <td>{% if port %}<a class="pfc ok" href="{{ url_for('order', oid=o.id) }}#portfolio" title="Портфолио заказа">✔ {{ port }}</a>{% elif o.status == 'Выполнен' %}<a class="pfc no" href="{{ url_for('order', oid=o.id) }}#portfolio" title="Заказ выполнен, портфолио не загружено">✖ нет</a>{% else %}<a class="mute" href="{{ url_for('order', oid=o.id) }}#portfolio" title="Портфолио не загружено">—</a>{% endif %}</td></tr>    {% endfor %}</table>
     {% if pages > 1 %}<div class="pager"><a class="tab {{ 'off' if page <= 1 }}" href="{{ purl(page - 1) if page > 1 else '#' }}">←</a><span class="mute">Страница {{ page }} из {{ pages }}</span><a class="tab {{ 'off' if page >= pages }}" href="{{ purl(page + 1) if page < pages else '#' }}">→</a><span class="mute">по {{ per }} на странице</span></div>{% endif %}
-    {% else %}<div class="empty">{{ 'Заказов нет. Создайте первый кнопкой «+ Новый заказ».' if user.role == 'manager' else 'Вам пока не назначены заказы.' }}</div>{% endif %}
+    {% else %}{{ emptybox('Заказов нет. Создайте первый кнопкой «+ Новый заказ».' if user.role == 'manager' else 'Вам пока не назначены заказы.') }}{% endif %}
   </div>
 </div>
 {% if user.role == 'manager' %}
 <dialog id="newdlg" class="dlg">
   <form method="post" action="{{ url_for('new') }}" enctype="multipart/form-data">
     <div class="dlg-h"><h2>Новый заказ</h2><button type="button" class="dlg-x" onclick="this.closest('dialog').close()" aria-label="Закрыть">✕</button></div>
-    <label>Название</label><input name="title" required><label>Клиент</label><select name="client_id"><option value="">— не выбран / новый —</option>{% for c in cls %}<option value="{{ c.id }}">{{ '★ ' if c.regular }}{{ c.name }}</option>{% endfor %}</select>
-    <label>Или новый клиент</label><input name="new_client" placeholder="Имя / компания"><input name="new_phone" placeholder="Телефон" style="margin-top:6px">
+    <label>Название</label><input name="title" required value="{{ request.form.get('title','') if request else '' }}"><label>Клиент</label><select name="client_id" id="clientSel"><option value="">— не выбран / новый —</option>{% for c in cls %}{% set lo = last_orders.get(c.id) %}<option value="{{ c.id }}" data-href="{{ url_for('client', cid=c.id) }}" data-phone="{{ c.phone or '' }}" data-regular="{{ 1 if c.regular else 0 }}" data-title="{{ (lo['title'] if lo else '')|e }}" data-desc="{{ (lo['description'] if lo else '')|e }}" data-deadline="{{ (lo['deadline'] if lo else '')|e }}" data-assignee="{{ (lo['assignee_id'] if lo else '')|e }}" data-source="{{ (lo['source'] if lo else '')|e }}">{{ '★ ' if c.regular }}{{ c.name }}</option>{% endfor %}</select>
+    <div id="clientInfo" class="client-info">
+      <div id="clientInfoText"></div>
+      <a id="clientLink" href="#" target="_blank">Открыть карточку клиента →</a>
+    </div>
+    <div id="newClientBlock">
+    <label>Или новый клиент</label><input name="new_client" placeholder="Имя / компания" value="{{ request.form.get('new_client','') if request else '' }}"><input name="new_phone" placeholder="Телефон" style="margin-top:6px" value="{{ request.form.get('new_phone','') if request else '' }}">
     <label>Фото нового клиента</label><input type="file" name="new_photo" accept="image/*">
-    <label class="chk"><input type="checkbox" name="new_regular"> Постоянный клиент</label>
+    <label class="chk"><input type="checkbox" name="new_regular" {{ 'checked' if request and request.form.get('new_regular') }}> Постоянный клиент</label>
+    </div>
     <label>Исполнитель</label><select name="assignee"><option value="">Не назначен</option>{% for e in execs %}<option value="{{ e.id }}">{{ e.full_name }}</option>{% endfor %}</select>
     <label>Источник заказа</label><select name="source"><option value="">Не указан</option>{% for s in ORDER_SOURCES %}<option>{{ s }}</option>{% endfor %}</select>
     <label>Срок сдачи</label><input type="date" name="deadline" value="{{ new_deadline or '' }}">
     <label>Описание и требования</label><textarea name="description" rows="4"></textarea>
     <label>Прикрепить файлы (ТЗ, образцы)</label><input type="file" name="files" multiple><input type="file" name="files" accept="image/*" capture="environment" aria-label="Снять фото на телефон" style="margin-top:6px">
     <button>Создать заказ</button></form>
+<script>
+(function(){
+  var sel=document.getElementById('clientSel');
+  var info=document.getElementById('clientInfo');
+  var txt=document.getElementById('clientInfoText');
+  var link=document.getElementById('clientLink');
+  var blk=document.getElementById('newClientBlock');
+  if(!sel) return;
+  var form=sel.closest('form');
+  function fillIfEmpty(name, val){
+    var el=form && form.querySelector('[name="'+name+'"]');
+    if(el && !el.value && val) el.value=val;
+  }
+  function upd(){
+    var o=sel.options[sel.selectedIndex];
+    if(sel.value){
+      var phone=o.getAttribute('data-phone')||'';
+      var reg=o.getAttribute('data-regular')==='1';
+      txt.textContent=[phone?'Телефон: '+phone:'', reg?'постоянный':''].filter(Boolean).join(' · ');
+      link.href=o.getAttribute('data-href')||'#';
+      info.style.display=(phone||reg)?'block':'none';
+      blk.style.display='none';
+      fillIfEmpty('title', o.getAttribute('data-title'));
+      fillIfEmpty('description', o.getAttribute('data-desc'));
+      fillIfEmpty('deadline', o.getAttribute('data-deadline'));
+      fillIfEmpty('assignee', o.getAttribute('data-assignee'));
+      fillIfEmpty('source', o.getAttribute('data-source'));
+    } else {
+      info.style.display='none';
+      blk.style.display='block';
+    }
+  }
+  sel.addEventListener('change',upd);
+  upd();
+})();
+</script>
 </dialog>
 {% if new_open %}<script>document.getElementById('newdlg').showModal()</script>{% endif %}
 {% endif %}
@@ -6836,6 +7633,7 @@ tick();
   <div><span>Сдать сегодня</span><b>{{ tday|length }}</b></div>
   <div><span>На неделе</span><b>{{ week|length }}</b></div>
   <div><span>Задач в работе</span><b>{{ tasks|selectattr('due','lt',today)|list|length + tasks|selectattr('due','eq',today)|list|length }}</b></div>
+  <div><span>Ждут ответа</span><b style="color:{{ 'var(--warn)' if awaiting else 'inherit' }}">{{ awaiting|length }}</b></div>
 </div>
 <div class="box"><h2>Заказы по срокам</h2>
 {% if orders %}<table><tr><th>№</th><th>Заказ</th><th>Клиент</th><th>Срок</th><th>Исполнитель</th><th>Статус</th><th></th></tr>
@@ -6856,6 +7654,12 @@ tick();
   <td class="{{ 'due late' if t.due < today else ('due soon' if t.due == today else '') }}">{{ t.due }}</td>
   <td><span class="st">{{ t.status }}</span></td></tr>{% endif %}{% endfor %}</table>
 {% else %}<div class="empty">Открытых задач с датой нет.</div>{% endif %}</div>
+<div class="box"><h2>Клиенты без ответа</h2>
+<p class="mute">Вы отправили сообщение, а ответа нет больше {{ reply_days }} дн.</p>
+{% if awaiting %}<table><tr><th>№</th><th>Заказ</th><th>Клиент</th><th>Отправлено</th><th>Писем</th></tr>
+{% for o in awaiting %}<tr><td>{{ o.id }}</td><td><a href="{{ url_for('order', oid=o.id) }}#msg"><b>{{ o.title }}</b></a></td>
+  <td class="mute">{{ o.client or '—' }}</td><td class="mute">{{ o.last_at[:16] }}</td><td>{{ o.n }}</td></tr>{% endfor %}</table>
+{% else %}<div class="empty">Все ответили или сообщений не было.</div>{% endif %}</div>
 {% elif view == 'board' %}
 <p class="mute" style="margin-top:0">Перетащите карточку в другой столбец — статус заказа изменится.</p>
 <div class="board">
@@ -6872,7 +7676,7 @@ tick();
 (function(){var drag=null;
 document.querySelectorAll('.bcard').forEach(function(c){c.addEventListener('dragstart',function(e){drag=c;e.dataTransfer.setData('text/plain',c.dataset.id);c.classList.add('drag')});c.addEventListener('dragend',function(){c.classList.remove('drag')})});
 document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('dragover',function(e){e.preventDefault();col.classList.add('over')});col.addEventListener('dragleave',function(){col.classList.remove('over')});
- col.addEventListener('drop',function(e){e.preventDefault();col.classList.remove('over');if(!drag)return;var f=new FormData();f.append('status',col.dataset.status);
+ col.addEventListener('drop',function(e){e.preventDefault();col.classList.remove('over');if(!drag)return;var f=new FormData();f.append('status',col.dataset.status);f.append('_csrf','{{ csrf_token() }}');
   fetch('/api/order/'+drag.dataset.id+'/move',{method:'POST',body:f}).then(function(r){return r.json()}).then(function(j){if(j.ok)location.reload();else alert(j.msg||'Не удалось')}).catch(function(){alert('Ошибка сети')})})});})();
 </script>
 {% elif view == 'security' %}
@@ -6916,8 +7720,44 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
 
 {% else %}
 {% set d = due_info(o) %}{% set mgr = user.role == 'manager' %}
-<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px">
-  <p style="margin:0"><a href="{{ url_for('index') }}">← Все заказы</a></p>
+<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;flex-wrap:wrap">
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <p style="margin:0"><a href="{{ url_for('index') }}">← Все заказы</a></p>
+    {% if d and d[0] == 'late' %}<span class="hpill late" title="Срок заказа">⚠ {{ d[1]|capitalize }}</span>{% endif %}
+    {% if not portfolio and not o.archived %}<a class="hpill soon" href="#portfolio" title="Портфолио не добавлено">📷 Портфолио не добавлено</a>{% endif %}
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+  <div class="taskwrap" id="msgwrap">
+    <button type="button" class="taskbtn" id="msgbtn" aria-haspopup="true" aria-expanded="false" title="Сообщение клиенту">💬 Клиенту</button>
+    <div class="taskpop" id="msgpop" role="dialog" aria-label="Сообщить клиенту" style="min-width:0;width:min(420px,calc(100vw - 24px))">
+      <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px"><b style="flex:1">Сообщить клиенту</b><button type="button" class="tclose" id="msgclose" title="Закрыть">✕</button></div>
+      <p class="mute" style="margin:0 0 8px;font-size:12px;overflow-wrap:anywhere">E-mail: {{ cl.email or 'не указан' }} · Telegram: {{ cl.telegram or '—' }} · WhatsApp: {{ cl.whatsapp or '—' }}</p>
+      {% if mgr %}
+      <form method="post" action="{{ url_for('order_notify', oid=o.id) }}" style="margin:0" id="msgform">
+        <label>Готовый текст</label>
+        <select onchange="var t=this.form.querySelector('textarea[name=text]');var m={{ notify_texts|tojson }};t.value=m[this.value]||t.value">
+          <option value="approve">Материалы готовы к согласованию</option><option value="ready">Заказ готов</option>
+          <option value="remind">Напоминание о сроке</option><option value="debt">Напоминание об оплате</option>
+          <option value="custom">Своё сообщение</option></select>
+        <label>Текст</label><textarea id="msgtext" name="text" rows="5" style="width:100%;min-width:0">{{ notify_texts.custom }}</textarea>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+          <button name="channel" value="email" style="margin:0;flex:none">✉ На почту</button>
+          <button name="channel" value="tg" formtarget="_blank" class="ghost" style="color:var(--ink);margin:0;flex:none" title="Скопирует текст и откроет чат">Telegram</button>
+          <button name="channel" value="wa" formtarget="_blank" class="ghost" style="color:var(--ink);margin:0;flex:none" title="Скопирует текст и откроет чат">WhatsApp</button>
+          <button type="button" id="msgcopy" class="ghost" style="color:var(--ink);margin:0;flex:none">📋 Скопировать текст</button></div>
+        <p class="mute" id="msgcopyok" style="display:none;margin:6px 0 0">Текст скопирован. Вставьте его в чат.</p>
+      </form>
+      {% if notify_url %}<p style="margin:8px 0 0"><a href="{{ notify_url }}" target="_blank" rel="noopener">Открыть чат с клиентом →</a></p>{% endif %}
+      {% if outbox %}<details style="margin-top:8px"><summary class="mute" style="cursor:pointer">Журнал отправок ({{ outbox|length }})</summary><div style="overflow-x:auto"><table><tr><th>Когда</th><th>Куда</th><th>Событие</th><th>Итог</th><th>Ответ</th><th>Кто</th><th></th></tr>
+      {% for m in outbox %}<tr><td class="mute" style="white-space:nowrap">{{ m.created[:16] }}</td><td>{{ CHANNEL_LABELS.get(m.channel, m.channel or '') }}</td><td>{{ EVENT_LABELS.get(m.event, m.event or '') }}</td><td title="{{ m.error or '' }}">{{ '✔' if m.status == 'ok' else ('✎' if m.status == 'manual' else '✖ ' ~ (m.error or 'ошибка')) }}</td><td>{% if m.replied %}<span title="{{ m.replied_at or '' }}">✔</span>{% else %}<form method="post" action="{{ url_for('order_replied', oid=o.id) }}" style="display:inline"><button class="ghost" style="padding:0 4px;font-size:11px;margin:0" title="Отметить, что клиент ответил">ответил</button></form>{% endif %}</td><td class="mute">{{ m.who or '' }}</td><td><form method="post" action="{{ url_for('outbox_resend', oid=o.id, mid=m.id) }}" style="display:inline" {% if m.channel != 'email' %}target="_blank"{% endif %}><button class="ghost" style="padding:0 4px;font-size:11px;margin:0" title="Повторить отправку">↻</button></form></td></tr>{% endfor %}</table></div></details>{% endif %}
+      {% else %}
+      <form method="post" action="{{ url_for('add_message', oid=o.id) }}" style="margin:0">
+        <textarea id="msgtext" name="text" rows="3" required placeholder="Напишите клиенту…" style="width:100%;min-width:0"></textarea>
+        <div style="display:flex;justify-content:flex-end;margin-top:6px"><button type="submit">Отправить</button></div>
+      </form>
+      {% endif %}
+    </div>
+  </div>
   <div class="taskwrap" id="taskwrap">
     <button type="button" class="taskbtn" id="taskbtn" aria-expanded="false" aria-controls="sec-tasks" title="Задачи заказа">📋 Задачи <span class="badge">{{ tasks|selectattr('status','ne','Выполнена')|selectattr('status','ne','Отменена')|list|length }}/{{ tasks|length }}</span></button>
     <div class="taskpop" id="taskpop" role="dialog" aria-label="Задачи заказа">
@@ -6997,6 +7837,7 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
       </div>
     </div>
   </div>
+  </div>
 </div>
 <script>
 document.addEventListener('DOMContentLoaded',function(){var b=document.getElementById('taskbtn'),x=document.getElementById('sec-tasks');if(!b||!x)return;
@@ -7008,6 +7849,18 @@ function apply(el,collapsed){el.classList.toggle('collapsed',collapsed);var btn=
 function load(el){if(!el.id)return;var saved=null;try{saved=localStorage.getItem(KEY+el.id)}catch(e){}var collapsed=saved==='1';if(location.hash==='#'+el.id)collapsed=false;apply(el,collapsed);}
 document.querySelectorAll('.fsec.collapsible,.collapsible').forEach(function(el){if(!el.querySelector('.collapse-btn'))return;load(el);var btn=el.querySelector('.collapse-btn');btn.addEventListener('click',function(e){e.stopPropagation();var collapsed=!el.classList.contains('collapsed');apply(el,collapsed);try{localStorage.setItem(KEY+el.id,collapsed?'1':'0')}catch(e){}});});
 window.addEventListener('hashchange',function(){var id=location.hash.replace('#','');var el=document.getElementById(id);if(el&&(el.classList.contains('fsec')||el.classList.contains('collapsible'))&&el.querySelector('.collapse-btn')){apply(el,false);try{localStorage.setItem(KEY+id,'0')}catch(e){}}});});
+(function(){var w=document.getElementById('msgwrap'),btn=document.getElementById('msgbtn'),cls=document.getElementById('msgclose');if(!w||!btn)return;
+btn.addEventListener('click',function(e){e.stopPropagation();var on=!w.classList.contains('pinned');w.classList.remove('closed');w.classList.toggle('pinned',on);btn.setAttribute('aria-expanded',on?'true':'false');if(on){var t=document.getElementById('msgtext');if(t)setTimeout(function(){t.focus()},50);}});
+if(cls)cls.addEventListener('click',function(e){e.stopPropagation();w.classList.remove('pinned');w.classList.add('closed');btn.setAttribute('aria-expanded','false');});
+w.addEventListener('mouseenter',function(){w.classList.remove('closed');});
+if(location.hash==='#msg'){w.classList.add('pinned');btn.setAttribute('aria-expanded','true');}
+function copyText(v){try{if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(v);return true}}catch(e){}try{var a=document.createElement('textarea');a.value=v;a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);a.select();var r=document.execCommand('copy');document.body.removeChild(a);return r}catch(e){return false}}
+function showCopied(ok){var s=document.getElementById('msgcopyok');if(!s)return;s.style.display='inline';s.textContent=ok?'Текст скопирован. Вставьте его в чат.':'Не удалось скопировать — выделите текст и нажмите Ctrl+C';setTimeout(function(){s.style.display='none'},4000)}
+var cbtn=document.getElementById('msgcopy');
+if(cbtn)cbtn.addEventListener('click',function(e){e.stopPropagation();var t=document.getElementById('msgtext');showCopied(copyText(t?t.value:''));});
+var mform=document.getElementById('msgform');
+if(mform)mform.addEventListener('submit',function(e){var b=e.submitter;if(!b||(b.value!=='tg'&&b.value!=='wa'))return;var t=document.getElementById('msgtext');if(!t||!t.value)return;e.preventDefault();copyText(t.value);var h=document.createElement('input');h.type='hidden';h.name='channel';h.value=b.value;mform.appendChild(h);HTMLFormElement.prototype.submit.call(mform);});
+})();
 (function(){var w=document.getElementById('taskwrap'),pin=document.getElementById('taskpin'),cls=document.getElementById('taskclose');if(!w)return;
 if(pin)pin.addEventListener('click',function(e){e.stopPropagation();w.classList.toggle('pinned');pin.classList.toggle('on',w.classList.contains('pinned'));});
 if(cls)cls.addEventListener('click',function(e){e.stopPropagation();w.classList.remove('pinned');if(pin)pin.classList.remove('on');w.classList.add('closed');});
@@ -7018,8 +7871,6 @@ function tick(){document.querySelectorAll('.tasktimer').forEach(function(el){var
 tick();setInterval(tick,1000);})();
 (function(){var now=new Date();now.setHours(0,0,0,0);var hasOverdue=false;document.querySelectorAll('[data-due]').forEach(function(el){var due=el.dataset.due;if(!due)return;var st=el.dataset.status||'';if(st==='Выполнена'||st==='Отменена')return;var d=new Date(due);if(!isNaN(d)&&d<now)hasOverdue=true;});if(hasOverdue&&window.speechSynthesis){var u=new SpeechSynthesisUtterance('Антон, пора работать');u.lang='ru-RU';window.speechSynthesis.speak(u);}})();
 </script>
-{% if d %}<div class="alert {{ d[0] }}">{{ d[1]|capitalize }}</div>{% endif %}
-{% if not portfolio and not o.archived %}<div class="alert soon">Портфолио к этому заказу не добавлено. <a href="#portfolio">Добавить</a></div>{% endif %}
 <div class="grid">
   <div>
     {% macro files(list, kind, title, hint, may_upload, may_delete, mode='list') %}
@@ -7167,14 +8018,16 @@ tick();setInterval(tick,1000);})();
   </div>
   <div>
     {% if cl %}<div class="box"><h2>Клиент</h2><div class="cl">
-      {% if cl.photo %}<img class="ph" src="{{ url_for('client_photo', cid=cl.id) }}" alt="">{% endif %}
+      {{ cphoto(cl, 'ph') }}
       <div><b>{% if mgr %}<a href="{{ url_for('client', cid=cl.id) }}">{{ cl.name }}</a>{% else %}{{ cl.name }}{% endif %}</b>
         {% if cl.regular %} <span class="st star">★ Постоянный</span>{% endif %}
         {% if mgr %}<p class="mute">{{ cl.phone or 'Телефон не указан' }}<br>{{ cl.email or 'E-mail не указан' }}
           {% if cl.telegram %}<br>Telegram: <a href="{{ url_for('client_chat', cid=cl.id, kind='tg') }}">{{ cl.telegram }}</a>{% endif %}
           {% if cl.whatsapp %}<br>WhatsApp: <a href="{{ url_for('client_chat', cid=cl.id, kind='wa') }}">{{ cl.whatsapp }}</a>{% endif %}</p>
         {% if cl.notes %}<p style="white-space:pre-wrap;margin:0">{{ cl.notes }}</p>{% endif %}{% endif %}</div></div></div>{% endif %}
-    {% if mgr %}<div class="box"><h2>💰 Оплата</h2>
+    {% if mgr %}<details class="box paybox" id="paybox-{{ o.id }}">
+      <summary><h2>💰 Оплата</h2><span class="mute paybox-summeta">{{ o.amount|money }} · оплачено {{ paid|money }} · остаток {{ (o.amount - paid)|money }}</span></summary>
+      <div class="paybox-body">
       <div class="moneycards"><div><span class="mute">Стоимость</span><b>{{ o.amount|money }}</b></div>
         <div><span class="mute">Оплачено</span><b>{{ paid|money }}</b></div>
         <div><span class="mute">Остаток</span><b>{{ (o.amount - paid)|money }}</b></div></div>
@@ -7195,25 +8048,8 @@ tick();setInterval(tick,1000);})();
       {% for c in costs %}<tr><td>{{ c.title }}</td><td>{{ c.amount|money }}</td><td><form method="post" action="{{ url_for('cost_delete', cid=c.id) }}"><button class="ghost">✕</button></form></td></tr>{% endfor %}</table>{% endif %}
       <form method="post" action="{{ url_for('cost_add', oid=o.id) }}" class="row" style="margin-top:8px"><input name="title" placeholder="Материалы, подрядчик, доставка" required><input name="amount" placeholder="Сумма" style="max-width:120px"><button style="margin:0;flex:none">+</button></form>
       <p class="mute" style="margin:8px 0 0">Время по таймерам: {{ margin.hours|round(2) }} ч{% if margin.rate %} · {{ margin.rate|money }}/ч = {{ margin.time_cost|money }}{% endif %}{% if margin.extra %} · затраты {{ margin.extra|money }}{% endif %}<br>
-        Себестоимость: <b>{{ margin.cost|money }}</b> · маржа: <b style="color:{{ 'var(--warn)' if margin.margin < 0 else 'var(--accent)' }}">{{ margin.margin|money }}</b></p></div>{% endif %}
-    {% if user.role == 'manager' %}<div class="box" id="notify" style="margin-top:16px"><h2>Сообщить клиенту</h2>
-      <p class="mute">E-mail: {{ cl.email or 'не указан' }} · Telegram: {{ cl.telegram or '—' }} · WhatsApp: {{ cl.whatsapp or '—' }}</p>
-      <form method="post" action="{{ url_for('order_notify', oid=o.id) }}">
-        <label>Готовый текст</label>
-        <select onchange="var t=this.form.querySelector('textarea[name=text]');var m={{ notify_texts|tojson }};t.value=m[this.value]||t.value">
-          <option value="approve">Материалы готовы к согласованию</option><option value="ready">Заказ готов</option>
-          <option value="remind">Напоминание о сроке</option><option value="debt">Напоминание об оплате</option>
-          <option value="custom">Своё сообщение</option></select>
-        <label>Текст</label><textarea name="text" rows="5">{{ notify_texts.custom }}</textarea>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
-          <button name="channel" value="email" style="margin:0">✉ На почту</button>
-          <button name="channel" value="tg" class="ghost" style="color:var(--ink);margin:0">Telegram</button>
-          <button name="channel" value="wa" class="ghost" style="color:var(--ink);margin:0">WhatsApp</button></div>
-      </form>
-      {% if notify_url %}<p><a href="{{ notify_url }}" target="_blank" rel="noopener">Открыть чат с клиентом →</a></p>{% endif %}
-      {% if outbox %}<details><summary class="mute" style="cursor:pointer">Журнал отправок ({{ outbox|length }})</summary><table><tr><th>Когда</th><th>Куда</th><th>Событие</th><th>Итог</th><th>Кто</th></tr>
-      {% for m in outbox %}<tr><td class="mute" style="white-space:nowrap">{{ m.created[:16] }}</td><td>{{ m.channel }}</td><td>{{ m.event }}</td><td>{{ '✔' if m.status == 'ok' else ('✎' if m.status == 'manual' else '✖') }}</td><td class="mute">{{ m.who or '' }}</td></tr>{% endfor %}</table></details>{% endif %}
-    </div>{% endif %}
+        Себестоимость: <b>{{ margin.cost|money }}</b> · маржа: <b style="color:{{ 'var(--warn)' if margin.margin < 0 else 'var(--accent)' }}">{{ margin.margin|money }}</b></p></div></details>
+      <script>(function(){var d=document.getElementById('paybox-{{ o.id }}');if(!d)return;var k='paybox-{{ o.id }}';try{d.open=localStorage.getItem(k)!=='0';}catch(e){d.open=true;}d.addEventListener('toggle',function(){try{localStorage.setItem(k,d.open?'1':'0');}catch(e){}});})();</script>{% endif %}
     {% if o.archived %}<div class="box"><h2>📦 Заказ в архиве</h2>
       <p class="mute">С {{ o.archived_at|dt }} · {{ 'автоматически' if o.archive_reason == 'auto' else 'вручную' }}.<br>Файлы можно смотреть и скачивать. Чтобы менять заказ и загружать файлы, восстановите его.</p>
       <p class="path">{{ base }}</p>
@@ -7296,6 +8132,15 @@ tick();setInterval(tick,1000);})();
  setTimeout(poll,3000);setInterval(poll,60000);
  window.askNotify=function(){if(Notification.permission!=='granted')Notification.requestPermission().then(function(p){if(p==='granted')poll()});else alert('Уведомления уже включены')};
 })();
+</script>
+<script>
+document.addEventListener('keydown',function(e){
+ if(e.ctrlKey||e.metaKey||e.altKey)return;
+ var t=e.target||{};if(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable)return;
+ if(e.key==='/'){var q=document.querySelector('input[name="q"]');if(q){e.preventDefault();q.focus();q.select();}}
+ else if(e.key==='n'||e.key==='т'){var d=document.getElementById('newdlg');if(d&&d.showModal){e.preventDefault();d.showModal();}}
+ else if(e.key==='g'||e.key==='п'){location.href='/';}
+});
 </script>{% endif %}
 {% if view == 'order' %}
 <div id="viewer" class="viewer" hidden role="dialog" aria-modal="true" aria-label="Просмотр файла">
@@ -7323,7 +8168,7 @@ $$('.fsec').forEach(function(sec){
     else if(t.classList.contains('fall')){$$('.fsel',sec).forEach(function(c){if(c.closest('.fitem').style.display!=='none'){c.checked=t.checked;c.closest('.fitem').classList.toggle('picked',c.checked)}});upd()}});
   var form=$('.dropform',sec);
   if(form){var inp=$('input[type=file]',form),prog=$('.prog',form);
-    function send(files){if(!files||!files.length)return;var fd=new FormData();for(var i=0;i<files.length;i++)fd.append('files',files[i]);
+    function send(files){if(!files||!files.length)return;var fd=new FormData();fd.append('_csrf','{{ csrf_token() }}');for(var i=0;i<files.length;i++)fd.append('files',files[i]);
       var x=new XMLHttpRequest();x.open('POST',form.action);x.setRequestHeader('X-Requested-With','XMLHttpRequest');prog.hidden=false;
       x.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded*100/e.total);$('i',prog).style.width=p+'%';$('span',prog).textContent=p+'%'}};
       x.onload=function(){location.hash='sec-'+sec.dataset.kind;location.reload()};x.onerror=function(){alert('Ошибка загрузки файлов');prog.hidden=true};x.send(fd)}
@@ -7398,11 +8243,12 @@ body.dark .st{background:#333}
 <script>document.addEventListener('DOMContentLoaded',function(){var t=localStorage.getItem('theme');if(t==='dark')document.body.classList.add('dark')});
 function toggleTheme(){document.body.classList.toggle('dark');localStorage.setItem('theme',document.body.classList.contains('dark')?'dark':'light')}</script>
 <button onclick="toggleTheme()" style="position:fixed;bottom:12px;right:12px;z-index:999;padding:6px 10px;border-radius:8px;border:1px solid #ccc;background:#fff;cursor:pointer" title="Тёмная тема">🌙</button>
-{% if msgs is defined %}<div class="box" id="chat" style="margin-top:12px">
-  <h2>Обсуждение с клиентом</h2>
+{% if feed is defined %}<div class="box" id="chat" style="margin-top:12px">
+  <h2>История общения</h2>
   <div style="max-height:260px;overflow-y:auto;border:1px solid #ddd;border-radius:8px;padding:8px;margin:8px 0">
-  {% for m in msgs %}<div style="padding:4px 8px;margin:4px 0;border-radius:8px;max-width:85%;{% if m.author_type=='manager' %}margin-left:auto;background:#e8f0fe{% else %}background:#f1f1f1{% endif %}">
-    <b>{{ m.author_name }}</b> <span class="mute">{{ m.created }}</span><br>{{ m.text }}</div>{% endfor %}
+  {% for it in feed %}{% if it.kind == 'msg' %}<div style="padding:4px 8px;margin:4px 0;border-radius:8px;max-width:85%;{% if it.author_type=='manager' %}margin-left:auto;background:#e8f0fe{% else %}background:#f1f1f1{% endif %}">
+    <b>{{ it.author }}</b> <span class="mute">{{ it.at }}</span><br>{{ it.text }}</div>{% else %}<div class="mute" style="font-size:12px;margin:6px 0;padding:4px 8px;border-left:3px solid var(--line)" title="{{ it.text }}">
+    {{ '✔' if it.status == 'ok' else ('✎' if it.status == 'manual' else '✖') }} {{ it.label }} · {{ it.at[:16] }}{% if it.error %} · {{ it.error }}{% endif %}</div>{% endif %}{% endfor %}
   </div>
   {% if qreplies %}<div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">{% for q in qreplies %}<button type="button" class="ghost" style="color:var(--ink);font-size:12px" onclick='document.getElementById("chattext").value={{ q.text|tojson }}'>{{ q.text[:38] }}{{ '…' if q.text|length > 38 }}</button>{% endfor %}</div>{% endif %}
   <form method="post" action="{{ url_for('add_message', oid=o.id) }}"><textarea id="chattext" name="text" rows="2" style="width:100%;padding:4px" placeholder="Сообщение клиенту..."></textarea><br><button type="submit" style="margin-top:4px">Отправить</button></form>
@@ -7479,6 +8325,21 @@ def free_port(host, port):
             if sk.connect_ex(("127.0.0.1", p)) != 0: return p
     return port
 
+INSTANCE = None                     # дескриптор мьютекса держим до выхода из программы
+
+def already_running():
+    """True, если копия программы из этой папки уже запущена. Мьютекс не даёт открыть вторую
+    копию: она держит exe и мешает обновлению."""
+    global INSTANCE
+    if os.name != "nt": return False
+    try:
+        import ctypes
+        name = "OrdersPanel_" + hashlib.md5(str(BASE).lower().encode("utf-8")).hexdigest()[:16]
+        INSTANCE = ctypes.windll.kernel32.CreateMutexW(None, False, name)
+        return ctypes.windll.kernel32.GetLastError() == 183      # ERROR_ALREADY_EXISTS
+    except Exception:
+        return False
+
 
 def report_error(text):
     """Ошибку видно и без консоли: в файле error.log и в окне сообщения Windows."""
@@ -7497,7 +8358,8 @@ def main():
     # без консоли (--noconsole) stdout/stderr отсутствуют - уводим их в файл
     if sys.stdout is None: sys.stdout = open(BASE / "app.log", "a", encoding="utf-8")
     if sys.stderr is None: sys.stderr = sys.stdout
-    init_db(); threading.Thread(target=auto_backup, daemon=True).start(); threading.Thread(target=scheduled_backup_loop, daemon=True).start(); start_archive_scheduler(); start_file_sync(); threading.Thread(target=reminder_loop, daemon=True).start()
+    setup_logging()
+    init_db(); remote_update_check(); threading.Thread(target=auto_backup, daemon=True).start(); threading.Thread(target=scheduled_backup_loop, daemon=True).start(); start_archive_scheduler(); start_file_sync(); threading.Thread(target=reminder_loop, daemon=True).start(); threading.Thread(target=imap_loop, daemon=True).start()
     try: (BASE / "update").mkdir(exist_ok=True)
     except OSError: pass
     # проверка обновлений из локальной папки STORAGE_ROOT/updates
@@ -7512,7 +8374,16 @@ def main():
     except Exception:
         pass
     host = cfg("HOST", "127.0.0.1")
-    port = free_port(host, int(cfg("PORT", "5000")))
+    try: want = int(cfg("PORT", "5000") or 5000)
+    except ValueError: want = 5000
+    if want <= 0: want = 5000
+    if already_running():
+        url = f"http://127.0.0.1:{want}"
+        print(f"Программа уже запущена: {url}")
+        try: webbrowser.open(url)
+        except Exception: pass
+        return
+    port = free_port(host, want)
     RUN_HOST, RUN_PORT = host, port
     url = f"http://127.0.0.1:{port}"
     info = [f"Программа лежит в: {BASE}",

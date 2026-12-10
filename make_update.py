@@ -10,8 +10,18 @@ out = here / "updates"; out.mkdir(exist_ok=True)
 sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 m = {"version": ver, "notes": " ".join(sys.argv[1:]), "script": "app.py"}
 shutil.copy(here / "app.py", out / "app.py"); m["script_sha256"] = sha(out / "app.py")
-exe = here / "dist" / "OrdersPanel.exe"
-if exe.exists():
+# берём самую свежую сборку: dist (рабочая копия) или dist_new (сборка, пока рабочая копия запущена)
+exes = [p for p in (here / "dist" / "OrdersPanel.exe", here / "dist_new" / "OrdersPanel.exe") if p.exists()]
+exe = max(exes, key=lambda p: p.stat().st_mtime) if exes else None
+if exe:
     shutil.copy(exe, out / "OrdersPanel.exe"); m["exe"] = "OrdersPanel.exe"; m["exe_sha256"] = sha(exe)
+    print(f"exe: {exe}")
 (out / "version.json").write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
-print(f"Готово: {out}  (версия {ver}). Выложите содержимое папки и укажите путь/адрес version.json в UPDATE_SOURCE.")
+# копия рядом с exe: UPDATE_SOURCE=updates работает без абсолютных путей
+also = here / "dist" / "updates"
+if (here / "dist").is_dir():
+    also.mkdir(parents=True, exist_ok=True)
+    for name in ("app.py", "version.json") + ((m["exe"],) if m.get("exe") else ()):
+        shutil.copy2(out / name, also / name)
+    print(f"копия рядом с программой: {also}")
+print(f"Готово: {out}  (версия {ver}). В config.txt укажите UPDATE_SOURCE=updates.")

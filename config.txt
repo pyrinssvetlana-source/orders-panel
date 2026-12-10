@@ -8,3 +8,4 @@ PORT=5000
 # Обновления из программы (меню "Обновление"). Адрес или папка, где лежит version.json:
 # UPDATE_SOURCE=\\сервер\папка\updates
 # UPDATE_SOURCE=https://example.com/orders/version.json
+UPDATE_SOURCE=updates
