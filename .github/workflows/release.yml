@@ -30,5 +30,6 @@ jobs:
         with:
           files: |
             updates/version.json
+            updates/app.py
             updates/OrdersPanel.exe
           generate_release_notes: true
