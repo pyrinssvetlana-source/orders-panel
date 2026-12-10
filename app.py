@@ -117,7 +117,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.14.4"
+APP_VERSION = "3.14.5"
 SCHEMA_VERSION = 5                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
@@ -1600,7 +1600,11 @@ def update_meta_path():
     """Путь к version.json (или адрес) либо None, если источник не задан."""
     src = update_source()
     if not src: return None
-    return str(Path(src) / "version.json") if not IS_URL(src) and Path(src).is_dir() else src
+    if IS_URL(src): return src
+    try:
+        return str(Path(src) / "version.json") if Path(src).is_dir() else src
+    except OSError:
+        return None
 
 def vtuple(v): return tuple(int(x) for x in re.findall(r"\d+", v or "0"))
 
@@ -1625,6 +1629,7 @@ def check_update_file(p, meta=None):
     а версия внутри app.py должна совпадать с version.json. Возвращает версию файла."""
     p = Path(p)
     meta = meta if meta is not None else load_meta(p)
+    if not isinstance(meta, dict): raise ValueError("version.json повреждён")
     if not meta: raise ValueError("нет version.json - нечем проверить контрольную сумму и версию")
     key = "exe" if p.suffix.lower() == ".exe" else "script"
     want = str(meta.get(key + "_sha256") or "").strip().lower()
@@ -1652,7 +1657,9 @@ def check_update():
         else: m = json.loads(Path(loc).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as e:
         raise ValueError(f"источник обновлений недоступен: {loc} ({e})")
-    v = str(m.get("version", "0"))
+    if not isinstance(m, dict):
+        raise ValueError("version.json повреждён")
+    v = str(m.get("version", "0") or "0")
     return {"loc": loc, "m": m, "version": v, "newer": vtuple(v) > vtuple(APP_VERSION), "notes": m.get("notes", "")}
 
 UPDATE_CHECK = {"next": 0.0, "info": None, "busy": False}
@@ -1683,11 +1690,15 @@ def download_update(info):
     name = info["m"].get(key)
     if not name: raise ValueError(f"в version.json нет поля «{key}» для этого типа программы")
     UPDATE_TMP.mkdir(exist_ok=True); dest = UPDATE_TMP / ("OrdersPanel.new.exe" if FROZEN else "app.new.py")
-    if IS_URL(info["loc"]):
-        from urllib.parse import urljoin; from urllib.request import urlopen
-        with urlopen(urljoin(info["loc"], name), timeout=120) as r, open(dest, "wb") as out: shutil.copyfileobj(r, out)
-    else: shutil.copy(Path(info["loc"]).parent / name, dest)
-    check_update_file(dest, info["m"])        # контрольная сумма и версия проверяются всегда
+    try:
+        if IS_URL(info["loc"]):
+            from urllib.parse import urljoin; from urllib.request import urlopen
+            with urlopen(urljoin(info["loc"], name), timeout=120) as r, open(dest, "wb") as out: shutil.copyfileobj(r, out)
+        else: shutil.copy(Path(info["loc"]).parent / name, dest)
+        check_update_file(dest, info["m"])        # контрольная сумма и версия проверяются всегда
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
     return dest
 
 def verify_update(p):
@@ -1705,17 +1716,17 @@ def install_update(p, meta=None):
     if not snap:
         raise RuntimeError("не удалось создать снимок базы перед обновлением")
     log.info("Снимок перед обновлением: %s", snap.name)
-    bk = BASE / "backup"; bk.mkdir(exist_ok=True)       # копия текущей версии на случай отката
+    bk = DATA_ROOT / "backup"; bk.mkdir(exist_ok=True)       # копия текущей версии на случай отката
     shutil.copy2(SELF, bk / f"{SELF.stem}_v{APP_VERSION}_{datetime.now():%Y%m%d_%H%M%S}{SELF.suffix}")
     if FROZEN:                                          # exe нельзя заменить на ходу: меняет скрипт после выхода
-        new = SELF.with_name("OrdersPanel.new.exe"); shutil.move(str(p), new)
+        new = SELF.with_name("OrdersPanel.new.exe"); new.unlink(missing_ok=True); shutil.move(str(p), new)
         UPDATE_BAT.write_text("@echo off\r\nchcp 65001 >nul\r\nset \"_MEIPASS2=\"\r\nset \"_PYI_APPLICATION_HOME_DIR=\"\r\nset \"_PYI_ARCHIVE_FILE=\"\r\nset \"_PYI_PARENT_PROCESS_LEVEL=\"\r\nset \"_PYI_SPLASH_IPC=\"\r\nset PYINSTALLER_RESET_ENVIRONMENT=1\r\nset n=0\r\n:w\r\nset /a n+=1\r\nif %n% gtr 90 exit /b 1\r\n"
             f'timeout /t 1 >nul\r\nmove /Y "{new}" "{SELF}" >nul 2>&1\r\nif errorlevel 1 goto w\r\n'
             f'start "" "{SELF}"\r\ndel "%~f0"\r\n', encoding="utf-8")
     else:
         shutil.copy2(p, SELF); p.unlink(missing_ok=True)
 
-RELAUNCH_BAT = BASE / "relaunch.bat"
+RELAUNCH_BAT = DATA_ROOT / "relaunch.bat"
 
 def clean_env():
     """Окружение для новой копии программы: без служебных переменных PyInstaller (_MEIPASS2 и _PYI_*).
@@ -1745,7 +1756,7 @@ BUILD_LOCK = threading.Lock()
 def find_update_file():
     """Ищет в папке программы (и в подпапках update/updates) app.py с версией выше текущей."""
     found = []
-    for d in (BASE / "update", BASE / "updates", BASE):
+    for d in (BASE / "update", BASE / "updates", BASE, DATA_ROOT / "update", DATA_ROOT / "updates"):
         if not d.is_dir(): continue
         for f in d.glob("*.py"):
             if f.resolve() == SELF or f.name in ("client.py", "make_update.py"): continue
@@ -1769,7 +1780,7 @@ def verify_source(p):
 def blog(msg):
     BUILD["log"].append(str(msg)); del BUILD["log"][:-400]
     try:
-        with open(BASE / "build.log", "a", encoding="utf-8") as f: f.write(str(msg) + "\n")
+        with open(DATA_ROOT / "build.log", "a", encoding="utf-8") as f: f.write(str(msg) + "\n")
     except OSError: pass
 
 def run_cmd(cmd, cwd=None):
@@ -1792,7 +1803,7 @@ def find_python():
 
 def run_build(src):
     """Собирает новый OrdersPanel.exe из найденного app.py, ставит его и перезапускает программу."""
-    work = BASE / "build_work"
+    work = DATA_ROOT / "build_work"
     try:
         blog(f"Начинаю сборку из {src}")
         shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
