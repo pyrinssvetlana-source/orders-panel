@@ -22,6 +22,14 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 
+# Портативный режим: если папка программы доступна для записи, данные лежат рядом с exe.
+# Установленный режим (например, C:\Program Files): данные в %APPDATA%\OrdersPanel.
+if os.access(str(BASE), os.W_OK):
+    DATA_ROOT = BASE
+else:
+    DATA_ROOT = Path(os.environ.get("APPDATA") or (Path.home() / ".config")) / "OrdersPanel"
+DATA_ROOT.mkdir(parents=True, exist_ok=True)
+
 CONFIG_FILE = BASE / "config.txt"
 
 def read_config_text():
@@ -61,7 +69,7 @@ def cfg(key, default):
     return default
 
 STORAGE_NOTE = ""
-STORAGE_ROOT = Path(cfg("STORAGE_ROOT", str(BASE / "storage"))).resolve()
+STORAGE_ROOT = Path(cfg("STORAGE_ROOT", str(DATA_ROOT / "storage"))).resolve()
 try:
     STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
 except OSError as e:                      # диска нет или нет прав - работаем рядом с программой
@@ -109,7 +117,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.14.1"
+APP_VERSION = "3.14.2"
 SCHEMA_VERSION = 4                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
@@ -565,16 +573,32 @@ def apply_update(new_exe):
     if not snap:
         raise RuntimeError("не удалось создать снимок базы перед обновлением")
     target = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
-    bat = Path(tempfile.gettempdir()) / "orderspanel_update.bat"
-    bat.write_text(
-        "@echo off\n"
-        "timeout /t 2 /nobreak >nul\n"
-        f'copy /y "{new_exe}" "{target}" >nul\n'
-        f'start "" "{target}"\n'
-        "del \"%~f0\"\n",
-        encoding="cp1251",
-    )
-    subprocess.Popen(["cmd", "/c", str(bat)], creationflags=0x00000008)  # DETACHED_PROCESS
+    new_exe = Path(new_exe).resolve()
+    # Если папка программы доступна для записи (портативный режим) — обновляем напрямую.
+    # Иначе (Program Files) — запрашиваем права администратора через UAC.
+    if os.access(str(target.parent), os.W_OK):
+        bat = Path(tempfile.gettempdir()) / "orderspanel_update.bat"
+        bat.write_text(
+            "@echo off\n"
+            "timeout /t 2 /nobreak >nul\n"
+            f'copy /y "{new_exe}" "{target}" >nul\n'
+            f'start "" "{target}"\n'
+            "del \"%~f0\"\n",
+            encoding="cp1251",
+        )
+        subprocess.Popen(["cmd", "/c", str(bat)], creationflags=0x00000008)  # DETACHED_PROCESS
+    else:
+        # Повышение прав через PowerShell RunAs
+        ps = (
+            f'Start-Sleep -Seconds 2; '
+            f'Copy-Item -LiteralPath "{new_exe}" -Destination "{target}" -Force; '
+            f'Start-Process -FilePath "{target}"'
+        )
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-Command",
+             f'Start-Process powershell -ArgumentList \'-NoProfile -Command "{ps}"\' -Verb RunAs'],
+            creationflags=0x00000008,
+        )
     os._exit(0)
 
 
@@ -1368,7 +1392,7 @@ def user_delete(uid):
 # ---------- обновления ----------
 FROZEN = getattr(sys, "frozen", False)           # True, если запущен собранный .exe
 SELF = Path(sys.executable if FROZEN else __file__).resolve()
-UPDATE_TMP, UPDATE_BAT = BASE / "update_tmp", BASE / "update.bat"
+UPDATE_TMP, UPDATE_BAT = DATA_ROOT / "update_tmp", DATA_ROOT / "update.bat"
 IS_URL = lambda x: bool(re.match(r"https?://", x))
 
 def update_source():
@@ -8343,11 +8367,11 @@ def already_running():
 
 def report_error(text):
     """Ошибку видно и без консоли: в файле error.log и в окне сообщения Windows."""
-    try: (BASE / "error.log").write_text(text, encoding="utf-8")
+    try: (DATA_ROOT / "error.log").write_text(text, encoding="utf-8")
     except OSError: pass
     try:
         import ctypes
-        ctypes.windll.user32.MessageBoxW(0, text[-1500:] + f"\n\nПодробности: {BASE / 'error.log'}", "Панель заказов - ошибка", 0x10)
+        ctypes.windll.user32.MessageBoxW(0, text[-1500:] + f"\n\nПодробности: {DATA_ROOT / 'error.log'}", "Панель заказов - ошибка", 0x10)
     except Exception:
         try: input("\nОШИБКА (текст выше). Нажмите Enter...")
         except Exception: pass
@@ -8356,11 +8380,11 @@ def report_error(text):
 def main():
     global RUN_HOST, RUN_PORT
     # без консоли (--noconsole) stdout/stderr отсутствуют - уводим их в файл
-    if sys.stdout is None: sys.stdout = open(BASE / "app.log", "a", encoding="utf-8")
+    if sys.stdout is None: sys.stdout = open(DATA_ROOT / "app.log", "a", encoding="utf-8")
     if sys.stderr is None: sys.stderr = sys.stdout
     setup_logging()
     init_db(); remote_update_check(); threading.Thread(target=auto_backup, daemon=True).start(); threading.Thread(target=scheduled_backup_loop, daemon=True).start(); start_archive_scheduler(); start_file_sync(); threading.Thread(target=reminder_loop, daemon=True).start(); threading.Thread(target=imap_loop, daemon=True).start()
-    try: (BASE / "update").mkdir(exist_ok=True)
+    try: (DATA_ROOT / "update").mkdir(exist_ok=True)
     except OSError: pass
     # проверка обновлений из локальной папки STORAGE_ROOT/updates
     try:
@@ -8392,7 +8416,7 @@ def main():
     if STORAGE_NOTE: info.append(STORAGE_NOTE)
     if host == "0.0.0.0": info.append("Адреса для других устройств: " + ", ".join(a["url"] for a in lan_addresses(port)))
     print("\n".join(info))
-    try: (BASE / "startup.log").write_text("\n".join(info) + "\n", encoding="utf-8")
+    try: (DATA_ROOT / "startup.log").write_text("\n".join(info) + "\n", encoding="utf-8")
     except OSError: pass
 
     webview = None

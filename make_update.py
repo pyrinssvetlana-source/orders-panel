@@ -4,6 +4,13 @@
 import hashlib, json, re, shutil, sys
 from pathlib import Path
 
+# Консоль Windows/CI может быть в cp1251/cp1252 — выводим UTF-8, чтобы не падать на кириллице.
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 here = Path(__file__).resolve().parent
 ver = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', (here / "app.py").read_text(encoding="utf-8")).group(1)
 out = here / "updates"; out.mkdir(exist_ok=True)
