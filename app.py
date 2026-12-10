@@ -7,7 +7,7 @@
     HOST=127.0.0.1      (0.0.0.0 - доступ для всей сети)
     PORT=5000
 """
-import os, re, sys, time, io, json, hashlib, subprocess, shutil, socket, sqlite3, secrets, threading, webbrowser, zipfile
+import os, re, sys, time, io, json, hashlib, hmac, base64, subprocess, shutil, socket, sqlite3, secrets, threading, webbrowser, zipfile
 import html as _html
 import logging
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -117,13 +117,14 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.14.3"
-SCHEMA_VERSION = 4                                     # версия схемы БД (см. MIGRATIONS)
+APP_VERSION = "3.14.4"
+SCHEMA_VERSION = 5                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
     2: "3.10: документы, деньги, безопасность",
     3: "3.11: отчёты по периодам, поиск, оплата, заявки, бот",
     4: "3.14: права менеджеров, ответы клиентов, IMAP, шаблоны сообщений",
+    5: "3.14: система подписки/лицензии (trial, ключи, machine binding)",
 }
 SOON_ARCHIVE_DAYS = 7                                # за сколько дней показывать «Скоро в архив»
 
@@ -219,6 +220,170 @@ def db():
 def close_db(_):
     d = g.pop("db", None)
     if d: d.close()
+
+# ---------- система подписки/лицензий ----------
+LICENSE_SECRET = "OrdersPanel-2026-license-secret-pepper-change-me"
+LICENSE_WHITELIST = ("static", "pwa_manifest", "pwa_sw", "pwa_icon", "login", "setup",
+                     "login_storage", "activate", "license_status", "settings_license_page")
+
+def machine_id():
+    """Стабильный идентификатор машины (без внешних зависимостей)."""
+    try:
+        import platform, uuid
+        parts = [platform.node(), platform.system(), platform.machine(), platform.processor()]
+        # MAC-адрес первого интерфейса
+        try:
+            mac = ":".join(["%02x" % ((uuid.getnode() >> (8 * i)) & 0xff) for i in reversed(range(6))])
+            parts.append(mac)
+        except Exception:
+            pass
+        # серийник диска (Windows)
+        try:
+            if platform.system() == "Windows":
+                import subprocess
+                out = subprocess.check_output(["vol", "C:"], text=True, stderr=subprocess.DEVNULL, shell=True)
+                parts.append(out.strip())
+        except Exception:
+            pass
+        raw = "|".join(str(p) for p in parts)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    except Exception:
+        return hashlib.sha256(str(time.time()).encode()).hexdigest()[:24]
+
+def _license_row():
+    try:
+        r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
+    except Exception:
+        return None
+    if r is None:
+        try:
+            mid = machine_id()
+            db().execute("INSERT INTO license_state(id, trial_started_at, trial_days, machine_id, last_seen) VALUES(1,?,?,?,?)",
+                         (iso_now(), 14, mid, iso_now()))
+            db().commit()
+            r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
+        except Exception:
+            return None
+    return r
+
+def _parse_iso(s):
+    if not s: return None
+    try:
+        return datetime.fromisoformat(s)
+    except ValueError:
+        try:
+            return datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+
+def license_status():
+    """Возвращает (state, info): state in {licensed, trial, expired}; info dict."""
+    if os.environ.get("LICENSE_DISABLED") == "1":
+        return "licensed", {"reason": "disabled"}
+    r = _license_row()
+    if r is None:
+        return "licensed", {"reason": "no-row"}
+    now = datetime.now()
+    # anti-tamper: не даём отмотать часы
+    last = _parse_iso(r["last_seen"])
+    effective = now
+    if last is not None and now < last - timedelta(days=1):
+        # часы отмотаны — считаем, что время не раньше last_seen
+        effective = last
+    # обновляем last_seen
+    try:
+        db().execute("UPDATE license_state SET last_seen=? WHERE id=1", (iso_now(),))
+        db().commit()
+    except Exception:
+        pass
+    # лицензия
+    lu = _parse_iso(r["licensed_until"])
+    if lu is not None and effective <= lu:
+        return "licensed", {"until": r["licensed_until"], "machine": r["machine_id"]}
+    # пробный период
+    ts = _parse_iso(r["trial_started_at"])
+    days = int(r["trial_days"] or 0)
+    if ts is not None and days > 0 and effective <= ts + timedelta(days=days):
+        left = (ts + timedelta(days=days) - effective).days
+        return "trial", {"started": r["trial_started_at"], "days": days,
+                        "left": max(0, left), "machine": r["machine_id"]}
+    return "expired", {"machine": r["machine_id"], "until": r["licensed_until"]}
+
+def _b64url(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+def _b64url_dec(s):
+    pad = "=" * (-len(s) % 4)
+    return base64.urlsafe_b64decode(s + pad)
+
+def generate_license_key(machine, days, secret=None):
+    """Генерирует ключ подписки на days дней для машины machine."""
+    secret = secret or LICENSE_SECRET
+    now = datetime.now()
+    expiry = (now + timedelta(days=int(days))).date().isoformat()
+    payload = {"v": 1, "expiry": expiry, "machine": machine,
+               "issued": now.isoformat(timespec="seconds"), "days": int(days)}
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    sig = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).digest()[:16]
+    return "OPS1-" + _b64url(raw) + "-" + _b64url(sig)
+
+def verify_license_key(key, machine=None):
+    """Проверяет ключ. Возвращает (ok, payload_or_error)."""
+    key = (key or "").strip()
+    if not key.startswith("OPS1-"):
+        return False, "Неверный формат ключа"
+    parts = key[5:].split("-")
+    if len(parts) != 2:
+        return False, "Неверный формат ключа"
+    try:
+        raw = _b64url_dec(parts[0])
+        sig = _b64url_dec(parts[1])
+    except Exception:
+        return False, "Ключ повреждён"
+    if len(sig) != 16:
+        return False, "Ключ повреждён"
+    expected = hmac.new(LICENSE_SECRET.encode("utf-8"), raw, hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(sig, expected):
+        return False, "Подпись ключа не совпадает"
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False, "Ключ повреждён"
+    if payload.get("v") != 1:
+        return False, "Неподдерживаемая версия ключа"
+    if machine is not None and payload.get("machine") != machine:
+        return False, "Ключ выдан для другой машины"
+    # проверка срока
+    try:
+        exp = datetime.fromisoformat(payload["expiry"]).date()
+    except Exception:
+        return False, "Неверная дата в ключе"
+    if exp < date.today():
+        return False, "Срок ключа уже истёк"
+    return True, payload
+
+def activate_license(key):
+    ok, res = verify_license_key(key, machine_id())
+    if not ok:
+        return False, res
+    try:
+        db().execute("UPDATE license_state SET licensed_until=?, license_key=?, machine_id=? WHERE id=1",
+                     (res["expiry"], key, machine_id()))
+        db().commit()
+    except Exception as e:
+        return False, f"Не удалось сохранить: {e}"
+    return True, res
+
+def is_superadmin():
+    u = getattr(g, "user", None)
+    if not u: return False
+    # главный администратор — первый пользователь (id=1) с ролью manager
+    try:
+        if int(u["id"]) == 1 and u["role"] == "manager":
+            return True
+    except Exception:
+        pass
+    return False
 
 def init_db():
     with closing(_connect(DB_PATH)) as c, c:
@@ -330,6 +495,16 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_login_fails ON login_fails(ip, at);
         CREATE TABLE IF NOT EXISTS rate_events(kind TEXT, ip TEXT, at TEXT);
         CREATE INDEX IF NOT EXISTS idx_rate_events ON rate_events(kind, ip, at);
+        CREATE TABLE IF NOT EXISTS license_state(
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            trial_started_at TEXT,
+            trial_days INTEGER DEFAULT 14,
+            licensed_until TEXT,
+            license_key TEXT,
+            machine_id TEXT,
+            last_seen TEXT,
+            admin_secret TEXT);
+
         CREATE TABLE IF NOT EXISTS pay_links(
             id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, token TEXT UNIQUE,
             amount REAL, created TEXT, reported TEXT, note TEXT, who TEXT);
@@ -567,16 +742,30 @@ def check_for_update():
 
 
 def apply_update(new_exe):
-    """Создаёт updater-батник, запускает его и завершает приложение."""
+    """Создаёт updater-батник, запускает его и завершает приложение.
+    Портативный режим (папка программы доступна для записи) обновляет напрямую;
+    установленный режим (Program Files) запрашивает права администратора через UAC."""
     import subprocess, tempfile
     snap = make_backup("before-update")
     if not snap:
         raise RuntimeError("не удалось создать снимок базы перед обновлением")
     target = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
     new_exe = Path(new_exe).resolve()
-    # Если папка программы доступна для записи (портативный режим) — обновляем напрямую.
-    # Иначе (Program Files) — запрашиваем права администратора через UAC.
-    if os.access(str(target.parent), os.W_OK):
+    # Проверяем контрольную сумму, если рядом есть version.json.
+    try:
+        check_update_file(new_exe)
+    except (OSError, ValueError) as e:
+        log.warning("Контрольная сумма обновления не проверена: %s", e)
+    # Доступность папки проверяем пробным файлом — os.access на Windows ненадёжен.
+    writable = False
+    try:
+        probe = target.parent / ".orderspanel_write_test"
+        probe.write_text("x", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        writable = True
+    except OSError:
+        writable = False
+    if writable:
         bat = Path(tempfile.gettempdir()) / "orderspanel_update.bat"
         bat.write_text(
             "@echo off\n"
@@ -588,12 +777,9 @@ def apply_update(new_exe):
         )
         subprocess.Popen(["cmd", "/c", str(bat)], creationflags=0x00000008)  # DETACHED_PROCESS
     else:
-        # Повышение прав через PowerShell RunAs
-        ps = (
-            f'Start-Sleep -Seconds 2; '
-            f'Copy-Item -LiteralPath "{new_exe}" -Destination "{target}" -Force; '
-            f'Start-Process -FilePath "{target}"'
-        )
+        ps = (f'Start-Sleep -Seconds 2; '
+              f'Copy-Item -LiteralPath "{new_exe}" -Destination "{target}" -Force; '
+              f'Start-Process -FilePath "{target}"')
         subprocess.Popen(
             ["powershell", "-NoProfile", "-Command",
              f'Start-Process powershell -ArgumentList \'-NoProfile -Command "{ps}"\' -Verb RunAs'],
@@ -622,6 +808,14 @@ def load_user():
         session.clear(); g.user = None                  # пароль сменили или «вышли на всех устройствах»
     if not g.user and request.endpoint not in ("login", "setup", "login_storage"):
         return redirect(url_for("login"))
+    # проверка подписки/лицензии (в тестах отключена)
+    if not app.config.get("TESTING") and request.endpoint not in LICENSE_WHITELIST \
+       and not (request.path.startswith("/s/") or request.path.startswith("/brief")
+                or request.path.startswith("/c/") or request.path.startswith("/intake/")
+                or request.path.startswith("/pay/")):
+        st, _ = license_status()
+        if st == "expired":
+            return redirect(url_for("activate"))
 
 def manager_only(f):
     @wraps(f)
@@ -3104,6 +3298,111 @@ def settings_docs():
 @manager_only
 def settings_page():
     return render("settings", st=load_settings())
+
+@app.route("/activate", methods=["GET", "POST"])
+def activate():
+    """Страница активации/продления подписки."""
+    st, info = license_status()
+    mid = info.get("machine") or machine_id()
+    if request.method == "POST":
+        key = (request.form.get("key") or "").strip()
+        ok, res = activate_license(key)
+        if ok:
+            flash(f"Подписка активирована до {res['expiry']}")
+            return redirect(url_for("index"))
+        flash(f"Не удалось активировать: {res}")
+    # сообщение
+    if st == "expired":
+        title = "Пробный период истёк"
+        sub = "Вы можете продлить подписку"
+    elif st == "trial":
+        title = "Пробный период"
+        sub = f"Осталось дней: {info.get('left', 0)}"
+    else:
+        title = "Подписка активна"
+        sub = f"Действует до {info.get('until')}"
+    body = (f"<h2 style='font-size:22px;margin:0 0 4px'>{_html.escape(title)}</h2>"
+            f"<p style='font-size:12px;color:#64748b;margin:0 0 16px'>{_html.escape(sub)}</p>"
+            f"<p class='mute'>Идентификатор этой машины: <code>{_html.escape(mid)}</code><br>"
+            f"Передайте его администратору для получения ключа.</p>"
+            f"<form method=post>"
+            f"<label>Ключ подписки</label>"
+            f"<input name=key placeholder='OPS1-...' required style='font-family:monospace'>"
+            f"<button>Активировать</button></form>")
+    return simple_page("Подписка", body)
+
+@app.route("/license/status")
+def license_status_page():
+    st, info = license_status()
+    return {"state": st, "info": info}
+
+@app.route("/settings/license", methods=["GET", "POST"])
+@manager_only
+def settings_license_page():
+    if not is_superadmin():
+        abort(403)
+    st, info = license_status()
+    mid_self = machine_id()
+    generated = None
+    if request.method == "POST":
+        action = request.form.get("action")
+        if action == "set_trial":
+            try:
+                days = int(request.form.get("trial_days", "14") or "14")
+            except ValueError:
+                days = 14
+            try:
+                r = _license_row()
+                if r is None:
+                    db().execute("INSERT INTO license_state(id, trial_started_at, trial_days, machine_id, last_seen) VALUES(1,?,?,?,?)",
+                                 (iso_now(), days, machine_id(), iso_now()))
+                else:
+                    db().execute("UPDATE license_state SET trial_days=? WHERE id=1", (days,))
+                db().commit()
+                flash(f"Срок пробного периода: {days} дней")
+            except Exception as e:
+                flash(f"Ошибка: {e}")
+        elif action == "gen_key":
+            m = (request.form.get("machine") or "").strip()
+            try:
+                days = int(request.form.get("days", "30") or "30")
+            except ValueError:
+                days = 30
+            if not m:
+                flash("Укажите идентификатор машины")
+            else:
+                generated = generate_license_key(m, days)
+                flash("Ключ сгенерирован")
+        elif action == "reset":
+            try:
+                db().execute("UPDATE license_state SET licensed_until=NULL, license_key=NULL, trial_started_at=?, trial_days=14 WHERE id=1", (iso_now(),))
+                db().commit()
+                flash("Лицензия сброшена, пробный период начат заново")
+            except Exception as e:
+                flash(f"Ошибка: {e}")
+    body = (f"<h2>Подписка и лицензии</h2>"
+            f"<p class='mute'>Статус этой установки: <b>{_html.escape(st)}</b> "
+            f"{(_html.escape(str(info)) if info else '')}</p>"
+            f"<p class='mute'>Идентификатор этой машины: <code>{_html.escape(mid_self)}</code></p>"
+            f"<form method=post>"
+            f"<input type=hidden name=action value=set_trial>"
+            f"<label>Срок пробного периода (дней)</label>"
+            f"<input name=trial_days type=number value='{int(info.get('days', 14) if isinstance(info, dict) else 14)}' min=0>"
+            f"<button>Сохранить</button></form>"
+            f"<hr>"
+            f"<form method=post>"
+            f"<input type=hidden name=action value=gen_key>"
+            f"<label>Идентификатор машины клиента</label>"
+            f"<input name=machine placeholder='скопируйте у клиента' required>"
+            f"<label>Срок подписки (дней)</label>"
+            f"<input name=days type=number value=30 min=1>"
+            f"<button>Сгенерировать ключ</button></form>")
+    if generated:
+        body += (f"<p><b>Ключ:</b></p><textarea rows=3 style='width:100%;font-family:monospace'>{_html.escape(generated)}</textarea>"
+                 f"<p class='mute'>Передайте этот ключ клиенту.</p>")
+    body += ("<hr><form method=post><input type=hidden name=action value=reset>"
+             "<button style='background:#dc2626'>Сбросить лицензию (начать пробный период заново)</button></form>")
+    return simple_page("Лицензии", body)
 
 @app.route("/settings/general")
 @manager_only
@@ -6999,6 +7298,7 @@ if(stb)stb.onclick=async function(){var r=await window.pywebview.api.pick_folder
   <a class="box" href="{{ url_for('settings_messages') }}" style="text-decoration:none;color:inherit"><h2>Шаблоны сообщений</h2><p class="mute">Готовые тексты клиенту: согласование, готово, напоминания.</p></a>
   <a class="box" href="{{ url_for('settings_docs_page') }}" style="text-decoration:none;color:inherit"><h2>Реквизиты</h2><p class="mute">Данные для КП, счетов и документов.</p></a>
   <a class="box" href="{{ url_for('settings_intake_page') }}" style="text-decoration:none;color:inherit"><h2>Приём заявок</h2><p class="mute">Вебхук, команды Telegram-бота.</p></a>
+  {% if user.id == 1 %}<a class="box" href="{{ url_for('settings_license_page') }}" style="text-decoration:none;color:inherit"><h2>Подписка и лицензии</h2><p class="mute">Срок пробного периода, генерация ключей продления.</p></a>{% endif %}
 </div>
 
 {% elif view == 'settings_general' %}
@@ -8395,8 +8695,8 @@ def main():
             res = ctypes.windll.user32.MessageBoxW(0, f"Найдено обновление {new_ver}. Обновить сейчас?", "Панель заказов", 0x00000004 | 0x00000040)
             if res == 6:  # IDYES
                 apply_update(new_exe)
-    except Exception:
-        pass
+    except (OSError, ValueError) as e:
+        log.warning("Локальное обновление не применено: %s", e)
     host = cfg("HOST", "127.0.0.1")
     try: want = int(cfg("PORT", "5000") or 5000)
     except ValueError: want = 5000
