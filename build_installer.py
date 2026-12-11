@@ -26,7 +26,15 @@ def find_iscc():
     found = shutil.which("ISCC")
     if found:
         return Path(found)
-    return next((p for p in ISCC_CANDIDATES if p.is_file()), None)
+    for p in ISCC_CANDIDATES:
+        if p.is_file():
+            return p
+    import glob
+    for pattern in (r"C:\Program Files*\Inno Setup*\ISCC.exe", r"C:\InnoSetup\ISCC.exe"):
+        for hit in sorted(glob.glob(pattern), reverse=True):
+            if Path(hit).is_file():
+                return Path(hit)
+    return None
 
 
 def app_version():

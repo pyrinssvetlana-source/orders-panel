@@ -27,7 +27,11 @@ jobs:
         run: |
           $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe"
           Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\innosetup.exe"
-          Start-Process "$env:RUNNER_TEMP\innosetup.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
+          $p = Start-Process "$env:RUNNER_TEMP\innosetup.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/ALLUSERS","/DIR=C:\InnoSetup" -Wait -PassThru
+          "installer exit: $($p.ExitCode)"
+          if (-not (Test-Path "C:\InnoSetup\ISCC.exe")) { throw "ISCC.exe не найден после установки" }
+          & "C:\InnoSetup\ISCC.exe" /? | Select-Object -First 2
+          "ISCC=C:\InnoSetup\ISCC.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Build installer
         run: python build_installer.py
