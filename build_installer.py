@@ -10,6 +10,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Консоль Windows/CI может быть в cp1252 — выводим UTF-8, чтобы не падать на кириллице.
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 HERE = Path(__file__).resolve().parent
 EXE = HERE / "dist" / "OrdersPanel.exe"
 ISS = HERE / "installer" / "OrdersPanel.iss"
