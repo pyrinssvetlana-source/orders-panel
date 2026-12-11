@@ -35,7 +35,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt pyinstaller
       - name: Build OrdersPanel.exe
-        run: python -m PyInstaller --noconfirm --onefile --noconsole --log-level ERROR --distpath dist --workpath build_ci --specpath build_ci --collect-all webview --name OrdersPanel app.py
+        run: python -m PyInstaller --noconfirm --onefile --noconsole --log-level ERROR --distpath dist --workpath build_ci --specpath build_ci --collect-all webview --collect-all cryptography --name OrdersPanel app.py
       - name: Install Inno Setup
         shell: pwsh
         run: |

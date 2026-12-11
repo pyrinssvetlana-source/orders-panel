@@ -8,6 +8,14 @@
     PORT=5000
 """
 import os, re, sys, time, io, json, hashlib, hmac, base64, subprocess, shutil, socket, sqlite3, secrets, threading, webbrowser, zipfile
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.exceptions import InvalidSignature as _InvalidSig
+    _CRYPTO_OK = True
+except Exception:
+    Ed25519PublicKey = None
+    _InvalidSig = Exception
+    _CRYPTO_OK = False
 import html as _html
 import logging
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -119,7 +127,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.16.3"
+APP_VERSION = "3.17.0"
 SCHEMA_VERSION = 5                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
@@ -225,6 +233,8 @@ def close_db(_):
 
 # ---------- система подписки/лицензий ----------
 LICENSE_SECRET = "OrdersPanel-2026-license-secret-pepper-change-me"
+# Публичный ключ Ed25519 для проверки лицензионных ключей OPS2 (приватный ключ только у вендора).
+LICENSE_PUBLIC_KEY_B64 = "WlGE5E7l47dD1pNyNqk4pL/GOZT9nd+hHM57ge2euqE="
 LICENSE_WHITELIST = ("static", "pwa_manifest", "pwa_sw", "pwa_icon", "login", "setup",
                      "login_storage", "activate", "license_status", "settings_license_page")
 
@@ -233,13 +243,11 @@ def machine_id():
     try:
         import platform, uuid
         parts = [platform.node(), platform.system(), platform.machine(), platform.processor()]
-        # MAC-адрес первого интерфейса
         try:
             mac = ":".join(["%02x" % ((uuid.getnode() >> (8 * i)) & 0xff) for i in reversed(range(6))])
             parts.append(mac)
         except Exception:
             pass
-        # серийник диска (Windows)
         try:
             if platform.system() == "Windows":
                 import subprocess
@@ -252,22 +260,6 @@ def machine_id():
     except Exception:
         return hashlib.sha256(str(time.time()).encode()).hexdigest()[:24]
 
-def _license_row():
-    try:
-        r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
-    except Exception:
-        return None
-    if r is None:
-        try:
-            mid = machine_id()
-            db().execute("INSERT INTO license_state(id, trial_started_at, trial_days, machine_id, last_seen) VALUES(1,?,?,?,?)",
-                         (iso_now(), 14, mid, iso_now()))
-            db().commit()
-            r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
-        except Exception:
-            return None
-    return r
-
 def _parse_iso(s):
     if not s: return None
     try:
@@ -278,6 +270,172 @@ def _parse_iso(s):
         except ValueError:
             return None
 
+def _b64url(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+def _b64url_dec(s):
+    pad = "=" * (-len(s) % 4)
+    return base64.urlsafe_b64decode(s + pad)
+
+# ---------- многоуровневое хранение лицензии (БД + файлы + реестр) ----------
+def _license_external_paths():
+    paths = [STORAGE_ROOT / ".license"]
+    try:
+        if APP_DATA.resolve() != STORAGE_ROOT.resolve():
+            paths.append(APP_DATA / ".license")
+    except Exception:
+        paths.append(APP_DATA / ".license")
+    uniq = []
+    for p in paths:
+        if p not in uniq:
+            uniq.append(p)
+    return uniq
+
+def _sign_state(data):
+    raw = json.dumps({k: v for k, v in data.items() if k != "_sig"}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(LICENSE_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+
+def _verify_state(data):
+    if not isinstance(data, dict) or "_sig" not in data:
+        return False
+    try:
+        return hmac.compare_digest(data["_sig"], _sign_state(data))
+    except Exception:
+        return False
+
+def _read_external_states():
+    states = []
+    for p in _license_external_paths():
+        try:
+            if p.is_file():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if _verify_state(data):
+                    states.append(data)
+        except Exception:
+            pass
+    # реестр Windows
+    if sys.platform == "win32":
+        try:
+            import winreg
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\OrdersPanel", 0, winreg.KEY_READ)
+            val, _ = winreg.QueryValueEx(key, "license")
+            winreg.CloseKey(key)
+            data = json.loads(val)
+            if _verify_state(data):
+                states.append(data)
+        except Exception:
+            pass
+    return states
+
+def _write_external_states(data):
+    payload = dict(data)
+    payload["_sig"] = _sign_state(payload)
+    for p in _license_external_paths():
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+    if sys.platform == "win32":
+        try:
+            import winreg
+            key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\OrdersPanel")
+            winreg.SetValueEx(key, "license", 0, winreg.REG_SZ, json.dumps(payload, ensure_ascii=False))
+            winreg.CloseKey(key)
+        except Exception:
+            pass
+
+def _external_merged():
+    states = _read_external_states()
+    if not states:
+        return None
+    merged = {
+        "trial_started_at": None,
+        "trial_days": 14,
+        "licensed_until": None,
+        "license_key": None,
+        "machine_id": None,
+        "last_seen": None,
+    }
+    starts = [s.get("trial_started_at") for s in states if s.get("trial_started_at")]
+    if starts:
+        merged["trial_started_at"] = min(starts)
+    merged["trial_days"] = max(int(s.get("trial_days") or 0) for s in states) or 14
+    lus = [s.get("licensed_until") for s in states if s.get("licensed_until")]
+    if lus:
+        merged["licensed_until"] = max(lus)
+    for s in states:
+        if s.get("license_key") and not merged["license_key"]:
+            merged["license_key"] = s["license_key"]
+        if s.get("machine_id") and not merged["machine_id"]:
+            merged["machine_id"] = s["machine_id"]
+    lasts = [s.get("last_seen") for s in states if s.get("last_seen")]
+    if lasts:
+        merged["last_seen"] = max(lasts)
+    return merged
+
+def _sync_license_state(row):
+    try:
+        data = {
+            "trial_started_at": row["trial_started_at"],
+            "trial_days": int(row["trial_days"] or 0),
+            "licensed_until": row["licensed_until"],
+            "license_key": row["license_key"],
+            "machine_id": row["machine_id"],
+            "last_seen": row["last_seen"] or iso_now(),
+        }
+        _write_external_states(data)
+    except Exception:
+        pass
+
+def _license_row():
+    try:
+        r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
+    except Exception:
+        return None
+    ext = _external_merged()
+    # восстановление из внешних источников, если БД пуста
+    if r is None and ext is not None:
+        try:
+            mid = ext.get("machine_id") or machine_id()
+            db().execute(
+                "INSERT INTO license_state(id, trial_started_at, trial_days, licensed_until, license_key, machine_id, last_seen) VALUES(1,?,?,?,?,?,?)",
+                (ext.get("trial_started_at") or iso_now(), ext.get("trial_days") or 14,
+                 ext.get("licensed_until"), ext.get("license_key"), mid,
+                 ext.get("last_seen") or iso_now()))
+            db().commit()
+            r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
+        except Exception:
+            pass
+    if r is None:
+        try:
+            mid = machine_id()
+            db().execute("INSERT INTO license_state(id, trial_started_at, trial_days, machine_id, last_seen) VALUES(1,?,?,?,?)",
+                         (iso_now(), 14, mid, iso_now()))
+            db().commit()
+            r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
+        except Exception:
+            return None
+    # синхронизация внешних из БД
+    try:
+        _sync_license_state(r)
+    except Exception:
+        pass
+    # если внешние источники имеют более поздний срок лицензии — обновляем БД
+    if ext is not None:
+        try:
+            db_lu = _parse_iso(r["licensed_until"])
+            ext_lu = _parse_iso(ext.get("licensed_until"))
+            if ext_lu is not None and (db_lu is None or ext_lu > db_lu):
+                db().execute(
+                    "UPDATE license_state SET licensed_until=?, license_key=COALESCE(?, license_key), trial_started_at=COALESCE(trial_started_at, ?), trial_days=? WHERE id=1",
+                    (ext["licensed_until"], ext.get("license_key"), ext.get("trial_started_at"), ext.get("trial_days") or r["trial_days"]))
+                db().commit()
+                r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
+        except Exception:
+            pass
+    return r
+
 def license_status():
     """Возвращает (state, info): state in {licensed, trial, expired}; info dict."""
     if os.environ.get("LICENSE_DISABLED") == "1":
@@ -286,23 +444,35 @@ def license_status():
     if r is None:
         return "licensed", {"reason": "no-row"}
     now = datetime.now()
-    # anti-tamper: не даём отмотать часы
     last = _parse_iso(r["last_seen"])
     effective = now
     if last is not None and now < last - timedelta(days=1):
-        # часы отмотаны — считаем, что время не раньше last_seen
         effective = last
-    # обновляем last_seen
+    # обновляем last_seen в БД
     try:
         db().execute("UPDATE license_state SET last_seen=? WHERE id=1", (iso_now(),))
         db().commit()
     except Exception:
         pass
-    # лицензия
+    # обновляем last_seen во внешних источниках
+    try:
+        ext = _external_merged() or {}
+        ext.setdefault("trial_started_at", r["trial_started_at"])
+        ext.setdefault("trial_days", r["trial_days"])
+        ext.setdefault("licensed_until", r["licensed_until"])
+        ext.setdefault("license_key", r["license_key"])
+        ext.setdefault("machine_id", r["machine_id"])
+        ext["last_seen"] = iso_now()
+        _write_external_states(ext)
+    except Exception:
+        pass
+    # привязка к машине
+    mid = machine_id()
+    if r["machine_id"] and r["machine_id"] != mid:
+        return "expired", {"machine": r["machine_id"], "until": r["licensed_until"], "reason": "machine-mismatch"}
     lu = _parse_iso(r["licensed_until"])
     if lu is not None and effective <= lu:
         return "licensed", {"until": r["licensed_until"], "machine": r["machine_id"]}
-    # пробный период
     ts = _parse_iso(r["trial_started_at"])
     days = int(r["trial_days"] or 0)
     if ts is not None and days > 0 and effective <= ts + timedelta(days=days):
@@ -311,30 +481,16 @@ def license_status():
                         "left": max(0, left), "machine": r["machine_id"]}
     return "expired", {"machine": r["machine_id"], "until": r["licensed_until"]}
 
-def _b64url(b):
-    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
-
-def _b64url_dec(s):
-    pad = "=" * (-len(s) % 4)
-    return base64.urlsafe_b64decode(s + pad)
-
 def generate_license_key(machine, days, secret=None):
-    """Генерирует ключ подписки на days дней для машины machine."""
-    secret = secret or LICENSE_SECRET
-    now = datetime.now()
-    expiry = (now + timedelta(days=int(days))).date().isoformat()
-    payload = {"v": 1, "expiry": expiry, "machine": machine,
-               "issued": now.isoformat(timespec="seconds"), "days": int(days)}
-    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    sig = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).digest()[:16]
-    return "OPS1-" + _b64url(raw) + "-" + _b64url(sig)
+    """Генерация ключей перенесена в keygen/keygen.py (только у вендора)."""
+    raise RuntimeError("Генерация ключей выполняется инструментом keygen/keygen.py на ПК вендора")
 
 def verify_license_key(key, machine=None):
-    """Проверяет ключ. Возвращает (ok, payload_or_error)."""
+    """Проверяет ключ OPS2. Возвращает (ok, payload_or_error)."""
     key = (key or "").strip()
-    if not key.startswith("OPS1-"):
-        return False, "Неверный формат ключа"
-    parts = key[5:].split("-")
+    if not key.startswith("OPS2-"):
+        return False, "Неверный формат ключа (ожидается OPS2)"
+    parts = key[5:].split(".")
     if len(parts) != 2:
         return False, "Неверный формат ключа"
     try:
@@ -342,20 +498,21 @@ def verify_license_key(key, machine=None):
         sig = _b64url_dec(parts[1])
     except Exception:
         return False, "Ключ повреждён"
-    if len(sig) != 16:
-        return False, "Ключ повреждён"
-    expected = hmac.new(LICENSE_SECRET.encode("utf-8"), raw, hashlib.sha256).digest()[:16]
-    if not hmac.compare_digest(sig, expected):
+    if not _CRYPTO_OK:
+        return False, "Библиотека cryptography недоступна"
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(LICENSE_PUBLIC_KEY_B64))
+        pub.verify(sig, raw)
+    except Exception:
         return False, "Подпись ключа не совпадает"
     try:
         payload = json.loads(raw.decode("utf-8"))
     except Exception:
         return False, "Ключ повреждён"
-    if payload.get("v") != 1:
+    if payload.get("v") != 2:
         return False, "Неподдерживаемая версия ключа"
     if machine is not None and payload.get("machine") != machine:
         return False, "Ключ выдан для другой машины"
-    # проверка срока
     try:
         exp = datetime.fromisoformat(payload["expiry"]).date()
     except Exception:
@@ -369,9 +526,13 @@ def activate_license(key):
     if not ok:
         return False, res
     try:
+        _license_row()
         db().execute("UPDATE license_state SET licensed_until=?, license_key=?, machine_id=? WHERE id=1",
                      (res["expiry"], key, machine_id()))
         db().commit()
+        r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
+        if r is not None:
+            _sync_license_state(r)
     except Exception as e:
         return False, f"Не удалось сохранить: {e}"
     return True, res
@@ -3444,7 +3605,6 @@ def settings_license_page():
         abort(403)
     st, info = license_status()
     mid_self = machine_id()
-    generated = None
     if request.method == "POST":
         action = request.form.get("action")
         if action == "set_trial":
@@ -3460,24 +3620,19 @@ def settings_license_page():
                 else:
                     db().execute("UPDATE license_state SET trial_days=? WHERE id=1", (days,))
                 db().commit()
+                r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
+                if r is not None:
+                    _sync_license_state(r)
                 flash(f"Срок пробного периода: {days} дней")
             except Exception as e:
                 flash(f"Ошибка: {e}")
-        elif action == "gen_key":
-            m = (request.form.get("machine") or "").strip()
-            try:
-                days = int(request.form.get("days", "30") or "30")
-            except ValueError:
-                days = 30
-            if not m:
-                flash("Укажите идентификатор машины")
-            else:
-                generated = generate_license_key(m, days)
-                flash("Ключ сгенерирован")
         elif action == "reset":
             try:
                 db().execute("UPDATE license_state SET licensed_until=NULL, license_key=NULL, trial_started_at=?, trial_days=14 WHERE id=1", (iso_now(),))
                 db().commit()
+                r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
+                if r is not None:
+                    _sync_license_state(r)
                 flash("Лицензия сброшена, пробный период начат заново")
             except Exception as e:
                 flash(f"Ошибка: {e}")
@@ -3485,24 +3640,14 @@ def settings_license_page():
             f"<p class='mute'>Статус этой установки: <b>{_html.escape(st)}</b> "
             f"{(_html.escape(str(info)) if info else '')}</p>"
             f"<p class='mute'>Идентификатор этой машины: <code>{_html.escape(mid_self)}</code></p>"
+            f"<p class='mute'>Ключи генерируются инструментом <code>keygen/keygen.py</code> на ПК вендора.</p>"
             f"<form method=post>"
             f"<input type=hidden name=action value=set_trial>"
             f"<label>Срок пробного периода (дней)</label>"
             f"<input name=trial_days type=number value='{int(info.get('days', 14) if isinstance(info, dict) else 14)}' min=0>"
             f"<button>Сохранить</button></form>"
-            f"<hr>"
-            f"<form method=post>"
-            f"<input type=hidden name=action value=gen_key>"
-            f"<label>Идентификатор машины клиента</label>"
-            f"<input name=machine placeholder='скопируйте у клиента' required>"
-            f"<label>Срок подписки (дней)</label>"
-            f"<input name=days type=number value=30 min=1>"
-            f"<button>Сгенерировать ключ</button></form>")
-    if generated:
-        body += (f"<p><b>Ключ:</b></p><textarea rows=3 style='width:100%;font-family:monospace'>{_html.escape(generated)}</textarea>"
-                 f"<p class='mute'>Передайте этот ключ клиенту.</p>")
-    body += ("<hr><form method=post><input type=hidden name=action value=reset>"
-             "<button style='background:#dc2626'>Сбросить лицензию (начать пробный период заново)</button></form>")
+            f"<hr><form method=post><input type=hidden name=action value=reset>"
+            f"<button style='background:#dc2626'>Сбросить лицензию (начать пробный период заново)</button></form>")
     return simple_page("Лицензии", body)
 
 @app.route("/settings/general")

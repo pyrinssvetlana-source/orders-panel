@@ -3,3 +3,4 @@ Pillow==13.0.0
 psd-tools==1.27.0
 pywebview==6.2.1
 PyMuPDF==1.28.2
+cryptography==51.0.1

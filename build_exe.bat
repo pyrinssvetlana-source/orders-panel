@@ -18,7 +18,7 @@ echo Использую:
 echo.
 echo === 1/3 Установка основных пакетов ===
 %PY% -m pip install --upgrade pip
-%PY% -m pip install flask pyinstaller pillow psd-tools
+%PY% -m pip install flask pyinstaller pillow psd-tools cryptography
 if errorlevel 1 goto pipfail
 
 echo.
@@ -31,11 +31,11 @@ echo.
 echo === 3/3 Сборка OrdersPanel.exe ===
 if "%HASWEBVIEW%"=="1" goto buildwindow
 echo pywebview не установился - соберу версию, которая открывается в браузере.
-%PY% -m PyInstaller --onefile --name OrdersPanel app.py
+%PY% -m PyInstaller --onefile --collect-all cryptography --name OrdersPanel app.py
 goto afterbuild
 
 :buildwindow
-%PY% -m PyInstaller --onefile --noconsole --collect-all webview --name OrdersPanel app.py
+%PY% -m PyInstaller --onefile --noconsole --collect-all webview --collect-all cryptography --name OrdersPanel app.py
 
 :afterbuild
 if errorlevel 1 goto buildfail

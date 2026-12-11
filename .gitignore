@@ -33,3 +33,7 @@ tools/
 .DS_Store
 Thumbs.db
 .settings_backup.json
+
+# Vendor license keys (secret)
+keygen/keys/
+*.pem
