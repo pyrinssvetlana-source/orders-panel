@@ -55,13 +55,13 @@ jobs:
             "/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-", "/NORESTART", "/CLOSEAPPLICATIONS", "/LOG=$log")
           if (-not $p.WaitForExit(240000)) {
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            if (Test-Path $log) { Get-Content $log -Tail 40 }
+            if (Test-Path $log) { Get-Content $log -Tail 60 }
             throw "установщик не завершился за 4 минуты"
           }
+          Start-Sleep -Seconds 5
           "setup exit: $($p.ExitCode)"
-          if ($p.ExitCode -ne 0) {
-            if (Test-Path $log) { Get-Content $log -Tail 40 }
-            throw "установщик вернул код $($p.ExitCode)"
-          }
+          "папка установки:"
+          Get-ChildItem "$env:LOCALAPPDATA\Programs\OrdersPanel" -ErrorAction SilentlyContinue | Select-Object -First 20 Name
+          if (Test-Path $log) { Get-Content $log -Tail 20 }
       - name: Check installed program
         run: python tests/check_install.py

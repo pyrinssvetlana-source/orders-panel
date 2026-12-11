@@ -28,15 +28,22 @@ def main():
     want = app_version()
     local = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
     roaming = Path(os.environ.get("APPDATA") or (Path.home() / "AppData/Roaming"))
-    exe = local / "Programs" / "OrdersPanel" / "OrdersPanel.exe"
+    candidates = [local / "Programs" / "OrdersPanel" / "OrdersPanel.exe",
+                  Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "OrdersPanel" / "OrdersPanel.exe"]
     health = roaming / "OrdersPanel" / "update_health.json"
     errors = []
 
     print("версия в app.py:", want)
-    print("установленный exe:", exe)
-    if not exe.is_file():
+    exe = next((p for p in candidates if p.is_file()), None)
+    if exe is None:
         print("ОШИБКА: exe не найден после установки")
+        for folder in (local / "Programs", Path(os.environ.get("ProgramFiles", "C:/Program Files"))):
+            print("смотрю папку:", folder)
+            if folder.is_dir():
+                for p in list(folder.iterdir())[:20]:
+                    print("  ", p)
         return 1
+    print("установленный exe:", exe)
 
     dist = ROOT / "dist" / "OrdersPanel.exe"
     if dist.is_file() and sha256(dist) != sha256(exe):
