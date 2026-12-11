@@ -125,9 +125,9 @@ STATUSES = ["Новый", "В работе", "На проверке", "Выпо�
 EXECUTOR_STATUSES = ["В работе", "На проверке"]
 TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отменена"]
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
-ROLES = {"manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
+ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.17.0"
+APP_VERSION = "3.17.1"
 SCHEMA_VERSION = 5                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
@@ -537,12 +537,183 @@ def activate_license(key):
         return False, f"Не удалось сохранить: {e}"
     return True, res
 
+from functools import wraps as _wraps
+
+def owner_only(f):
+    @_wraps(f)
+    def w(*a, **k):
+        if getattr(g, "user", None) is None or g.user["role"] != "owner":
+            abort(403)
+        return f(*a, **k)
+    return w
+
+
+def _owner_key_paths():
+    """Где искать приватный ключ владельца."""
+    cands = []
+    try:
+        cands.append(DATA_ROOT / "owner_private.pem")
+    except Exception:
+        pass
+    try:
+        cands.append(Path(__file__).resolve().parent / "keygen" / "keys" / "private.pem")
+    except Exception:
+        pass
+    try:
+        cands.append(BASE / "owner_private.pem")
+    except Exception:
+        pass
+    return [p for p in cands if p is not None]
+
+
+def _load_owner_private_key(password):
+    from cryptography.hazmat.primitives import serialization
+    for p in _owner_key_paths():
+        try:
+            if p.is_file():
+                data = p.read_bytes()
+                return serialization.load_pem_private_key(data, password=password.encode("utf-8")), p
+        except Exception:
+            continue
+    return None, None
+
+
+def _b64url_local(b):
+    import base64
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+
+@app.route("/owner")
+@owner_only
+def owner_page():
+    from flask import get_flashed_messages
+    key_path = None
+    for p in _owner_key_paths():
+        if p.is_file():
+            key_path = str(p); break
+    _msgs = "".join(f"<div class='box ok'>{m}</div>" for m in get_flashed_messages())
+    html = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>Владелец — ключи</title>
+<style>body{{font-family:sans-serif;max-width:900px;margin:24px auto;padding:0 16px}}
+.box{{border:1px solid #ccc;border-radius:8px;padding:16px;margin:12px 0}}
+input,textarea,select{{width:100%;padding:8px;margin:6px 0;box-sizing:border-box}}
+button{{padding:8px 14px;margin-top:6px}}
+pre{{background:#f4f4f4;padding:10px;border-radius:6px;white-space:pre-wrap;word-break:break-all}}
+</style></head><body>
+<h1>Раздел владельца</h1>
+<p>Здесь вы генерируете лицензионные ключи и проверяете их. Приватный ключ: {key_path or 'не найден'}</p>
+{_msgs}
+<div class='box'><h2>Загрузить приватный ключ</h2>
+<form method='post' action='{url_for("owner_keyfile")}' enctype='multipart/form-data'>
+<input type='file' name='keyfile' required>
+<input type='password' name='password' placeholder='Пароль приватного ключа' required>
+<button type='submit'>Загрузить</button></form>
+<p class='mute'>Файл сохранится в папку данных как owner_private.pem.</p></div>
+<div class='box'><h2>Сгенерировать ключ</h2>
+<form method='post' action='{url_for("owner_keygen")}'>
+<label>Machine ID покупателя</label><input name='machine' required placeholder='например 26bd6a2735a19e777cde01d1'>
+<label>Срок (дней)</label><input name='days' type='number' value='365' min='1' required>
+<label>Пароль приватного ключа</label><input type='password' name='password' required>
+<button type='submit'>Сгенерировать</button></form>
+{_owner_result_html()}</div>
+<div class='box'><h2>Проверить ключ</h2>
+<form method='post' action='{url_for("owner_verify")}'>
+<label>Ключ</label><textarea name='key' rows='3' required></textarea>
+<label>Machine ID (необязательно)</label><input name='machine'>
+<button type='submit'>Проверить</button></form>
+{_owner_verify_html()}</div>
+<p><a href='{url_for("index")}'>← Назад к заказам</a></p>
+</body></html>"""
+    return html
+
+
+def _flash_html():
+    # простой вывод последнего flash через session не нужен; возвращаем пусто
+    return ""
+
+
+def _owner_result_html():
+    return getattr(g, "_owner_result", "") or ""
+
+
+def _owner_verify_html():
+    return getattr(g, "_owner_verify", "") or ""
+
+
+@app.route("/owner/keyfile", methods=["POST"])
+@owner_only
+def owner_keyfile():
+    f = request.files.get("keyfile")
+    pw = request.form.get("password", "")
+    if not f:
+        flash("Файл не выбран")
+        return redirect(url_for("owner_page"))
+    data = f.read()
+    # проверяем, что ключ открывается
+    from cryptography.hazmat.primitives import serialization
+    try:
+        serialization.load_pem_private_key(data, password=pw.encode("utf-8"))
+    except Exception as e:
+        flash(f"Не удалось открыть ключ: {e}")
+        return redirect(url_for("owner_page"))
+    try:
+        (DATA_ROOT / "owner_private.pem").write_bytes(data)
+        flash("Приватный ключ сохранён")
+    except Exception as e:
+        flash(f"Ошибка сохранения: {e}")
+    return redirect(url_for("owner_page"))
+
+
+@app.route("/owner/keygen", methods=["POST"])
+@owner_only
+def owner_keygen():
+    machine = (request.form.get("machine") or "").strip()
+    try:
+        days = int(request.form.get("days") or 365)
+    except ValueError:
+        flash("Неверный срок")
+        return redirect(url_for("owner_page"))
+    password = request.form.get("password") or ""
+    if not machine:
+        flash("Укажите machine id")
+        return redirect(url_for("owner_page"))
+    priv, path = _load_owner_private_key(password)
+    if priv is None:
+        flash("Приватный ключ не найден или неверный пароль")
+        return redirect(url_for("owner_page"))
+    import json
+    from datetime import datetime, timedelta
+    now = datetime.now()
+    expiry = (now + timedelta(days=days)).date().isoformat()
+    payload = {"v": 2, "expiry": expiry, "machine": machine, "issued": now.isoformat(timespec="seconds"), "days": days}
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    sig = priv.sign(raw)
+    key = "OPS2-" + _b64url_local(raw) + "." + _b64url_local(sig)
+    g._owner_result = "<div class='box ok'><h3>Ключ сгенерирован</h3><pre>%s</pre><p>Срок до %s</p></div>" % (key, expiry)
+    # store in session for display after redirect? use flash with key
+    flash("Ключ: " + key)
+    return redirect(url_for("owner_page"))
+
+
+@app.route("/owner/verify", methods=["POST"])
+@owner_only
+def owner_verify():
+    key = (request.form.get("key") or "").strip()
+    machine = (request.form.get("machine") or "").strip() or None
+    mid = machine or machine_id()
+    ok, res = verify_license_key(key, mid)
+    if ok:
+        flash("Ключ валиден: %s" % res)
+    else:
+        flash("Ключ не валиден: %s" % res)
+    return redirect(url_for("owner_page"))
+
+
 def is_superadmin():
     u = getattr(g, "user", None)
     if not u: return False
     # главный администратор — первый пользователь (id=1) с ролью manager
     try:
-        if int(u["id"]) == 1 and u["role"] == "manager":
+        if int(u["id"]) == 1 and u["role"] in ("manager", "owner"):
             return True
     except Exception:
         pass
@@ -983,11 +1154,20 @@ def load_user():
 def manager_only(f):
     @wraps(f)
     def w(*a, **k):
-        if g.user["role"] != "manager": abort(403)
+        if g.user["role"] not in ("manager", "owner"): abort(403)
         return f(*a, **k)
     return w
 
-def is_mgr(): return bool(g.user) and g.user["role"] == "manager"
+def owner_only(f):
+    @wraps(f)
+    def w(*a, **k):
+        if g.user["role"] != "owner": abort(403)
+        return f(*a, **k)
+    return w
+
+def is_mgr(): return bool(g.user) and g.user["role"] in ("manager", "owner")
+
+def is_owner(): return bool(g.user) and g.user["role"] == "owner"
 
 PERM_LIST = (("money", "Суммы, маржа, документы и отчёты"),
              ("delete", "Удаление заказов, клиентов и файлов"),
@@ -999,6 +1179,7 @@ def has_perm(p):
     u = getattr(g, "user", None)
     if not u: return False
     if u["role"] == "viewer": return False
+    if u["role"] == "owner": return True
     raw = u["permissions"] if "permissions" in u.keys() else None
     if raw is None or str(raw).strip() == "":
         return u["role"] == "manager"
@@ -1006,6 +1187,7 @@ def has_perm(p):
 
 def perm_checked(u, key):
     raw = u["permissions"] if "permissions" in u.keys() else None
+    if u["role"] == "owner": return True
     if raw is None or str(raw).strip() == "": return u["role"] == "manager"
     return key in [x.strip() for x in str(raw).split(",")]
 
@@ -1027,7 +1209,7 @@ def perm_guard():
     if ep in ("dashboard", "reports_page", "documents_page") and not has_perm("money"):
         abort(403)
 
-def can_view_all(): return bool(g.user) and g.user["role"] in ("manager", "viewer")
+def can_view_all(): return bool(g.user) and g.user["role"] in ("manager", "viewer", "owner")
 
 @app.before_request
 def viewer_readonly():
@@ -1562,7 +1744,7 @@ def setup():
         u, p = request.form["username"].strip(), request.form["password"]
         if not u or len(p) < 8: flash("Логин обязателен, пароль не короче 8 символов")
         else:
-            db().execute("INSERT INTO users(username,full_name,password_hash,role) VALUES(?,?,?,'manager')",
+            db().execute("INSERT INTO users(username,full_name,password_hash,role) VALUES(?,?,?,'owner')",
                 (u, request.form.get("full_name", "").strip() or u, generate_password_hash(p)))
             db().commit(); flash("Менеджер создан. Войдите.")
             return redirect(url_for("login"))
@@ -7516,6 +7698,7 @@ table.cal td{max-height:96px;overflow:auto}
   {% if has_perm('settings') %}<a href="{{ url_for('security_page') }}" class="{{ 'cur' if request.endpoint == 'security_page' }}">Вход и 2FA</a>
   <a href="{{ url_for('diagnostics_page') }}" class="{{ 'cur' if request.endpoint == 'diagnostics_page' }}">Диагностика файлов</a>
   <a href="{{ url_for('settings_page') }}" class="{{ 'cur' if request.endpoint == 'settings_page' }}">Настройки</a>{% endif %}
+  {% if user.role == 'owner' %}<a href="{{ url_for('owner_page') }}" class="{{ 'cur' if request.endpoint == 'owner_page' }}">Владелец: ключи</a>{% endif %}
   <a href="{{ url_for('agent_page') }}" class="{{ 'cur' if request.endpoint == 'agent_page' }}">ИИ-агент</a>
   {% if has_perm('settings') %}<a href="{{ url_for('update_page') }}" class="{{ 'cur' if request.endpoint == 'update_page' }}">Обновление</a>{% endif %}
   {% endif %}

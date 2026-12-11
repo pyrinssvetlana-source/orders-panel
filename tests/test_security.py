@@ -7,6 +7,9 @@ class SecurityTests(unittest.TestCase):
     """Права доступа, защита форм, пароли, суммы, снимки и обновления."""
 
     def setUp(self):
+        import os
+        self._ld = os.environ.get("LICENSE_DISABLED")
+        os.environ["LICENSE_DISABLED"] = "1"
         appmod.app.config["TESTING"] = True
         appmod.init_db()
         self.client = appmod.app.test_client()
@@ -16,6 +19,13 @@ class SecurityTests(unittest.TestCase):
         with self.client.session_transaction() as s:
             s["uid"] = 1
             s["epoch"] = 0
+
+    def tearDown(self):
+        import os
+        if self._ld is None:
+            os.environ.pop("LICENSE_DISABLED", None)
+        else:
+            os.environ["LICENSE_DISABLED"] = self._ld
 
     def _login(self, uid):
         with self.client.session_transaction() as s:
