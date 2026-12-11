@@ -19,7 +19,37 @@ jobs:
         env:
           STORAGE_ROOT: '${{ runner.temp }}\orders-test'
         run: python tests/seed_test_db.py
-      - name: Run smoke tests
+      - name: Run tests
         env:
           STORAGE_ROOT: '${{ runner.temp }}\orders-test'
-        run: python -m unittest tests.test_smoke -v
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+  install:
+    runs-on: windows-latest
+    if: github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt pyinstaller
+      - name: Build OrdersPanel.exe
+        run: python -m PyInstaller --noconfirm --onefile --noconsole --log-level ERROR --distpath dist --workpath build_ci --specpath build_ci --collect-all webview --name OrdersPanel app.py
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe"
+          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\innosetup.exe"
+          $p = Start-Process "$env:RUNNER_TEMP\innosetup.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/ALLUSERS","/DIR=C:\InnoSetup" -Wait -PassThru
+          "installer exit: $($p.ExitCode)"
+          if (-not (Test-Path "C:\InnoSetup\ISCC.exe")) { throw "ISCC.exe не найден после установки" }
+          "ISCC=C:\InnoSetup\ISCC.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Build installer
+        run: python build_installer.py
+      - name: Silent install
+        run: |
+          Start-Process -FilePath "dist\OrdersPanelSetup.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CLOSEAPPLICATIONS" -Wait -PassThru | ForEach-Object { "setup exit: $($_.ExitCode)" }
+        shell: pwsh
+      - name: Check installed program
+        run: python tests/check_install.py

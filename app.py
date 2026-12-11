@@ -6311,8 +6311,18 @@ def diagnostics_data():
             if key not in known: orphans.append(p)
     except OSError:
         pass
+    journal, integrity, free = "?", "?", None
+    try: journal = (db().execute("PRAGMA journal_mode").fetchone()[0] or "?").upper()
+    except sqlite3.Error: pass
+    try: integrity = "целая" if db().execute("PRAGMA quick_check(1)").fetchone()[0] == "ok" else "ошибка"
+    except sqlite3.Error as e: integrity = f"ошибка: {e}"
+    try: free = shutil.disk_usage(STORAGE_ROOT).free
+    except OSError: pass
     return {"missing": missing, "orphans": orphans[:300], "scanned": total, "truncated": total >= limit,
-            "dbsize": human(DB_PATH.stat().st_size) if DB_PATH.exists() else "?"}
+            "dbsize": human(DB_PATH.stat().st_size) if DB_PATH.exists() else "?",
+            "journal": journal, "integrity": integrity,
+            "free": human(free) if free is not None else "?",
+            "free_ok": free is None or free >= 1024 ** 3}
 
 @app.route("/diagnostics")
 @manager_only
@@ -8145,8 +8155,13 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
 {% elif view == 'diagnostics' %}
 <div class="box"><h2>Состояние файлов</h2>
   <div class="kpi"><div><span>Файлов в базе</span><b>{{ d.missing|length + 0 }}</b></div><div><span>Нет на диске</span><b style="color:{{ 'var(--warn)' if d.missing else 'inherit' }}">{{ d.missing|length }}</b></div>
-  <div><span>Файлов на диске проверено</span><b>{{ d.scanned }}</b></div><div><span>Вне базы</span><b>{{ d.orphans|length }}</b></div><div><span>Размер базы</span><b>{{ d.dbsize }}</b></div></div>
-  <p class="mute" style="margin-bottom:0">Проверка только читает данные и ничего не удаляет.</p></div>
+  <div><span>Файлов на диске проверено</span><b>{{ d.scanned }}</b></div><div><span>Вне базы</span><b>{{ d.orphans|length }}</b></div><div><span>Размер базы</span><b>{{ d.dbsize }}</b></div>
+  <div><span>Журнал базы</span><b style="color:{{ 'var(--soon)' if d.journal != 'WAL' else 'inherit' }}">{{ d.journal }}</b></div>
+  <div><span>Целостность базы</span><b style="color:{{ 'var(--warn)' if d.integrity != 'целая' else 'inherit' }}">{{ d.integrity }}</b></div>
+  <div><span>Свободно на диске данных</span><b style="color:{{ 'var(--warn)' if not d.free_ok else 'inherit' }}">{{ d.free }}</b></div></div>
+  <p class="mute" style="margin-bottom:0">Проверка только читает данные и ничего не удаляет.</p>
+  {% if d.journal != 'WAL' %}<p class="alert soon" style="margin:10px 0 0">Журнал базы не WAL. Так бывает на сетевом диске. Это работает, но базу лучше держать на локальном диске.</p>{% endif %}
+  {% if not d.free_ok %}<p class="alert late" style="margin:10px 0 0">На диске данных меньше 1 ГБ. Освободите место: без него снимки и файлы не сохранятся.</p>{% endif %}</div>
 <div class="box"><h2>Файлы, которых нет на диске</h2>
   {% if d.missing %}<div class="wrap"><table><tr><th>Заказ</th><th>Файл</th><th>Путь</th></tr>
   {% for r in d.missing[:200] %}<tr><td>{{ r.order_id or '—' }}</td><td>{{ r.fname or r.name }}</td><td class="path">{{ r.path }}</td></tr>{% endfor %}</table></div>
