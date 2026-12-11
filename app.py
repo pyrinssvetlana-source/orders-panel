@@ -5018,12 +5018,32 @@ def services_page():
     rows = db().execute("SELECT * FROM services ORDER BY id").fetchall()
     body = ("<form method='post' class='row'><input name='name' placeholder='Название услуги' required>"
             "<input name='price' placeholder='Цена' style='max-width:120px'><input name='unit' value='шт' style='max-width:80px'><button>Добавить</button></form>"
-            "<table><tr><th>Услуга</th><th>Цена</th><th>Ед.</th><th></th></tr>")
+            "<p class='mute'>Название, цену и единицу можно менять прямо в таблице. Нажмите «Сохранить» в строке.</p>"
+            "<table><tr><th>Услуга</th><th>Цена</th><th>Ед.</th><th>Действия</th></tr>")
     for r in rows:
-        body += (f"<tr><td>{_html.escape(r['name'])}</td><td>{money(r['price'])}</td><td>{_html.escape(r['unit'] or '')}</td>"
-                 f"<td><form method='post' action='{url_for('service_delete', sid=r['id'])}'><button>✕</button></form></td></tr>")
+        fid = f"svc{r['id']}"
+        price = f"{float(r['price'] or 0):g}"
+        body += (f"<tr><td><input form='{fid}' name='name' value=\"{_html.escape(r['name'])}\" required style='min-width:220px'></td>"
+                 f"<td><input form='{fid}' name='price' value=\"{price}\" inputmode='decimal' style='max-width:120px'></td>"
+                 f"<td><input form='{fid}' name='unit' value=\"{_html.escape(r['unit'] or 'шт')}\" style='max-width:80px'></td>"
+                 f"<td style='white-space:nowrap'><form id='{fid}' method='post' action='{url_for('service_edit', sid=r['id'])}' style='display:inline'><button>Сохранить</button></form> "
+                 f"<form method='post' action='{url_for('service_delete', sid=r['id'])}' style='display:inline' onsubmit=\"return confirm('Удалить услугу?')\"><button class='ghost' title='Удалить'>✕</button></form></td></tr>")
     body += "</table>"
     return render("services", services_html=body)
+
+@app.route("/service/<int:sid>/edit", methods=["POST"])
+@manager_only
+def service_edit(sid):
+    """Меняет название, цену и единицу услуги. Новые цены сразу видны в КП."""
+    db().execute("SELECT 1 FROM services WHERE id=?", (sid,)).fetchone() or abort(404)
+    name = (request.form.get("name") or "").strip()
+    if not name:
+        flash("Название услуги не может быть пустым"); return redirect(url_for("services_page"))
+    price = parse_money(request.form.get("price"), 0)
+    unit = (request.form.get("unit") or "шт").strip()[:20] or "шт"
+    db().execute("UPDATE services SET name=?, price=?, unit=? WHERE id=?", (name, price, unit, sid)); db().commit()
+    flash(f"Услуга «{name}» сохранена")
+    return redirect(url_for("services_page"))
 
 @app.route("/service/<int:sid>/delete", methods=["POST"])
 @manager_only
