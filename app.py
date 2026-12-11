@@ -1274,6 +1274,8 @@ def inject_section():
         try: nm = db().execute("SELECT name FROM clients WHERE id=?", (va.get("cid"),)).fetchone()
         except Exception: nm = None
         name, parent = (nm["name"] if nm else "Клиент"), ("Клиенты", url_for("clients"))
+    elif ep == "quote_page":
+        name, parent = f"КП по заказу №{va.get('oid')}", ("Заказы", url_for("index"))
     elif ep == "update_build_page": name, parent = "Сборка обновления", ("Обновление", url_for("update_page"))
     else: name = SECTIONS.get(ep)
     return {"section": name, "section_parent": parent}
@@ -5060,33 +5062,64 @@ def quote_page(oid):
     number = quote_number(o)
     items, base, total, disc = quote_totals(o)
     st = o["quote_status"] or "Черновик"
-    body = (f"<p><b>{_html.escape(o['quote_kind'] or 'КП')} № {_html.escape(number)}</b> · {_html.escape(st)}"
-            + (f" · отправлено {_html.escape(o['quote_sent'])}" if o["quote_sent"] else "") + "</p>"
-            f"<p><b>Клиент:</b> {_html.escape(cl['name'] if cl else (o['client'] or '—'))} · <b>Заказ №{o['id']}</b></p>"
-            f"<p class='mute'>Срок: {_html.escape(o['deadline'] or '—')} · Статус заказа: {_html.escape(o['status'])}</p>"
-            f"<div class='actions'><a class='btn' href='{url_for('quote_doc', oid=oid)}'>📄 Открыть документ (печать / PDF)</a>"
-            f"<a class='btn' href='{url_for('quote_pdf', oid=oid)}'>⬇ Скачать PDF</a></div>"
-            f"<details class='box'><summary>Настройки документа</summary><form method='post' action='{url_for('quote_settings', oid=oid)}' class='row'>"
-            "<select name='kind'><option>КП</option><option>Счёт</option></select>"
-            f"<input name='discount' value='{disc:g}' placeholder='Скидка, %' style='max-width:110px'>"
-            "<select name='status'>" + "".join(f"<option{' selected' if s == st else ''}>{s}</option>" for s in DOC_STATUSES) + "</select>"
-            "<button>Сохранить</button></form>"
-            "<p class='mute' style='margin-bottom:0'>Номер присваивается один раз и не меняется. Реквизиты — в Настройках.</p></details>"
-            f"<h2>{'Счёт на оплату' if (o['quote_kind'] or 'КП') == 'Счёт' else 'Коммерческое предложение'}</h2>"
-            f"<h2>Позиции</h2><table><tr><th>Позиция</th><th>Кол-во</th><th>Цена</th><th>Сумма</th><th></th></tr>")
-    for i in items:
-        s = float(i["qty"] or 0) * float(i["price"] or 0)
-        body += (f"<tr><td>{_html.escape(i['name'])}</td><td>{float(i['qty'] or 0):g}</td><td>{money(i['price'])}</td><td>{money(s)}</td>"
-                 f"<td><form method='post' action='{url_for('quote_item_delete', iid=i['id'])}'><button>✕</button></form></td></tr>")
-    body += f"<tr><th colspan='3'>Сумма позиций</th><th colspan='2'>{money(base)}</th></tr>"
-    if disc: body += f"<tr><th colspan='3'>Скидка {disc:g}%</th><th colspan='2'>−{money(base - total)}</th></tr>"
-    body += f"<tr><th colspan='3'>Итого</th><th colspan='2'>{money(total)}</th></tr></table>"
-    body += (f"<form method='post' action='{url_for('quote_item_add', oid=oid)}' class='row'>"
-             f"<select name='service_id'>" + "".join(f"<option value='{s['id']}'>{_html.escape(s['name'])} — {money(s['price'])}</option>" for s in services) + "</select>"
-             "<input name='qty' value='1' style='max-width:90px'><button>Добавить позицию</button></form>")
-    body += (f"<div class='actions'><form method='post' action='{url_for('order_finance', oid=oid)}' style='display:inline'><input type='hidden' name='amount' value='{total:.2f}'><button>Записать сумму в заказ</button></form>"
-             f"<a class='btn' href='{url_for('order', oid=oid)}#msg'>✉ Отправить клиенту</a></div>")
-    return simple_page(f"КП по заказу №{oid}", body, ".row{display:flex;gap:8px;margin:12px 0;flex-wrap:wrap}input,select,button{padding:8px}.actions{margin-top:16px;display:flex;gap:8px;flex-wrap:wrap}a.btn{display:inline-block;padding:8px 14px;border:1px solid #ccd5cf;border-radius:6px;color:#0f766e}details.box{margin:12px 0}@media print{body{background:#fff}a,form,.actions{display:none!important}}")
+    e = _html.escape
+    kind = o["quote_kind"] or "КП"
+    doc_title = "Счёт на оплату" if kind == "Счёт" else "Коммерческое предложение"
+    client_name = cl["name"] if cl else (o["client"] or "—")
+    sent = f"<span class='mute'> · отправлено {e(o['quote_sent'])}</span>" if o["quote_sent"] else ""
+
+    body = (f"<div class='tabs'><a class='tab' href='{url_for('order', oid=oid)}'>← К заказу №{oid}</a>"
+            f"<a class='tab on' href='{url_for('quote_page', oid=oid)}'>{e(kind)}</a></div>"
+            "<div class='grid one'>"
+            "<div class='box'>"
+            f"<div class='fhead'><h2>{doc_title} № {e(number)}</h2>"
+            f"<span class='st'>{e(st)}</span>{sent}"
+            f"<div class='ftools'><a class='tab' href='{url_for('quote_doc', oid=oid)}'>Открыть документ (печать / PDF)</a>"
+            f"<a class='tab' href='{url_for('quote_pdf', oid=oid)}'>Скачать PDF</a></div></div>"
+            "<p>"
+            + (f"<a href='{url_for('client', cid=cl['id'])}'>{e(client_name)}</a>" if cl else e(client_name))
+            + f" · заказ №{o['id']}: {e(o['title'] or '—')}</p>"
+            f"<p class='mute'>Срок: {e(o['deadline'] or '—')} · статус заказа: {e(o['status'])}</p>"
+            "<div class='kpi'>"
+            f"<div><span>Позиций</span><b>{len(items)}</b></div>"
+            f"<div><span>Сумма позиций</span><b>{money(base)}</b></div>"
+            f"<div><span>Скидка</span><b>{disc:g}%</b></div>"
+            f"<div><span>Итого</span><b>{money(total)}</b></div>"
+            "</div></div>"
+            "<div class='box'><h2>Позиции</h2>")
+    if items:
+        body += "<div class='th-wrap'><table><tr><th>Позиция</th><th>Кол-во</th><th>Цена</th><th>Сумма</th><th></th></tr>"
+        for i in items:
+            s = float(i["qty"] or 0) * float(i["price"] or 0)
+            body += (f"<tr><td>{e(i['name'])}</td><td>{float(i['qty'] or 0):g}</td><td>{money(i['price'])}</td><td>{money(s)}</td>"
+                     f"<td><form method='post' action='{url_for('quote_item_delete', iid=i['id'])}' style='margin:0' onsubmit=\"return confirm('Удалить позицию?')\">"
+                     "<button class='ghost' title='Удалить'>✕</button></form></td></tr>")
+        body += (f"<tr><th colspan='3'>Сумма позиций</th><td colspan='2'>{money(base)}</td></tr>")
+        if disc:
+            body += f"<tr><th colspan='3'>Скидка {disc:g}%</th><td colspan='2'>−{money(base - total)}</td></tr>"
+        body += f"<tr><th colspan='3'>Итого</th><td colspan='2'><b>{money(total)}</b></td></tr></table></div>"
+    else:
+        body += "<p class='empty'>Позиций пока нет. Добавьте услугу из списка ниже.</p>"
+    body += (f"<form method='post' action='{url_for('quote_item_add', oid=oid)}' class='row' style='margin-top:12px'>"
+             "<select name='service_id' aria-label='Услуга'>"
+             + "".join(f"<option value='{s['id']}'>{e(s['name'])} — {money(s['price'])}</option>" for s in services)
+             + "</select><input name='qty' value='1' inputmode='decimal' aria-label='Кол-во' style='max-width:110px'>"
+             "<button style='flex:none'>Добавить позицию</button></form></div>"
+             "<div class='box'><h2>Настройки документа</h2>"
+             f"<form method='post' action='{url_for('quote_settings', oid=oid)}' class='row'>"
+             "<select name='kind' aria-label='Тип документа'><option>КП</option>"
+             + ("<option selected>Счёт</option>" if kind == "Счёт" else "<option>Счёт</option>") + "</select>"
+             f"<input name='discount' value='{disc:g}' placeholder='Скидка, %' inputmode='decimal' aria-label='Скидка, %' style='max-width:130px'>"
+             "<select name='status' aria-label='Статус документа'>"
+             + "".join(f"<option{' selected' if s == st else ''}>{s}</option>" for s in DOC_STATUSES)
+             + "</select><button style='flex:none'>Сохранить</button></form>"
+             "<p class='mute' style='margin-bottom:0'>Номер присваивается один раз и не меняется. Реквизиты — в Настройках.</p></div>"
+             "<div class='tabs'>"
+             f"<form method='post' action='{url_for('order_finance', oid=oid)}' style='margin:0'><input type='hidden' name='amount' value='{total:.2f}'>"
+             f"<button>Записать сумму {money(total)} в заказ</button></form>"
+             f"<a class='tab' href='{url_for('order', oid=oid)}#msg'>Отправить клиенту</a>"
+             "</div></div>")
+    return render("quote", oid=oid, quote_html=body)
 
 @app.route("/order/<int:oid>/quote/add", methods=["POST"])
 @manager_only
@@ -8092,6 +8125,8 @@ tick();
 {{ trash_html|safe }}
 {% elif view == 'services' %}
 {{ services_html|safe }}
+{% elif view == 'quote' %}
+{{ quote_html|safe }}
 {% elif view == 'today' %}
 <div class="tabs"><a class="tab on" href="{{ url_for('today_page') }}">Сроки</a><a class="tab" href="{{ url_for('board_page') }}">Доска</a><a class="tab" href="{{ url_for('calendar_page') }}">Календарь</a></div>
 {% set over = orders|selectattr('deadline','lt',today)|list %}
