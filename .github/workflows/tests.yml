@@ -8,6 +8,8 @@ on:
 jobs:
   smoke:
     runs-on: windows-latest
+    env:
+      STORAGE_ROOT: ${{ runner.temp }}\orders-test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -15,5 +17,7 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: pip install -r requirements.txt
+      - name: Prepare test database
+        run: python tests/seed_test_db.py
       - name: Run smoke tests
         run: python -m unittest tests.test_smoke -v
