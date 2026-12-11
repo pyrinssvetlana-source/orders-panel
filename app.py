@@ -22,12 +22,14 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 
+APP_DATA = Path(os.environ.get("APPDATA") or (Path.home() / ".config")) / "OrdersPanel"
+INSTALLED = (BASE / "installed.flag").is_file()   # этот файл кладёт установщик
+# Установленная программа всегда хранит данные в %APPDATA%\OrdersPanel.
 # Портативный режим: если папка программы доступна для записи, данные лежат рядом с exe.
-# Установленный режим (например, C:\Program Files): данные в %APPDATA%\OrdersPanel.
-if os.access(str(BASE), os.W_OK):
-    DATA_ROOT = BASE
+if INSTALLED or not os.access(str(BASE), os.W_OK):
+    DATA_ROOT = APP_DATA
 else:
-    DATA_ROOT = Path(os.environ.get("APPDATA") or (Path.home() / ".config")) / "OrdersPanel"
+    DATA_ROOT = BASE
 DATA_ROOT.mkdir(parents=True, exist_ok=True)
 
 CONFIG_FILE = BASE / "config.txt"
@@ -117,7 +119,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.14.6"
+APP_VERSION = "3.16.0"
 SCHEMA_VERSION = 5                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
@@ -1624,24 +1626,29 @@ def load_meta(p):
     if not isinstance(m, dict): raise ValueError("version.json повреждён")
     return m
 
+def update_key(p, meta=None):
+    """Тип файла обновления: setup (установщик), exe (программа) или script (app.py)."""
+    p = Path(p); meta = meta or {}
+    if p.suffix.lower() != ".exe": return "script"
+    if p.name.lower() == str(meta.get("setup") or "").lower(): return "setup"
+    return "exe"
+
 def check_update_file(p, meta=None):
     """Проверка файла обновления: контрольная сумма обязательна, версия строго новее текущей,
     а версия внутри app.py должна совпадать с version.json. Возвращает версию файла."""
     p = Path(p)
     meta = meta if meta is not None else load_meta(p)
-    if not isinstance(meta, dict): raise ValueError("version.json повреждён")
-    if not meta: raise ValueError("нет version.json - нечем проверить контрольную сумму и версию")
-    key = "exe" if p.suffix.lower() == ".exe" else "script"
+    if not meta or not isinstance(meta, dict): raise ValueError("нет version.json - нечем проверить обновление")
+    key = update_key(p, meta)
     want = str(meta.get(key + "_sha256") or "").strip().lower()
+    if not want: raise ValueError(f"в version.json нет контрольной суммы файла обновления ({key})")
     ver = str(meta.get("version") or "")
-    if key == "script":
-        inner = read_app_version(p)
-        if not inner: raise ValueError("в файле нет APP_VERSION - это не app.py этой программы")
-        if inner != ver: raise ValueError(f"версия в файле ({inner}) не совпадает с version.json ({ver})")
     if not re.fullmatch(r"\d+(\.\d+)*", ver): raise ValueError("в version.json не указана версия")
     if vtuple(ver) <= vtuple(APP_VERSION):
         raise ValueError(f"версия {ver} не новее текущей {APP_VERSION} - обновление не нужно")
-    if not want: raise ValueError(f"в version.json нет поля {key}_sha256 - без контрольной суммы обновление не ставится")
+    if key == "script":
+        inner = read_app_version(p)
+        if inner != ver: raise ValueError(f"версия в файле ({inner}) не совпадает с version.json ({ver})")
     if hashlib.sha256(p.read_bytes()).hexdigest() != want:
         raise ValueError("контрольная сумма не совпала - файл повреждён или подменён")
     return ver
@@ -1685,11 +1692,30 @@ def update_notice():
     """Сведения о новой версии для плашки на главной странице или None."""
     with UPDATE_LOCK: return UPDATE_CHECK["info"]
 
+def auto_update_loop():
+    """Раз в 30 минут. Ночью (2–5 часов) сама ставит обновление, если включено автообновление."""
+    time.sleep(300)
+    while True:
+        try:
+            if (INSTALLED and FROZEN and cfg("AUTO_UPDATE", "0") == "1"
+                    and datetime.now().hour in (2, 3, 4, 5)):
+                info = check_update()
+                if info["newer"] and info["m"].get("setup"):
+                    log.info("Автообновление: ставлю %s", info["version"])
+                    install_update(download_update(info), info["m"])
+                    threading.Timer(2, do_restart).start()
+                    return
+        except Exception as e:
+            log.info("Автообновление не удалось: %s", e)
+        time.sleep(1800)
+
 def download_update(info):
-    key = "exe" if FROZEN else "script"
+    """Установленная копия берёт установщик, портативная — exe, запуск из исходников — app.py."""
+    key = "script" if not FROZEN else ("setup" if INSTALLED and info["m"].get("setup") else "exe")
     name = info["m"].get(key)
     if not name: raise ValueError(f"в version.json нет поля «{key}» для этого типа программы")
-    UPDATE_TMP.mkdir(exist_ok=True); dest = UPDATE_TMP / ("OrdersPanel.new.exe" if FROZEN else "app.new.py")
+    dest_name = {"setup": "OrdersPanelSetup.exe", "exe": "OrdersPanel.new.exe", "script": "app.new.py"}[key]
+    UPDATE_TMP.mkdir(exist_ok=True); dest = UPDATE_TMP / dest_name
     try:
         if IS_URL(info["loc"]):
             from urllib.parse import urljoin; from urllib.request import urlopen
@@ -1709,16 +1735,67 @@ def verify_update(p):
         src = data.decode("utf-8-sig"); compile(src, "app.py", "exec")
         if "APP_VERSION" not in src or "Flask(" not in src: raise ValueError("это не файл app.py этой программы")
 
+PENDING_SETUP = False          # True: после выхода нужно запустить установщик
+SETUP_BAT = DATA_ROOT / "install_update.bat"
+WATCHDOG = DATA_ROOT / "update_watchdog.ps1"
+HEALTH = DATA_ROOT / "update_health.json"
+
+WATCHDOG_PS1 = """param([string]$Target,[string]$Old,[string]$Health,[string]$Version,[int]$Wait=150,[switch]$NoStart)
+$deadline=(Get-Date).AddSeconds($Wait)
+while((Get-Date) -lt $deadline){
+  Start-Sleep -Seconds 3
+  if(Test-Path $Health){
+    try{ $h=Get-Content $Health -Raw | ConvertFrom-Json }catch{ continue }
+    if($h.version -eq $Version){ exit 0 }
+  }
+}
+Copy-Item -LiteralPath $Old -Destination $Target -Force -ErrorAction SilentlyContinue
+if(-not $NoStart){ Start-Process -FilePath $Target }
+exit 1
+"""
+
+def write_health():
+    """Отметка «новая версия запустилась». По ней сторож понимает, что откат не нужен."""
+    try:
+        HEALTH.write_text(json.dumps({"version": APP_VERSION, "at": iso_now()}), encoding="utf-8")
+    except OSError: pass
+
+def _prepare_setup_update(p, old_exe, new_version):
+    """Тихая установка после выхода и сторож: если новая версия не запустилась,
+    он вернёт старый exe. !autostart,!desktopicon сохраняют выбор пользователя."""
+    runner = UPDATE_TMP / "OrdersPanelSetup.exe"
+    runner.unlink(missing_ok=True)
+    shutil.move(str(p), runner)
+    WATCHDOG.write_text(WATCHDOG_PS1, encoding="utf-8-sig")
+    try: HEALTH.unlink(missing_ok=True)
+    except OSError: pass
+    args = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+            "/CLOSEAPPLICATIONS", '/MERGETASKS="!autostart,!desktopicon"',
+            f'/LOG="{DATA_ROOT / "install.log"}"']
+    watch = (f'powershell -NoProfile -ExecutionPolicy Bypass -File "{WATCHDOG}" '
+             f'-Target "{SELF}" -Old "{old_exe}" -Health "{HEALTH}" -Version "{new_version}"')
+    SETUP_BAT.write_text(
+        "@echo off\r\nchcp 65001 >nul\r\ntimeout /t 2 /nobreak >nul\r\n"
+        f'start "" /wait "{runner}" ' + " ".join(args) + "\r\n"
+        + watch + "\r\ndel \"%~f0\"\r\n",
+        encoding="utf-8")
+
+
 def install_update(p, meta=None):
+    global PENDING_SETUP
     check_update_file(p, meta)
+    key = update_key(p, meta)
     verify_update(p)
     snap = make_backup("before-update")          # страховка перед сменой версии и схемы базы
     if not snap:
         raise RuntimeError("не удалось создать снимок базы перед обновлением")
     log.info("Снимок перед обновлением: %s", snap.name)
     bk = DATA_ROOT / "backup"; bk.mkdir(exist_ok=True)       # копия текущей версии на случай отката
-    shutil.copy2(SELF, bk / f"{SELF.stem}_v{APP_VERSION}_{datetime.now():%Y%m%d_%H%M%S}{SELF.suffix}")
-    if FROZEN:                                          # exe нельзя заменить на ходу: меняет скрипт после выхода
+    old_exe = bk / f"{SELF.stem}_v{APP_VERSION}_{datetime.now():%Y%m%d_%H%M%S}{SELF.suffix}"
+    shutil.copy2(SELF, old_exe)
+    if FROZEN and key == "setup":                       # установленная копия: тихий установщик
+        _prepare_setup_update(p, old_exe, str(meta.get("version") or "")); PENDING_SETUP = True
+    elif FROZEN:                                        # exe нельзя заменить на ходу: меняет скрипт после выхода
         new = SELF.with_name("OrdersPanel.new.exe"); new.unlink(missing_ok=True); shutil.move(str(p), new)
         UPDATE_BAT.write_text("@echo off\r\nchcp 65001 >nul\r\nset \"_MEIPASS2=\"\r\nset \"_PYI_APPLICATION_HOME_DIR=\"\r\nset \"_PYI_ARCHIVE_FILE=\"\r\nset \"_PYI_PARENT_PROCESS_LEVEL=\"\r\nset \"_PYI_SPLASH_IPC=\"\r\nset PYINSTALLER_RESET_ENVIRONMENT=1\r\nset n=0\r\n:w\r\nset /a n+=1\r\nif %n% gtr 90 exit /b 1\r\n"
             f'timeout /t 1 >nul\r\nmove /Y "{new}" "{SELF}" >nul 2>&1\r\nif errorlevel 1 goto w\r\n'
@@ -1740,7 +1817,9 @@ def do_restart(plain=False):
     """plain=True - просто перезапуск (смена настроек), иначе - после замены .exe через update.bat."""
     try:
         if FROZEN:
-            if plain:     # даём старой копии полностью закрыться и убрать свою временную папку, потом запускаем новую
+            if PENDING_SETUP:   # тихое обновление через установщик
+                cmd = ["cmd", "/c", str(SETUP_BAT)]
+            elif plain:   # даём старой копии полностью закрыться и убрать свою временную папку, потом запускаем новую
                 RELAUNCH_BAT.write_text("@echo off\r\nchcp 65001 >nul\r\ntimeout /t 4 >nul\r\n"
                                         f'start "" "{SELF}"\r\ndel "%~f0"\r\n', encoding="utf-8")
                 cmd = ["cmd", "/c", str(RELAUNCH_BAT)]
@@ -1931,7 +2010,15 @@ def portable_zip():
 
 def update_view(**kw):
     return render("update", mode="exe" if FROZEN else "script", src=update_source(),
-                  found=safe_find(), base_dir=BASE, **kw)
+                  found=safe_find(), base_dir=BASE,
+                  auto=cfg("AUTO_UPDATE", "0") == "1", installed=INSTALLED, **kw)
+
+@app.route("/update/auto", methods=["POST"])
+@manager_only
+def update_auto():
+    st = load_settings(); st["AUTO_UPDATE"] = "1" if request.form.get("auto") else "0"; save_settings(st)
+    flash("Автообновление включено" if st["AUTO_UPDATE"] == "1" else "Автообновление выключено")
+    return redirect(url_for("update_page"))
 
 @app.route("/update")
 @manager_only
@@ -1960,7 +2047,8 @@ def update_upload():
     if not mj or not mj.filename.lower().endswith(".json"):
         flash("Выберите version.json из папки обновления: без него нельзя проверить контрольную сумму и версию")
         return redirect(url_for("update_page"))
-    UPDATE_TMP.mkdir(exist_ok=True); p = UPDATE_TMP / ("upload" + ext); f.save(p)
+    name = "".join(ch for ch in Path(f.filename).name if ch.isalnum() or ch in "._-") or ("upload" + ext)
+    UPDATE_TMP.mkdir(exist_ok=True); p = UPDATE_TMP / name; f.save(p)
     try:
         try: meta = json.loads(mj.read().decode("utf-8-sig"))
         except ValueError: raise ValueError("version.json не читается")
@@ -7660,6 +7748,10 @@ tick();
       <form method="post" action="{{ url_for('update_install') }}" onsubmit="return confirm('Установить обновление и перезапустить программу?')"><button>Скачать и установить</button></form>
     {% else %}<p style="margin-top:12px">У вас последняя версия ({{ info.version }}).</p>{% endif %}{% endif %}
   {% endif %}</div>
+  <form class="box" method="post" action="{{ url_for('update_auto') }}"><h2>Автообновление</h2>
+    <p class="mute">Подходит установленной копии. Ночью (2–5 часов) программа сама поставит новую версию и перезапустится. Перед этим она делает снимок базы. Если новая версия не запустится, сторож вернёт прошлую.</p>
+    <label class="chk"><input type="checkbox" name="auto" value="1" {{ 'checked' if auto }}> Ставить обновления сам</label>
+    <button>Сохранить</button></form>
   <form class="box" method="post" action="{{ url_for('update_upload') }}" enctype="multipart/form-data" onsubmit="return confirm('Установить обновление из файла и перезапустить программу?')">
     <h2>Обновить из файла</h2><p class="mute">Выберите файл {{ 'OrdersPanel.exe' if mode == 'exe' else 'app.py' }} новой версии и файл version.json из той же папки обновления: по нему проверяются контрольная сумма и версия. Ставьте обновления только из надёжных источников. Копия текущей версии сохранится в папке backup.</p>
     <label>Файл новой версии — {{ 'OrdersPanel.exe' if mode == 'exe' else 'app.py' }}</label>
@@ -8653,6 +8745,27 @@ q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();
 </body></html>"""
 
 
+MEI_MARKER = ".orderspanel_mei"                 # метка только наших распакованных копий
+
+def cleanup_temp_dirs(max_age=24 * 3600):
+    """Убирает старые папки _MEI*, которые оставила наша программа.
+    Чужие папки не трогает: у них нет метки. Занятую папку нельзя переименовать,
+    поэтому работающая копия остаётся на месте."""
+    if not FROZEN: return
+    import tempfile
+    try: (Path(sys._MEIPASS) / MEI_MARKER).write_text("OrdersPanel", encoding="utf-8")
+    except (AttributeError, OSError): return
+    now = time.time()
+    try: dirs = list(Path(tempfile.gettempdir()).glob("_MEI*"))
+    except OSError: return
+    for d in dirs:
+        try:
+            if not (d / MEI_MARKER).is_file() or now - d.stat().st_mtime < max_age: continue
+            moved = d.with_name(d.name + ".del")
+            d.rename(moved)                      # занятую папку Windows переименовать не даст
+            shutil.rmtree(moved, ignore_errors=True)
+        except OSError: continue
+
 def free_port(host, port):
     import socket
     for p in range(port, port + 20):
@@ -8694,7 +8807,19 @@ def main():
     if sys.stdout is None: sys.stdout = open(DATA_ROOT / "app.log", "a", encoding="utf-8")
     if sys.stderr is None: sys.stderr = sys.stdout
     setup_logging()
-    init_db(); remote_update_check(); threading.Thread(target=auto_backup, daemon=True).start(); threading.Thread(target=scheduled_backup_loop, daemon=True).start(); start_archive_scheduler(); start_file_sync(); threading.Thread(target=reminder_loop, daemon=True).start(); threading.Thread(target=imap_loop, daemon=True).start()
+    cleanup_temp_dirs()
+    write_health()
+    # вторую копию закрываем сразу, до базы и потоков: так её временная папка удаляется чисто
+    try: want = int(cfg("PORT", "5000") or 5000)
+    except ValueError: want = 5000
+    if want <= 0: want = 5000
+    if already_running():
+        url = f"http://127.0.0.1:{want}"
+        print(f"Программа уже запущена: {url}")
+        try: webbrowser.open(url)
+        except Exception: pass
+        return
+    init_db(); remote_update_check(); threading.Thread(target=auto_update_loop, daemon=True).start(); threading.Thread(target=auto_backup, daemon=True).start(); threading.Thread(target=scheduled_backup_loop, daemon=True).start(); start_archive_scheduler(); start_file_sync(); threading.Thread(target=reminder_loop, daemon=True).start(); threading.Thread(target=imap_loop, daemon=True).start()
     try: (DATA_ROOT / "update").mkdir(exist_ok=True)
     except OSError: pass
     # проверка обновлений из локальной папки STORAGE_ROOT/updates
@@ -8709,15 +8834,6 @@ def main():
     except (OSError, ValueError) as e:
         log.warning("Локальное обновление не применено: %s", e)
     host = cfg("HOST", "127.0.0.1")
-    try: want = int(cfg("PORT", "5000") or 5000)
-    except ValueError: want = 5000
-    if want <= 0: want = 5000
-    if already_running():
-        url = f"http://127.0.0.1:{want}"
-        print(f"Программа уже запущена: {url}")
-        try: webbrowser.open(url)
-        except Exception: pass
-        return
     port = free_port(host, want)
     RUN_HOST, RUN_PORT = host, port
     url = f"http://127.0.0.1:{port}"

@@ -1,0 +1,9 @@
+# Куда сохранять файлы заказов. Укажите свой диск или папку.
+# Если строка закрыта, файлы будут в %APPDATA%\OrdersPanel\storage.
+# STORAGE_ROOT=J:\Заказы
+
+HOST=127.0.0.1
+PORT=5000
+
+# Обновления из программы (меню "Обновление").
+UPDATE_SOURCE=https://github.com/pyrinssvetlana-source/orders-panel/releases/latest/download/version.json
