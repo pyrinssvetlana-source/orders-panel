@@ -48,8 +48,20 @@ jobs:
       - name: Build installer
         run: python build_installer.py
       - name: Silent install
-        run: |
-          Start-Process -FilePath "dist\OrdersPanelSetup.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CLOSEAPPLICATIONS" -Wait -PassThru | ForEach-Object { "setup exit: $($_.ExitCode)" }
         shell: pwsh
+        run: |
+          $log = "$env:RUNNER_TEMP\setup.log"
+          $p = Start-Process -FilePath "dist\OrdersPanelSetup.exe" -PassThru -ArgumentList @(
+            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-", "/NORESTART", "/CLOSEAPPLICATIONS", "/LOG=$log")
+          if (-not $p.WaitForExit(240000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            if (Test-Path $log) { Get-Content $log -Tail 40 }
+            throw "установщик не завершился за 4 минуты"
+          }
+          "setup exit: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log -Tail 40 }
+            throw "установщик вернул код $($p.ExitCode)"
+          }
       - name: Check installed program
         run: python tests/check_install.py
