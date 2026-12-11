@@ -119,7 +119,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.16.0"
+APP_VERSION = "3.16.1"
 SCHEMA_VERSION = 5                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
@@ -6833,17 +6833,7 @@ def import_page():
                 added += 1
         db().commit(); flash(f"Импорт завершён: добавлено {added}, пропущено {skipped}")
         return redirect(url_for("import_page"))
-    body = ("<p class='mute'>CSV с разделителем ; или , и первой строкой-заголовком. Кодировка UTF-8 или Windows-1251.</p>"
-            f"<form method='post' enctype='multipart/form-data' action='{url_for('import_page')}'>"
-            "<label>Что импортировать</label><select name='kind'><option value='clients'>Клиенты</option>"
-            "<option value='orders'>Заказы</option></select>"
-            "<label>Файл CSV</label><input type='file' name='file' accept='.csv,text/csv' required>"
-            "<p class='mute'>Колонки клиентов: имя, телефон, e-mail, telegram, whatsapp, заметки. "
-            "Колонки заказов: заказ, клиент, описание, срок, сумма.</p><button>Импортировать</button></form>"
-            "<h2>Выгрузка</h2><p><a href='/export/xlsx/orders'>Заказы (XLSX)</a> · "
-            "<a href='/export/xlsx/payments'>Платежи (XLSX)</a> · <a href='/export/xlsx/clients'>Клиенты (XLSX)</a> · "
-            "<a href='/export/xlsx/documents'>Реестр документов (XLSX)</a></p>")
-    return simple_page("Импорт и выгрузка", body, "input,select{width:100%}")
+    return render("import")
 
 # --- загрузка исполнителей ---
 @app.route("/workload")
@@ -7376,18 +7366,40 @@ if(stb)stb.onclick=async function(){var r=await window.pywebview.api.pick_folder
 </script>
 
 {% elif view == 'users' %}
-<div class="grid">
+<div class="grid one">
   <div class="box wrap"><h2>Сотрудники</h2>
-    <table><tr><th>Имя</th><th>Логин</th><th>Роль</th><th>Права менеджера</th><th>Новый пароль</th><th></th></tr>
-    {% for r in rows %}<tr><td><form class="inline" method="post" action="{{ url_for('user_name', uid=r.id) }}"><input name="name" value="{{ r.full_name }}" style="width:120px"><button>✓</button></form></td><td>{{ r.username }}</td><td>{{ ROLES[r.role] }}</td>
+    <table><tr><th>Имя</th><th>Логин</th><th>Роль</th><th>Права менеджера</th><th>Пароль и удаление</th></tr>
+    {% for r in rows %}<tr><td><form class="inline" method="post" action="{{ url_for('user_name', uid=r.id) }}"><input name="name" value="{{ r.full_name }}" style="width:110px"><button>✓</button></form></td><td>{{ r.username }}</td><td>{{ ROLES[r.role] }}</td>
       <td>{% if r.role == 'manager' %}<form method="post" action="{{ url_for('user_perms', uid=r.id) }}" style="font-size:12px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">{% for k, label in PERM_LIST %}<label class="chk" title="{{ label }}" style="margin:0"><input type="checkbox" name="{{ k }}" {{ 'checked' if perm_checked(r, k) }}> {{ 'Деньги' if k == 'money' else ('Удаление' if k == 'delete' else ('Настройки' if k == 'settings' else 'Выгрузка')) }}</label>{% endfor %}<button style="padding:2px 6px;font-size:12px;margin:0">✓</button></form>{% else %}—{% endif %}</td>
-      <td><form class="inline" method="post" action="{{ url_for('user_password', uid=r.id) }}"><input type="password" name="password" placeholder="от 8 символов" minlength="8"><button>Сменить</button></form></td>
-      <td>{% if r.id != user.id %}<form method="post" action="{{ url_for('user_delete', uid=r.id) }}" onsubmit="return confirm('Удалить сотрудника?')"><button class="ghost">Удалить</button></form>{% endif %}</td></tr>{% endfor %}</table></div>
-  <form class="box" method="post" action="{{ url_for('user_add') }}"><h2>Новый сотрудник</h2>
+      <td><form class="inline" method="post" action="{{ url_for('user_password', uid=r.id) }}"><input type="password" name="password" placeholder="от 8 символов" minlength="8" style="width:150px"><button>Сменить</button></form>
+        {% if r.id != user.id %}<form method="post" action="{{ url_for('user_delete', uid=r.id) }}" onsubmit="return confirm('Удалить сотрудника?')" style="margin-top:6px"><button class="ghost">Удалить</button></form>{% endif %}</td></tr>{% endfor %}</table></div>
+  <form class="box" method="post" action="{{ url_for('user_add') }}" style="max-width:420px"><h2>Новый сотрудник</h2>
     <label>Имя</label><input name="full_name"><label>Логин</label><input name="username" required>
     <label>Пароль</label><input type="password" name="password" minlength="8" required>
     <label>Роль</label><select name="role"><option value="executor">Исполнитель</option><option value="manager">Менеджер</option><option value="viewer">Наблюдатель (только чтение)</option></select>
     <button>Добавить</button></form>
+</div>
+
+{% elif view == 'import' %}
+<div class="grid">
+  <div class="box"><h2>Импорт из CSV</h2>
+    <p class="mute">Файл с разделителем ; или , и первой строкой-заголовком. Кодировка UTF-8 или Windows-1251.</p>
+    <form method="post" enctype="multipart/form-data" action="{{ url_for('import_page') }}">
+      <label>Что импортировать</label>
+      <select name="kind"><option value="clients">Клиенты</option><option value="orders">Заказы</option></select>
+      <label>Файл CSV</label>
+      <input type="file" name="file" accept=".csv,text/csv" required>
+      <p class="mute">Колонки клиентов: имя, телефон, e-mail, telegram, whatsapp, заметки. Колонки заказов: заказ, клиент, описание, срок, сумма.</p>
+      <button>Импортировать</button>
+    </form></div>
+  <div class="box"><h2>Выгрузка</h2>
+    <p class="mute">Файлы XLSX открываются в Excel, LibreOffice и Google Таблицах.</p>
+    <div class="tabs" style="flex-direction:column;margin:0">
+      <a class="tab" href="/export/xlsx/orders">⬇ Заказы (XLSX)</a>
+      <a class="tab" href="/export/xlsx/payments">⬇ Платежи (XLSX)</a>
+      <a class="tab" href="/export/xlsx/clients">⬇ Клиенты (XLSX)</a>
+      <a class="tab" href="/export/xlsx/documents">⬇ Реестр документов (XLSX)</a>
+    </div></div>
 </div>
 
 {% elif view == 'settings' %}
@@ -7760,7 +7772,7 @@ tick();
     <input type="file" name="meta" accept=".json,application/json" required><button>Установить</button></form>
   <div class="box"><h2>Перенос на другой компьютер</h2>
     <p class="mute">Пакет: программа, пустой config.txt и инструкция. Заказы и файлы копируются отдельно из папки данных.</p>
-    <p><a class="tab" href="{{ url_for('portable_zip') }}">⬇ Скачать пакет для другого компьютера</a></p></div></div>
+    <form method="get" action="{{ url_for('portable_zip') }}"><button>⬇ Скачать пакет</button></form></div></div>
 
 {% elif view == 'clients' %}
 <div class="tabs"><a class="tab {{ 'on' if not reg }}" href="{{ url_for('clients') }}">Все клиенты</a><a class="tab {{ 'on' if reg }}" href="{{ url_for('clients', regular=1) }}">★ Постоянные клиенты</a></div>
