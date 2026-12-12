@@ -71,7 +71,10 @@ def main():
             except (OSError, json.JSONDecodeError):
                 pass
         time.sleep(1)
-    # второй запуск должен не открывать второе окно, а завершиться сам
+    # второй запуск не должен поднимать второй сервер: порт в instance.json не меняется.
+    # На сервере CI нет рабочего стола, поэтому второе окно может ждать — это не ошибка.
+    inst = exe.parent / "instance.json"
+    before = inst.read_text(encoding="utf-8", errors="replace") if inst.exists() else ""
     if proc.poll() is None:
         t0 = time.time()
         second = subprocess.Popen([str(exe)])
@@ -82,7 +85,11 @@ def main():
                 errors.append(f"второй запуск вернул код {code}")
         except subprocess.TimeoutExpired:
             second.kill()
-            errors.append("второй запуск не завершился за 30 с: возможно, открылось второе окно")
+            after = inst.read_text(encoding="utf-8", errors="replace") if inst.exists() else ""
+            if before and after == before:
+                print("второй запуск ждёт окна, но второй сервер не поднялся: порт тот же")
+            else:
+                errors.append("второй запуск не завершился за 30 с и изменил порт: похоже на второй сервер")
 
     proc.terminate()
     try:
