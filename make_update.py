@@ -3,7 +3,7 @@
 Версия берётся из APP_VERSION в app.py. Если рядом есть dist\\OrdersPanel.exe или
 dist\\OrdersPanelSetup.exe, они тоже попадут в обновление.
 """
-import hashlib, json, re, shutil, sys
+import base64, hashlib, json, os, re, shutil, sys
 from pathlib import Path
 
 # Консоль Windows/CI может быть в cp1251/cp1252 — выводим UTF-8, чтобы не падать на кириллице.
@@ -34,6 +34,23 @@ for field, name in (("exe", "OrdersPanel.exe"), ("setup", "OrdersPanelSetup.exe"
     m[field] = name
     m[field + "_sha256"] = sha(out / name)
     print(f"{field}: {src}")
+
+# Подпись манифеста Ed25519. Ключ и пароль есть только у вендора.
+# Пароль: переменная окружения ORDERS_PANEL_KEY_PASSWORD.
+priv_path = here / "keygen" / "keys" / "private.pem"
+priv_pw = os.environ.get("ORDERS_PANEL_KEY_PASSWORD", "")
+if priv_path.is_file() and priv_pw:
+    try:
+        from cryptography.hazmat.primitives import serialization
+        priv = serialization.load_pem_private_key(priv_path.read_bytes(), password=priv_pw.encode("utf-8"))
+        raw = json.dumps({k: v for k, v in m.items() if k != "sig"},
+                         ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        m["sig"] = base64.urlsafe_b64encode(priv.sign(raw)).rstrip(b"=").decode("ascii")
+        print("version.json подписан")
+    except Exception as e:
+        print(f"подпись не добавлена: {e}")
+else:
+    print("подпись не добавлена: нет приватного ключа или ORDERS_PANEL_KEY_PASSWORD")
 
 (out / "version.json").write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
 # копия рядом с exe: UPDATE_SOURCE=updates работает без абсолютных путей

@@ -127,14 +127,15 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.17.1"
-SCHEMA_VERSION = 5                                     # версия схемы БД (см. MIGRATIONS)
+APP_VERSION = "3.17.2"
+SCHEMA_VERSION = 6                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
     2: "3.10: документы, деньги, безопасность",
     3: "3.11: отчёты по периодам, поиск, оплата, заявки, бот",
     4: "3.14: права менеджеров, ответы клиентов, IMAP, шаблоны сообщений",
     5: "3.14: система подписки/лицензии (trial, ключи, machine binding)",
+    6: "3.17.2: журнал действий владельца",
 }
 SOON_ARCHIVE_DAYS = 7                                # за сколько дней показывать «Скоро в архив»
 
@@ -521,6 +522,25 @@ def verify_license_key(key, machine=None):
         return False, "Срок ключа уже истёк"
     return True, payload
 
+def _meta_canon(meta):
+    """Канонический вид version.json без поля sig — его и подписываем."""
+    data = {k: v for k, v in (meta or {}).items() if k != "sig"}
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+def verify_update_meta(meta):
+    """Проверяет подпись version.json, если она есть. None = подписи нет."""
+    sig = (meta or {}).get("sig")
+    if not sig:
+        return None
+    if not _CRYPTO_OK:
+        raise ValueError("нет библиотеки cryptography для проверки подписи обновления")
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(LICENSE_PUBLIC_KEY_B64))
+        pub.verify(_b64url_dec(str(sig)), _meta_canon(meta))
+    except Exception:
+        raise ValueError("подпись version.json не совпадает")
+    return True
+
 def activate_license(key):
     ok, res = verify_license_key(key, machine_id())
     if not ok:
@@ -583,6 +603,19 @@ def _b64url_local(b):
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
 
 
+def owner_log_add(action, machine="", days=None, expiry="", key="", note=""):
+    """Пишет действие владельца. Ошибка журнала не должна ломать действие."""
+    try:
+        u = getattr(g, "user", None)
+        who = (u["username"] if u is not None else "") or ""
+        kh = hashlib.sha256((key or "").encode("utf-8")).hexdigest()[:12] if key else ""
+        db().execute("INSERT INTO owner_log(at, who, action, machine, days, expiry, key_hash, note) VALUES(?,?,?,?,?,?,?,?)",
+                     (iso_now(), who, action, machine or "", days, expiry or "", kh, note or ""))
+        db().commit()
+    except Exception:
+        pass
+
+
 @app.route("/owner")
 @owner_only
 def owner_page():
@@ -592,6 +625,25 @@ def owner_page():
         if p.is_file():
             key_path = str(p); break
     _msgs = "".join(f"<div class='box ok'>{m}</div>" for m in get_flashed_messages())
+    try:
+        _log_rows = db().execute("SELECT * FROM owner_log ORDER BY id DESC LIMIT 20").fetchall()
+    except Exception:
+        _log_rows = []
+    _log_html = "<div class='box'><h2>Журнал действий владельца</h2>"
+    if _log_rows:
+        _log_html += "<table><tr><th>Когда</th><th>Кто</th><th>Действие</th><th>Машина</th><th>Срок</th><th>Ключ</th><th>Примечание</th></tr>"
+        for r in _log_rows:
+            _log_html += (f"<tr><td>{_html.escape(str(r['at'] or ''))}</td>"
+                          f"<td>{_html.escape(str(r['who'] or ''))}</td>"
+                          f"<td>{_html.escape(str(r['action'] or ''))}</td>"
+                          f"<td>{_html.escape(str(r['machine'] or ''))}</td>"
+                          f"<td>{_html.escape(str(r['expiry'] or r['days'] or ''))}</td>"
+                          f"<td>{_html.escape(str(r['key_hash'] or ''))}</td>"
+                          f"<td>{_html.escape(str(r['note'] or ''))}</td></tr>")
+        _log_html += "</table>"
+    else:
+        _log_html += "<p class='mute'>Пока нет записей.</p>"
+    _log_html += "</div>"
     html = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>Владелец — ключи</title>
 <style>body{{font-family:sans-serif;max-width:900px;margin:24px auto;padding:0 16px}}
 .box{{border:1px solid #ccc;border-radius:8px;padding:16px;margin:12px 0}}
@@ -621,6 +673,7 @@ pre{{background:#f4f4f4;padding:10px;border-radius:6px;white-space:pre-wrap;word
 <label>Machine ID (необязательно)</label><input name='machine'>
 <button type='submit'>Проверить</button></form>
 {_owner_verify_html()}</div>
+{_log_html}
 <p><a href='{url_for("index")}'>← Назад к заказам</a></p>
 </body></html>"""
     return html
@@ -657,6 +710,7 @@ def owner_keyfile():
         return redirect(url_for("owner_page"))
     try:
         (DATA_ROOT / "owner_private.pem").write_bytes(data)
+        owner_log_add("keyfile", note="сохранён приватный ключ")
         flash("Приватный ключ сохранён")
     except Exception as e:
         flash(f"Ошибка сохранения: {e}")
@@ -688,6 +742,7 @@ def owner_keygen():
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     sig = priv.sign(raw)
     key = "OPS2-" + _b64url_local(raw) + "." + _b64url_local(sig)
+    owner_log_add("keygen", machine=machine, days=days, expiry=expiry, key=key)
     g._owner_result = "<div class='box ok'><h3>Ключ сгенерирован</h3><pre>%s</pre><p>Срок до %s</p></div>" % (key, expiry)
     # store in session for display after redirect? use flash with key
     flash("Ключ: " + key)
@@ -701,6 +756,7 @@ def owner_verify():
     machine = (request.form.get("machine") or "").strip() or None
     mid = machine or machine_id()
     ok, res = verify_license_key(key, mid)
+    owner_log_add("verify", machine=mid, note=("валиден" if ok else str(res)))
     if ok:
         flash("Ключ валиден: %s" % res)
     else:
@@ -838,6 +894,9 @@ def init_db():
             machine_id TEXT,
             last_seen TEXT,
             admin_secret TEXT);
+        CREATE TABLE IF NOT EXISTS owner_log(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, who TEXT, action TEXT,
+            machine TEXT, days INTEGER, expiry TEXT, key_hash TEXT, note TEXT);
 
         CREATE TABLE IF NOT EXISTS pay_links(
             id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, token TEXT UNIQUE,
@@ -1969,6 +2028,7 @@ def load_meta(p):
     try: m = json.loads(f.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as e: raise ValueError(f"version.json не читается: {e}")
     if not isinstance(m, dict): raise ValueError("version.json повреждён")
+    verify_update_meta(m)
     return m
 
 def update_key(p, meta=None):
@@ -2011,6 +2071,7 @@ def check_update():
         raise ValueError(f"источник обновлений недоступен: {loc} ({e})")
     if not isinstance(m, dict):
         raise ValueError("version.json повреждён")
+    verify_update_meta(m)
     v = str(m.get("version", "0") or "0")
     return {"loc": loc, "m": m, "version": v, "newer": vtuple(v) > vtuple(APP_VERSION), "notes": m.get("notes", "")}
 
@@ -3766,13 +3827,18 @@ def activate():
         title = "Подписка активна"
         sub = f"Действует до {info.get('until')}"
     body = (f"<h2 style='font-size:22px;margin:0 0 4px'>{_html.escape(title)}</h2>"
-            f"<p style='font-size:12px;color:#64748b;margin:0 0 16px'>{_html.escape(sub)}</p>"
-            f"<p class='mute'>Идентификатор этой машины: <code>{_html.escape(mid)}</code><br>"
-            f"Передайте его администратору для получения ключа.</p>"
-            f"<form method=post>"
-            f"<label>Ключ подписки</label>"
-            f"<input name=key placeholder='OPS1-...' required style='font-family:monospace'>"
-            f"<button>Активировать</button></form>")
+            f"<p style='font-size:12px;color:#64748b;margin:0 0 16px'>{_html.escape(sub)}</p>")
+    if info.get("reason") == "machine-mismatch":
+        body += (f"<p class='warn'>Ключ выдан для другой машины: "
+                 f"<code>{_html.escape(str(info.get('machine') or '?'))}</code>. "
+                 f"Текущий Machine ID: <code>{_html.escape(mid)}</code>.</p>")
+    body += (f"<p class='mute'>Идентификатор этой машины: <code id='mid'>{_html.escape(mid)}</code> "
+             f"<button type='button' onclick=\"navigator.clipboard.writeText(document.getElementById('mid').textContent)\">Копировать</button><br>"
+             f"Передайте его администратору для получения ключа.</p>"
+             f"<form method=post>"
+             f"<label>Ключ подписки</label>"
+             f"<input name=key placeholder='OPS2-...' required style='font-family:monospace'>"
+             f"<button>Активировать</button></form>")
     return simple_page("Подписка", body)
 
 @app.route("/license/status")
@@ -3805,6 +3871,7 @@ def settings_license_page():
                 r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
                 if r is not None:
                     _sync_license_state(r)
+                owner_log_add("trial", days=days)
                 flash(f"Срок пробного периода: {days} дней")
             except Exception as e:
                 flash(f"Ошибка: {e}")
@@ -3815,6 +3882,7 @@ def settings_license_page():
                 r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
                 if r is not None:
                     _sync_license_state(r)
+                owner_log_add("reset", note="лицензия сброшена")
                 flash("Лицензия сброшена, пробный период начат заново")
             except Exception as e:
                 flash(f"Ошибка: {e}")
@@ -6710,6 +6778,54 @@ def diagnostics_page():
     d = diagnostics_data()
     return render("diagnostics", d=d)
 
+@app.route("/diagnostics/bundle")
+@manager_only
+def diagnostics_bundle():
+    """Один архив для поддержки: версия, система, база, файлы, хвост журнала.
+    Без паролей, ключей лицензии и самих файлов заказов."""
+    import platform, tempfile
+    d = diagnostics_data()
+    tmp = Path(tempfile.gettempdir()) / f"orderspanel_diag_{secrets.token_hex(4)}.zip"
+    try:
+        counts = {}
+        for t in ("orders", "clients", "users", "files", "tasks", "owner_log"):
+            try: counts[t] = db().execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            except sqlite3.Error: counts[t] = "?"
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("system.txt", "\n".join([
+                f"Версия: {APP_VERSION}",
+                f"Схема базы: {SCHEMA_VERSION}",
+                f"ОС: {platform.platform()}",
+                f"Python: {platform.python_version()}",
+                f"Собрано в exe: {'да' if FROZEN else 'нет'}",
+                f"Папка данных: {STORAGE_ROOT}",
+            ]))
+            zf.writestr("database.txt", "\n".join([
+                f"Размер базы: {d['dbsize']}",
+                f"Журнал: {d['journal']}",
+                f"Целостность: {d['integrity']}",
+                f"Свободно на диске: {d['free']}",
+                "", "Записи:",
+            ] + [f"{k}: {v}" for k, v in counts.items()]))
+            zf.writestr("files.txt", "\n".join([
+                f"Файлов проверено на диске: {d['scanned']}",
+                f"Нет на диске: {len(d['missing'])}",
+                f"Вне базы: {len(d['orphans'])}",
+            ] + [f"НЕТ: {r['path']}" for r in d["missing"][:200]]))
+            try:
+                lines = (BASE / "app.log").read_text(encoding="utf-8", errors="replace").splitlines()[-200:]
+                zf.writestr("app.log", "\n".join(lines))
+            except OSError:
+                pass
+        resp = send_file(tmp, as_attachment=True, download_name=f"OrdersPanel_diagnostics_{APP_VERSION}.zip")
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        flash(f"Не удалось собрать архив: {e}")
+        return redirect(url_for("diagnostics_page"))
+    resp.call_on_close(lambda: tmp.unlink(missing_ok=True))
+    threading.Timer(120, lambda: tmp.unlink(missing_ok=True)).start()
+    return resp
+
 # --- приём заявок: вебхук (Telegram/сайт) и публичная форма ---
 def intake_token():
     t = kv_get("intake_token", "")
@@ -7681,7 +7797,7 @@ table.cal td{max-height:96px;overflow:auto}
   <a href="{{ url_for('notifications_page') }}" class="{{ 'cur' if request.endpoint == 'notifications_page' }}">Уведомления{% if notif_count %} <span class="badge warn">{{ notif_count }}</span>{% endif %}</a>
   <a href="{{ url_for('portfolio_page') }}" class="{{ 'cur' if request.endpoint == 'portfolio_page' }}">Портфолио{% if pf.missing %} <span class="badge warn">{{ pf.missing }}</span>{% endif %}</a>
   <a href="{{ url_for('archive_page') }}" class="{{ 'cur' if request.endpoint == 'archive_page' }}">Архив{% if pf.archived %} <span class="badge">{{ pf.archived }}</span>{% endif %}</a>
-  {% if user.role == 'manager' %}
+  {% if user.role in ('manager', 'owner') %}
   <a href="{{ url_for('clients') }}" class="{{ 'cur' if request.endpoint in ('clients', 'client') and not request.args.get('regular') }}">Клиенты</a>
   <a href="{{ url_for('clients', regular=1) }}" class="{{ 'cur' if request.endpoint == 'clients' and request.args.get('regular') }}">★ Постоянные клиенты</a>
   <div class="d-sep"></div>
@@ -7727,7 +7843,7 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!p.hidden){
 {% macro avatar(c) %}{% if c %}<span class="av-wrap" tabindex="0">
   {{ cphoto(c) }}
   <span class="pop"><b>{{ c.name }}</b>{% if c.regular %} <span class="st star">★ Постоянный</span>{% endif %}
-  {% if user.role == 'manager' %}{% if c.phone %}<br>📞 {{ c.phone }}{% endif %}{% if c.email %}<br>✉ {{ c.email }}{% endif %}{% if c.telegram %}<br>Telegram: {{ c.telegram }}{% endif %}{% if c.whatsapp %}<br>WhatsApp: {{ c.whatsapp }}{% endif %}{% if c.notes %}<br><i class="mute">{{ c.notes[:120] }}</i>{% endif %}{% endif %}</span></span>
+  {% if user.role in ('manager', 'owner') %}{% if c.phone %}<br>📞 {{ c.phone }}{% endif %}{% if c.email %}<br>✉ {{ c.email }}{% endif %}{% if c.telegram %}<br>Telegram: {{ c.telegram }}{% endif %}{% if c.whatsapp %}<br>WhatsApp: {{ c.whatsapp }}{% endif %}{% if c.notes %}<br><i class="mute">{{ c.notes[:120] }}</i>{% endif %}{% endif %}</span></span>
 {% else %}<span class="ph sm ini none" title="Клиент не указан">?</span>{% endif %}{% endmacro %}
 {% if view in ('login', 'setup') %}
 <form class="box narrow" method="post">
@@ -7979,7 +8095,7 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
 {% elif view == 'archive' %}
 <div class="tabs">
   <a class="tab {{ 'on' if tab == 'archived' }}" href="{{ url_for('archive_page') }}">В архиве<b>{{ pf.archived }}</b></a>
-  {% if user.role == 'manager' %}<a class="tab {{ 'on' if tab == 'soon' }}" href="{{ url_for('archive_page', tab='soon') }}">Скоро в архив<b>{{ soon|length }}</b></a>
+  {% if user.role in ('manager', 'owner') %}<a class="tab {{ 'on' if tab == 'soon' }}" href="{{ url_for('archive_page', tab='soon') }}">Скоро в архив<b>{{ soon|length }}</b></a>
   <a class="tab {{ 'on' if tab == 'settings' }}" href="{{ url_for('archive_page', tab='settings') }}">Настройки архива</a>{% endif %}
 </div>
 <script>function selAll(e){document.querySelectorAll('.cb').forEach(function(c){c.checked=e.checked})}</script>
@@ -7993,9 +8109,9 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
     <td><span class="st st-{{ o.status }}">{{ o.status }}</span></td>
     <td class="mute">{{ o.archived_at|dt }}<br>{{ 'автоматически' if o.archive_reason == 'auto' else 'вручную' }}</td>
     <td class="mute">{{ o.fn }} · {{ (o.fsize or 0)|human }}</td>
-    <td style="white-space:nowrap"><a href="{{ url_for('order', oid=o.id) }}">Открыть</a> <button class="ghost" style="margin-left:8px" formaction="{{ url_for('order_restore', oid=o.id) }}">Восстановить</button>{% if user.role == 'manager' %} <button class="ghost" style="margin-left:8px" formaction="{{ url_for('order_pack', oid=o.id) }}" onclick="return confirm('Сжать все файлы заказа №{{ o.id }} в ZIP? Исходные файлы будут удалены.')" title="Сжать все файлы заказа в ZIP">🗜 Сжать файлы</button>{% endif %}</td></tr>{% endfor %}</table>
+    <td style="white-space:nowrap"><a href="{{ url_for('order', oid=o.id) }}">Открыть</a> <button class="ghost" style="margin-left:8px" formaction="{{ url_for('order_restore', oid=o.id) }}">Восстановить</button>{% if user.role in ('manager', 'owner') %} <button class="ghost" style="margin-left:8px" formaction="{{ url_for('order_pack', oid=o.id) }}" onclick="return confirm('Сжать все файлы заказа №{{ o.id }} в ZIP? Исходные файлы будут удалены.')" title="Сжать все файлы заказа в ZIP">🗜 Сжать файлы</button>{% endif %}</td></tr>{% endfor %}</table>
   <button name="action" value="restore">Восстановить выбранные</button>
-  {% if user.role == 'manager' %}<button name="action" value="pack" class="ghost" onclick="return confirm('Сжать все файлы выбранных заказов в ZIP? Исходные файлы будут удалены.')">🗜 Сжать файлы выбранных</button>{% endif %}
+  {% if user.role in ('manager', 'owner') %}<button name="action" value="pack" class="ghost" onclick="return confirm('Сжать все файлы выбранных заказов в ZIP? Исходные файлы будут удалены.')">🗜 Сжать файлы выбранных</button>{% endif %}
   {% else %}<div class="empty">{{ 'Ничего не найдено.' if q else 'В архиве пока пусто. Заказы попадут сюда автоматически после периода без активности или по кнопке «Отправить в архив».' }}</div>{% endif %}
 </div></form>
 
@@ -8244,14 +8360,14 @@ tick();
 <div class="tabs">
   <a class="tab {{ 'on' if not status }}" href="{{ index_url(status='') }}">Все<b>{{ total }}</b></a>
   {% for s in statuses %}<a class="tab {{ 'on' if status == s }}" href="{{ index_url(status=s) }}">{{ s }}<b>{{ counts.get(s, 0) }}</b></a>{% endfor %}
-  {% if user.role == 'manager' %}<button type="button" class="newbtn" onclick="document.getElementById('newdlg').showModal()">+ Новый заказ</button>{% endif %}
+  {% if user.role in ('manager', 'owner') %}<button type="button" class="newbtn" onclick="document.getElementById('newdlg').showModal()">+ Новый заказ</button>{% endif %}
 </div>
 <div class="grid one">
   <div class="box ovbox">
     <form method="get" class="filters">
       {% if status %}<input type="hidden" name="status" value="{{ status }}">{% endif %}
       <input type="search" name="q" value="{{ q }}" placeholder="Поиск: №, название, описание, клиент, телефон">
-      {% if user.role == 'manager' %}<select name="exec" aria-label="Исполнитель"><option value="">Все исполнители</option>
+      {% if user.role in ('manager', 'owner') %}<select name="exec" aria-label="Исполнитель"><option value="">Все исполнители</option>
         <option value="none" {{ 'selected' if ex == 'none' }}>Без исполнителя</option>
         {% for e in execs %}<option value="{{ e.id }}" {{ 'selected' if ex == e.id|string }}>{{ e.full_name }}</option>{% endfor %}</select>
       <select name="due" aria-label="Срок"><option value="">Любой срок</option>
@@ -8259,7 +8375,7 @@ tick();
         <option value="soon" {{ 'selected' if due == 'soon' }}>Срок ≤ {{ SOON_DAYS }} дн.</option>
         <option value="week" {{ 'selected' if due == 'week' }}>Срок до 7 дней</option>
         <option value="none" {{ 'selected' if due == 'none' }}>Без срока</option></select>{% endif %}
-      {% if user.role == 'manager' %}<select name="client" aria-label="Клиент"><option value="">Все клиенты</option>
+      {% if user.role in ('manager', 'owner') %}<select name="client" aria-label="Клиент"><option value="">Все клиенты</option>
         {% for c in cls %}<option value="{{ c.id }}" {{ 'selected' if client == c.id|string }}>{{ c.name }}</option>{% endfor %}</select>
       <select name="has" aria-label="Файлы"><option value="">Любые файлы</option>
         <option value="none" {{ 'selected' if hasf == 'none' }}>Без файлов</option>
@@ -8281,7 +8397,7 @@ tick();
       {% if q or ex or due or client or hasf or status %}<form method="post" action="{{ url_for('filter_save') }}" class="savef"><input type="hidden" name="query" value="{{ saved_query }}"><input name="name" placeholder="Название фильтра" required><button class="ghost" style="color:var(--ink)">★ Сохранить фильтр</button></form>{% endif %}
     </div>
     {% if q or ex or due or client or hasf %}<p class="mute">Найдено: {{ orders|length }} из {{ total }}</p>{% endif %}
-    {% if orders and user.role == 'manager' %}<form id="bulkorders" method="post" action="{{ url_for('orders_bulk') }}" class="bulkbar2">
+    {% if orders and user.role in ('manager', 'owner') %}<form id="bulkorders" method="post" action="{{ url_for('orders_bulk') }}" class="bulkbar2">
       <b>Выбранные:</b>
       <select name="status" aria-label="Новый статус"><option value="">Статус…</option>{% for s in statuses %}<option>{{ s }}</option>{% endfor %}</select>
       <button name="action" value="status">Применить статус</button>
@@ -8289,16 +8405,16 @@ tick();
       <button name="action" value="assign">Назначить</button>
       <button name="action" value="archive" class="ghost" style="color:var(--warn)" onclick="return confirm('Отправить выбранные заказы в архив?')">В архив</button>
     </form>{% endif %}
-    {% if orders %}<table><tr>{% if user.role == 'manager' %}<th><input type="checkbox" aria-label="Выбрать все" onclick="document.querySelectorAll('.osel').forEach(function(c){c.checked=this.checked},this)"></th>{% endif %}<th>№</th><th>Заказ</th><th>Исполнитель</th><th>Срок</th><th>Статус</th><th>Файлы<br><span class="mute">мат./гот./исх.</span></th><th>Задачи</th><th>Портфолио</th></tr>
+    {% if orders %}<table><tr>{% if user.role in ('manager', 'owner') %}<th><input type="checkbox" aria-label="Выбрать все" onclick="document.querySelectorAll('.osel').forEach(function(c){c.checked=this.checked},this)"></th>{% endif %}<th>№</th><th>Заказ</th><th>Исполнитель</th><th>Срок</th><th>Статус</th><th>Файлы<br><span class="mute">мат./гот./исх.</span></th><th>Задачи</th><th>Портфолио</th></tr>
     {% set ns = namespace(prev=None) %}
     {% for o in orders %}{% set _cname = (cmap.get(o.client_id).name if cmap.get(o.client_id) else (o.client or 'Клиент не указан')) %}{% if group and _cname != ns.prev %}<tr class="client-group"><td colspan="9"><b>{{ _cname }}</b> <span class="mute">· {{ client_counts.get(_cname.lower(), 0) }} заказ(ов)</span></td></tr>{% set ns.prev = _cname %}{% endif %}{% set d = due_info(o) %}<tr data-href="{{ url_for('order', oid=o.id) }}">
-      {% if user.role == 'manager' %}<td><input type="checkbox" class="osel" form="bulkorders" name="ids" value="{{ o.id }}" aria-label="Выбрать заказ №{{ o.id }}" onclick="event.stopPropagation()"></td>{% endif %}
+      {% if user.role in ('manager', 'owner') %}<td><input type="checkbox" class="osel" form="bulkorders" name="ids" value="{{ o.id }}" aria-label="Выбрать заказ №{{ o.id }}" onclick="event.stopPropagation()"></td>{% endif %}
       <td>{{ o.id }}</td>
       <td><div class="who">{{ avatar(cmap.get(o.client_id)) }}<div><a href="{{ url_for('order', oid=o.id) }}"><b>{{ o.title }}</b></a><br><span class="mute">{{ '★ ' if regs.get(o.client_id) }}{% if cmap.get(o.client_id) and not o.archived %}<a href="{{ url_for('client', cid=o.client_id) }}" title="Карточка клиента">{{ o.client }}</a>{% if cmap[o.client_id].phone %} · {{ cmap[o.client_id].phone }}{% endif %}{% else %}{{ o.client or 'Клиент не указан' }}{% endif %}</span></div></div></td>
       <td>{{ names.get(o.assignee_id) or '—' }}</td>
       <td>{{ o.deadline or '—' }}{% if d %}<span class="due {{ d[0] }}">{{ d[1] }}</span>{% endif %}</td>
       <td><span class="st st-{{ o.status }}">{{ o.status }}</span>
-        {% if user.role != 'viewer' and (user.role == 'manager' or o.status != 'Выполнен') %}<form class="stform" method="post" action="{{ url_for('set_status', oid=o.id) }}">
+        {% if user.role != 'viewer' and (user.role in ('manager', 'owner') or o.status != 'Выполнен') %}<form class="stform" method="post" action="{{ url_for('set_status', oid=o.id) }}">
           <input type="hidden" name="next" value="{{ request.full_path.rstrip('?') }}">
           <select name="status" aria-label="Сменить статус заказа №{{ o.id }}" onchange="this.form.submit()">
             {% if o.status not in my_statuses %}<option value="" selected disabled>—</option>{% endif %}
@@ -8312,10 +8428,10 @@ tick();
       {% set tc = tcounts.get(o.id) %}<td>{% if tc %}<a href="{{ url_for('order', oid=o.id) }}#sec-tasks" title="Задачи заказа">{{ tc[0] }}/{{ tc[1] }}</a>{% else %}<span class="mute">—</span>{% endif %}</td>
       <td>{% if port %}<a class="pfc ok" href="{{ url_for('order', oid=o.id) }}#portfolio" title="Портфолио заказа">✔ {{ port }}</a>{% elif o.status == 'Выполнен' %}<a class="pfc no" href="{{ url_for('order', oid=o.id) }}#portfolio" title="Заказ выполнен, портфолио не загружено">✖ нет</a>{% else %}<a class="mute" href="{{ url_for('order', oid=o.id) }}#portfolio" title="Портфолио не загружено">—</a>{% endif %}</td></tr>    {% endfor %}</table>
     {% if pages > 1 %}<div class="pager"><a class="tab {{ 'off' if page <= 1 }}" href="{{ purl(page - 1) if page > 1 else '#' }}">←</a><span class="mute">Страница {{ page }} из {{ pages }}</span><a class="tab {{ 'off' if page >= pages }}" href="{{ purl(page + 1) if page < pages else '#' }}">→</a><span class="mute">по {{ per }} на странице</span></div>{% endif %}
-    {% else %}{{ emptybox('Заказов нет. Создайте первый кнопкой «+ Новый заказ».' if user.role == 'manager' else 'Вам пока не назначены заказы.') }}{% endif %}
+    {% else %}{{ emptybox('Заказов нет. Создайте первый кнопкой «+ Новый заказ».' if user.role in ('manager', 'owner') else 'Вам пока не назначены заказы.') }}{% endif %}
   </div>
 </div>
-{% if user.role == 'manager' %}
+{% if user.role in ('manager', 'owner') %}
 <dialog id="newdlg" class="dlg">
   <form method="post" action="{{ url_for('new') }}" enctype="multipart/form-data">
     <div class="dlg-h"><h2>Новый заказ</h2><button type="button" class="dlg-x" onclick="this.closest('dialog').close()" aria-label="Закрыть">✕</button></div>
@@ -8386,7 +8502,7 @@ tick();
       <option value="soon" {{ 'selected' if due == 'soon' }}>Срок ≤ {{ SOON_DAYS }} дн.</option>
       <option value="week" {{ 'selected' if due == 'week' }}>Срок до 7 дней</option>
       <option value="none" {{ 'selected' if due == 'none' }}>Без срока</option></select>
-    {% if user.role == 'manager' %}<select name="assignee" aria-label="Исполнитель"><option value="">Все исполнители</option>
+    {% if user.role in ('manager', 'owner') %}<select name="assignee" aria-label="Исполнитель"><option value="">Все исполнители</option>
       <option value="none" {{ 'selected' if assignee == 'none' }}>Без исполнителя</option>
       {% for u in users %}<option value="{{ u.id }}" {{ 'selected' if assignee == u.id|string }}>{{ u.full_name }}</option>{% endfor %}</select>{% endif %}
     <input type="search" name="q" value="{{ q }}" placeholder="Поиск: задача, описание, заказ">
@@ -8413,15 +8529,15 @@ tick();
         {% for s in TASK_STATUSES %}<option {{ 'selected' if s == t.status }}>{{ s }}</option>{% endfor %}</select>
       <noscript><button>✓</button></noscript></form></td>
     <td style="white-space:nowrap">
-      {% if user.role == 'manager' or t.created_by == user.id or t.assignee_id == user.id %}
+      {% if user.role in ('manager', 'owner') or t.created_by == user.id or t.assignee_id == user.id %}
       <button type="button" class="ib" onclick="document.getElementById('edittask{{ t.id }}').showModal()" title="Редактировать">✎</button>
       {% endif %}
-      {% if user.role == 'manager' or t.created_by == user.id %}
+      {% if user.role in ('manager', 'owner') or t.created_by == user.id %}
       <form method="post" action="{{ url_for('task_delete', tid=t.id) }}" style="display:inline" onsubmit="return confirm('Удалить задачу?')"><input type="hidden" name="next" value="{{ request.full_path.rstrip('?') }}"><button class="ib ghost" title="Удалить">✕</button></form>
       {% endif %}
     </td>
   </tr>
-  {% if user.role == 'manager' or t.created_by == user.id or t.assignee_id == user.id %}
+  {% if user.role in ('manager', 'owner') or t.created_by == user.id or t.assignee_id == user.id %}
   <dialog id="edittask{{ t.id }}" class="dlg">
     <form method="post" action="{{ url_for('task_edit', tid=t.id) }}">
       <input type="hidden" name="next" value="{{ request.full_path.rstrip('?') }}">
@@ -8476,7 +8592,7 @@ tick();
   <td class="mute">{{ names.get(o.assignee_id) or '—' }}</td>
   <td><span class="st st-{{ o.status }}">{{ o.status }}</span></td>
   <td>{% if user.role != 'viewer' %}<form method="post" action="{{ url_for('set_status', oid=o.id) }}" style="margin:0"><input type="hidden" name="next" value="{{ url_for('today_page') }}">
-    <select name="status" onchange="this.form.submit()" style="width:auto;padding:2px 5px;font-size:12px">{% for s in (statuses if user.role == 'manager' else ['В работе','На проверке']) %}<option {{ 'selected' if s == o.status }}>{{ s }}</option>{% endfor %}</select></form>{% endif %}</td></tr>{% endif %}{% endfor %}</table>
+    <select name="status" onchange="this.form.submit()" style="width:auto;padding:2px 5px;font-size:12px">{% for s in (statuses if user.role in ('manager', 'owner') else ['В работе','На проверке']) %}<option {{ 'selected' if s == o.status }}>{{ s }}</option>{% endfor %}</select></form>{% endif %}</td></tr>{% endif %}{% endfor %}</table>
 {% else %}<div class="empty">На ближайшую неделю сроков нет. Так держать.</div>{% endif %}</div>
 <div class="box"><h2>Задачи по срокам</h2>
 {% if tasks %}<table><tr><th>Задача</th><th>Заказ</th><th>Исполнитель</th><th>Срок</th><th>Статус</th></tr>
@@ -8543,6 +8659,7 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
   <div><span>Целостность базы</span><b style="color:{{ 'var(--warn)' if d.integrity != 'целая' else 'inherit' }}">{{ d.integrity }}</b></div>
   <div><span>Свободно на диске данных</span><b style="color:{{ 'var(--warn)' if not d.free_ok else 'inherit' }}">{{ d.free }}</b></div></div>
   <p class="mute" style="margin-bottom:0">Проверка только читает данные и ничего не удаляет.</p>
+  <p><a class="btn" href="{{ url_for('diagnostics_bundle') }}">Скачать архив для поддержки</a></p>
   {% if d.journal != 'WAL' %}<p class="alert soon" style="margin:10px 0 0">Журнал базы не WAL. Так бывает на сетевом диске. Это работает, но базу лучше держать на локальном диске.</p>{% endif %}
   {% if not d.free_ok %}<p class="alert late" style="margin:10px 0 0">На диске данных меньше 1 ГБ. Освободите место: без него снимки и файлы не сохранятся.</p>{% endif %}</div>
 <div class="box"><h2>Файлы, которых нет на диске</h2>
@@ -8556,7 +8673,7 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
   {% else %}<div class="empty">Лишних файлов нет.</div>{% endif %}</div>
 
 {% else %}
-{% set d = due_info(o) %}{% set mgr = user.role == 'manager' %}
+{% set d = due_info(o) %}{% set mgr = user.role in ('manager', 'owner') %}
 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;flex-wrap:wrap">
   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
     <p style="margin:0"><a href="{{ url_for('index') }}">← Все заказы</a></p>
@@ -8719,7 +8836,7 @@ tick();setInterval(tick,1000);})();
           <select class="fsort" aria-label="Сортировка"><option value="new">Новые сверху</option><option value="old">Старые сверху</option><option value="name">По имени</option><option value="size">По размеру</option></select>{% endif %}
           <span class="fmode"><button type="button" data-m="list" title="Список" aria-label="Список">☰</button><button type="button" data-m="cards" title="Карточки" aria-label="Карточки">▦</button></span>
           {% if list %}<a class="tl" href="{{ url_for('section_zip', oid=o.id, kind=kind) }}" title="Скачать все файлы раздела одним архивом">⬇ ZIP</a>{% endif %}
-          {% if list and o.archived and user.role == 'manager' %}<form method="post" action="{{ url_for('section_pack', oid=o.id, kind=kind) }}" style="display:inline" onsubmit="return confirm('Сжать все файлы раздела в один ZIP в этой же папке? Исходные файлы будут удалены.')"><button class="tl" title="Сжать все файлы раздела в один ZIP в этой же папке и удалить исходники">🗜 Сжать всё</button></form>{% endif %}
+          {% if list and o.archived and user.role in ('manager', 'owner') %}<form method="post" action="{{ url_for('section_pack', oid=o.id, kind=kind) }}" style="display:inline" onsubmit="return confirm('Сжать все файлы раздела в один ZIP в этой же папке? Исходные файлы будут удалены.')"><button class="tl" title="Сжать все файлы раздела в один ZIP в этой же папке и удалить исходники">🗜 Сжать всё</button></form>{% endif %}
           {% if local %}<form method="post" action="{{ url_for('section_folder', oid=o.id, kind=kind) }}" style="display:inline"><button class="tl" title="Открыть папку раздела на компьютере">📂 Папка</button></form>{% endif %}
         </div></div>
       <div class="sec-body">
@@ -8730,7 +8847,7 @@ tick();setInterval(tick,1000);})();
         <button name="action" value="copy">Копировать в…</button>
         {% if may_delete %}<button name="action" value="move">Переместить в…</button>{% endif %}{% endif %}
         <button name="action" value="zip" class="plain">⬇ ZIP</button>
-        {% if user.role == 'manager' %}{% if o.archived %}<button name="action" value="pack" class="plain" onclick="return confirm('Сжать выбранные файлы в один ZIP в этой же папке? Исходные файлы будут удалены.')" title="Все выбранные файлы в один ZIP, исходники удаляются">🗜 В один ZIP</button>
+        {% if user.role in ('manager', 'owner') %}{% if o.archived %}<button name="action" value="pack" class="plain" onclick="return confirm('Сжать выбранные файлы в один ZIP в этой же папке? Исходные файлы будут удалены.')" title="Все выбранные файлы в один ZIP, исходники удаляются">🗜 В один ZIP</button>
         <button name="action" value="pack_each" class="plain" onclick="return confirm('Сжать каждый выбранный файл в отдельный ZIP? Исходные файлы будут удалены.')" title="Каждый файл в свой ZIP, исходники удаляются">🗜 Каждый в свой ZIP</button>{% endif %}
         <button name="action" value="unpack" class="plain" onclick="return confirm('Распаковать выбранные ZIP-файлы в эту же папку? Сами архивы будут удалены.')" title="Распаковать выбранные ZIP-файлы">📦 Распаковать</button>{% endif %}
         {% if may_delete and not o.archived %}<button name="action" value="delete" class="ghost" onclick="return confirm('Удалить выбранные файлы?')">Удалить</button>{% endif %}
@@ -8751,11 +8868,11 @@ tick();setInterval(tick,1000);})();
               {% if local %}<form method="post" action="{{ url_for('file_open', fid=f.id) }}"><button>🖥 Открыть на компьютере</button></form>
               <form method="post" action="{{ url_for('file_open', fid=f.id, mode='reveal') }}"><button>📂 Показать в папке</button></form>
               <button type="button" data-path="{{ fpath(o, f) }}" onclick="copyPath(this)">📋 Копировать путь</button>{% endif %}
-              {% if user.role == 'manager' %}{% if f.name.lower().endswith('.zip') %}<form method="post" action="{{ url_for('files_bulk', oid=o.id) }}" onsubmit="return confirm('Распаковать архив в эту же папку? Сам архив будет удалён.')"><input type="hidden" name="ids" value="{{ f.id }}"><input type="hidden" name="action" value="unpack"><button>📦 Распаковать</button></form>
+              {% if user.role in ('manager', 'owner') %}{% if f.name.lower().endswith('.zip') %}<form method="post" action="{{ url_for('files_bulk', oid=o.id) }}" onsubmit="return confirm('Распаковать архив в эту же папку? Сам архив будет удалён.')"><input type="hidden" name="ids" value="{{ f.id }}"><input type="hidden" name="action" value="unpack"><button>📦 Распаковать</button></form>
               {% elif o.archived %}<form method="post" action="{{ url_for('files_bulk', oid=o.id) }}" onsubmit="return confirm('Сжать файл в ZIP в этой же папке? Исходный файл будет удалён.')"><input type="hidden" name="ids" value="{{ f.id }}"><input type="hidden" name="action" value="pack_each"><button>🗜 Сжать в ZIP</button></form>{% endif %}{% endif %}
               {% if kind != 'source' and 'source' in target_kinds %}<form method="post" action="{{ url_for('files_bulk', oid=o.id) }}"><input type="hidden" name="ids" value="{{ f.id }}"><input type="hidden" name="action" value="copy"><input type="hidden" name="target" value="source"><button>➕ В исходники портфолио</button></form>{% endif %}
               <form method="get" action="{{ url_for('preflight_page', fid=f.id) }}"><button>🔍 Техконтроль макета</button></form>
-              {% if user.role == 'manager' %}<form method="get" action="{{ url_for('compare_versions', fid=f.id) }}"><button>🆚 Сравнить версии</button></form>{% endif %}
+              {% if user.role in ('manager', 'owner') %}<form method="get" action="{{ url_for('compare_versions', fid=f.id) }}"><button>🆚 Сравнить версии</button></form>{% endif %}
               {% if may_delete and not o.archived %}<form method="post" action="{{ url_for('file_rename', fid=f.id) }}"><input type="hidden" name="name"><button type="button" data-name="{{ f.name }}" onclick="renameFile(this)">✎ Переименовать</button></form>
               <form method="post" action="{{ url_for('delete_file', fid=f.id) }}" onsubmit="return confirm('Удалить файл?')"><button class="danger">🗑 Удалить</button></form>{% endif %}
             </div></details>
@@ -8909,7 +9026,7 @@ tick();setInterval(tick,1000);})();
       <input name="days" inputmode="numeric" value="{{ o.repeat_days or 7 }}" aria-label="Срок копии, дней" style="max-width:120px">
       <button class="ghost" style="color:var(--ink);margin:0">Создать копию заказа (задачи и КП переносятся)</button></form>
     <form method="post" action="{{ url_for('open_folder', oid=o.id) }}"><button class="ghost" style="margin-bottom:12px">Открыть папку заказа</button></form>
-    {% if user.role == 'manager' %}<form method="post" action="{{ url_for('share_order', oid=o.id) }}"><button class="ghost" style="margin-bottom:12px">Поделиться с клиентом (ссылка)</button></form>{% endif %}
+    {% if user.role in ('manager', 'owner') %}<form method="post" action="{{ url_for('share_order', oid=o.id) }}"><button class="ghost" style="margin-bottom:12px">Поделиться с клиентом (ссылка)</button></form>{% endif %}
     <div id="share" style="margin-bottom:12px;padding:10px;background:var(--panel);border:1px solid var(--line);border-radius:8px">
       <b>Ссылка для клиента</b>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
