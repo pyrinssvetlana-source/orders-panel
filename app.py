@@ -127,7 +127,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.17.3"
+APP_VERSION = "3.17.4"
 SCHEMA_VERSION = 7                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
@@ -620,83 +620,19 @@ def owner_log_add(action, machine="", days=None, expiry="", key="", note=""):
 @app.route("/owner")
 @owner_only
 def owner_page():
-    from flask import get_flashed_messages
     key_path = None
     for p in _owner_key_paths():
         if p.is_file():
             key_path = str(p); break
-    _msgs = "".join(f"<div class='box ok'>{m}</div>" for m in get_flashed_messages())
-    _readonly = load_settings().get("READ_ONLY") == "1"
+    readonly = load_settings().get("READ_ONLY") == "1"
     try:
-        _log_rows = db().execute("SELECT * FROM owner_log ORDER BY id DESC LIMIT 20").fetchall()
+        log_rows = db().execute("SELECT * FROM owner_log ORDER BY id DESC LIMIT 20").fetchall()
     except Exception:
-        _log_rows = []
-    _log_html = "<div class='box'><h2>Журнал действий владельца</h2>"
-    if _log_rows:
-        _log_html += "<table><tr><th>Когда</th><th>Кто</th><th>Действие</th><th>Машина</th><th>Срок</th><th>Ключ</th><th>Примечание</th></tr>"
-        for r in _log_rows:
-            _log_html += (f"<tr><td>{_html.escape(str(r['at'] or ''))}</td>"
-                          f"<td>{_html.escape(str(r['who'] or ''))}</td>"
-                          f"<td>{_html.escape(str(r['action'] or ''))}</td>"
-                          f"<td>{_html.escape(str(r['machine'] or ''))}</td>"
-                          f"<td>{_html.escape(str(r['expiry'] or r['days'] or ''))}</td>"
-                          f"<td>{_html.escape(str(r['key_hash'] or ''))}</td>"
-                          f"<td>{_html.escape(str(r['note'] or ''))}</td></tr>")
-        _log_html += "</table>"
-    else:
-        _log_html += "<p class='mute'>Пока нет записей.</p>"
-    _log_html += "</div>"
-    html = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>Владелец — ключи</title>
-<style>body{{font-family:sans-serif;max-width:900px;margin:24px auto;padding:0 16px}}
-.box{{border:1px solid #ccc;border-radius:8px;padding:16px;margin:12px 0}}
-input,textarea,select{{width:100%;padding:8px;margin:6px 0;box-sizing:border-box}}
-button{{padding:8px 14px;margin-top:6px}}
-pre{{background:#f4f4f4;padding:10px;border-radius:6px;white-space:pre-wrap;word-break:break-all}}
-</style></head><body>
-<h1>Раздел владельца</h1>
-<p>Здесь вы генерируете лицензионные ключи и проверяете их. Приватный ключ: {key_path or 'не найден'}</p>
-{_msgs}
-<div class='box'><h2>Загрузить приватный ключ</h2>
-<form method='post' action='{url_for("owner_keyfile")}' enctype='multipart/form-data'>
-<input type='file' name='keyfile' required>
-<input type='password' name='password' placeholder='Пароль приватного ключа' required>
-<button type='submit'>Загрузить</button></form>
-<p class='mute'>Файл сохранится в папку данных как owner_private.pem.</p></div>
-<div class='box'><h2>Сгенерировать ключ</h2>
-<form method='post' action='{url_for("owner_keygen")}'>
-<label>Machine ID покупателя</label><input name='machine' required placeholder='например 26bd6a2735a19e777cde01d1'>
-<label>Срок (дней)</label><input name='days' type='number' value='365' min='1' required>
-<label>Пароль приватного ключа</label><input type='password' name='password' required>
-<button type='submit'>Сгенерировать</button></form>
-{_owner_result_html()}</div>
-<div class='box'><h2>Режим только чтения</h2>
-<p class='mute'>Для поддержки: страницы открываются, но изменения не сохраняются.</p>
-<form method='post' action='{url_for("owner_readonly")}'>
-<input type='hidden' name='on' value='{0 if _readonly else 1}'>
-<button type='submit'>{'Выключить' if _readonly else 'Включить'}</button></form></div>
-<div class='box'><h2>Проверить ключ</h2>
-<form method='post' action='{url_for("owner_verify")}'>
-<label>Ключ</label><textarea name='key' rows='3' required></textarea>
-<label>Machine ID (необязательно)</label><input name='machine'>
-<button type='submit'>Проверить</button></form>
-{_owner_verify_html()}</div>
-{_log_html}
-<p><a href='{url_for("index")}'>← Назад к заказам</a></p>
-</body></html>"""
-    return html
-
-
-def _flash_html():
-    # простой вывод последнего flash через session не нужен; возвращаем пусто
-    return ""
-
-
-def _owner_result_html():
-    return getattr(g, "_owner_result", "") or ""
-
-
-def _owner_verify_html():
-    return getattr(g, "_owner_verify", "") or ""
+        log_rows = []
+    key_info = session.pop("owner_key", None)
+    verify_info = session.pop("owner_verify", None)
+    return render("owner", key_path=key_path, readonly=readonly, log_rows=log_rows,
+                  key_info=key_info, verify_info=verify_info)
 
 
 @app.route("/owner/keyfile", methods=["POST"])
@@ -750,9 +686,8 @@ def owner_keygen():
     sig = priv.sign(raw)
     key = "OPS2-" + _b64url_local(raw) + "." + _b64url_local(sig)
     owner_log_add("keygen", machine=machine, days=days, expiry=expiry, key=key)
-    g._owner_result = "<div class='box ok'><h3>Ключ сгенерирован</h3><pre>%s</pre><p>Срок до %s</p></div>" % (key, expiry)
-    # store in session for display after redirect? use flash with key
-    flash("Ключ: " + key)
+    session["owner_key"] = {"key": key, "expiry": expiry, "machine": machine}
+    flash("Ключ сгенерирован. Срок до %s" % expiry)
     return redirect(url_for("owner_page"))
 
 
@@ -780,9 +715,11 @@ def owner_verify():
     ok, res = verify_license_key(key, mid)
     owner_log_add("verify", machine=mid, note=("валиден" if ok else str(res)))
     if ok:
-        flash("Ключ валиден: %s" % res)
+        note = "Ключ валиден. Срок до %s, машина %s" % (res.get("expiry"), res.get("machine"))
     else:
-        flash("Ключ не валиден: %s" % res)
+        note = "Ключ не валиден: %s" % res
+    session["owner_verify"] = {"ok": ok, "text": note}
+    flash(note)
     return redirect(url_for("owner_page"))
 
 
@@ -1693,7 +1630,9 @@ SECTIONS = {"index": "Заказы", "dashboard": "Дашборд", "tasks_page"
             "trash_page": "Корзина", "quote_page": "Коммерческое предложение", "compare_versions": "Сравнение версий",
             "share_log": "Журнал доступа", "brief_page": "Заявка", "client_portal": "Личный кабинет", "preflight_page": "Техконтроль",
             "documents_page": "Документы и долги", "workload_page": "Загрузка сотрудников", "search_page": "Поиск",
-            "import_page": "Импорт и выгрузка", "pay_page": "Оплата"}
+            "import_page": "Импорт и выгрузка", "pay_page": "Оплата",
+            "owner_page": "Владелец", "owner_keyfile": "Владелец", "owner_keygen": "Владелец",
+            "owner_readonly": "Владелец", "owner_verify": "Владелец", "settings_license_page": "Лицензии"}
 
 @app.context_processor
 def inject_section():
@@ -1711,6 +1650,7 @@ def inject_section():
         name, parent = (nm["name"] if nm else "Клиент"), ("Клиенты", url_for("clients"))
     elif ep == "quote_page":
         name, parent = f"КП по заказу №{va.get('oid')}", ("Заказы", url_for("index"))
+    elif ep == "settings_license_page": name, parent = "Лицензии", ("Настройки", url_for("settings_page"))
     elif ep == "update_build_page": name, parent = "Сборка обновления", ("Обновление", url_for("update_page"))
     else: name = SECTIONS.get(ep)
     return {"section": name, "section_parent": parent}
@@ -3879,6 +3819,14 @@ def license_status_page():
     st, info = license_status()
     return {"state": st, "info": info}
 
+def _fmt_date(raw):
+    """Дата ISO в вид ДД.ММ.ГГГГ. Пустая строка, если даты нет."""
+    raw = str(raw or "").strip()
+    try:
+        return datetime.fromisoformat(raw).strftime("%d.%m.%Y")
+    except ValueError:
+        return raw[:10]
+
 @app.route("/settings/license", methods=["GET", "POST"])
 @manager_only
 def settings_license_page():
@@ -3919,19 +3867,23 @@ def settings_license_page():
                 flash("Лицензия сброшена, пробный период начат заново")
             except Exception as e:
                 flash(f"Ошибка: {e}")
-    body = (f"<h2>Подписка и лицензии</h2>"
-            f"<p class='mute'>Статус этой установки: <b>{_html.escape(st)}</b> "
-            f"{(_html.escape(str(info)) if info else '')}</p>"
-            f"<p class='mute'>Идентификатор этой машины: <code>{_html.escape(mid_self)}</code></p>"
-            f"<p class='mute'>Ключи генерируются инструментом <code>keygen/keygen.py</code> на ПК вендора.</p>"
-            f"<form method=post>"
-            f"<input type=hidden name=action value=set_trial>"
-            f"<label>Срок пробного периода (дней)</label>"
-            f"<input name=trial_days type=number value='{int(info.get('days', 14) if isinstance(info, dict) else 14)}' min=0>"
-            f"<button>Сохранить</button></form>"
-            f"<hr><form method=post><input type=hidden name=action value=reset>"
-            f"<button style='background:#dc2626'>Сбросить лицензию (начать пробный период заново)</button></form>")
-    return simple_page("Лицензии", body)
+    until = _fmt_date(info.get("until"))
+    if st == "trial":
+        status_title = "Пробный период"
+        facts = [("Начало пробного периода", _fmt_date(info.get("started")) or "—"),
+                 ("Срок", "%s дн." % (info.get("days") or 0)),
+                 ("Осталось", "%s дн." % max(0, int(info.get("left") or 0)))]
+    elif st == "licensed":
+        status_title = "Лицензия активна"
+        facts = [("Действует до", until)] if until else []
+    else:
+        status_title = "Срок истёк"
+        facts = [("Был до", until)] if until else []
+    note = ""
+    if info.get("reason") == "machine-mismatch":
+        note = "Ключ выдан для другой машины: %s" % (info.get("machine") or "?")
+    return render("license", st=st, info=info or {}, mid=mid_self, facts=facts,
+                  note=note, status_title=status_title)
 
 @app.route("/settings/general")
 @manager_only
@@ -8685,6 +8637,70 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
       <td>{{ '✔' if r.ok else '✖' }}</td><td class="mute">{{ r.note or '' }}</td></tr>{% endfor %}</table></div>
     {% if not rows %}<div class="empty">Записей пока нет.</div>{% endif %}</div>
 </div>
+{% elif view == 'owner' %}
+<p class="mute">Раздел владельца: здесь вы генерируете лицензионные ключи и проверяете их.</p>
+<div class="grid">
+  <form class="box" method="post" action="{{ url_for('owner_keygen') }}" style="margin-bottom:0"><h2>Сгенерировать ключ</h2>
+    <p class="mute">Ключ получит покупатель. Его Machine ID показан в разделе «Лицензии».</p>
+    <label>Machine ID покупателя</label><input name="machine" required placeholder="26bd6a2735a19e777cde01d1">
+    <label>Срок (дней)</label><input name="days" type="number" value="365" min="1" required>
+    <label>Пароль приватного ключа</label><input type="password" name="password" required>
+    <button>Сгенерировать</button></form>
+  <div>
+    <div class="box"><h2>Приватный ключ</h2>
+      <p class="path" style="margin:0 0 4px">{{ key_path or 'не найден' }}</p>
+      <form method="post" action="{{ url_for('owner_keyfile') }}" enctype="multipart/form-data">
+        <label>Файл ключа (owner_private.pem)</label><input type="file" name="keyfile" required>
+        <label>Пароль приватного ключа</label><input type="password" name="password" required>
+        <button>Загрузить</button></form>
+      <p class="mute" style="margin-bottom:0">Файл сохранится в папку данных как owner_private.pem.</p></div>
+    <div class="box"><h2>Режим только чтения</h2>
+      <p class="mute" style="margin-top:0">Для поддержки: страницы открываются, но изменения не сохраняются.</p>
+      <p>Сейчас: {% if readonly %}<b style="color:var(--accent)">включён</b>{% else %}<b>выключен</b>{% endif %}</p>
+      <form method="post" action="{{ url_for('owner_readonly') }}" style="margin:0">
+        <input type="hidden" name="on" value="{{ 0 if readonly else 1 }}">
+        <button{% if readonly %} class="ghost" style="color:var(--warn)"{% endif %}>{{ 'Выключить' if readonly else 'Включить' }}</button></form></div>
+  </div>
+</div>
+{% if key_info %}<div class="box"><h2>Ключ сгенерирован</h2>
+  <p class="mute" style="margin-top:0">Machine ID: <code>{{ key_info.machine }}</code> · срок до <b>{{ key_info.expiry }}</b></p>
+  <pre class="path" id="newkey" style="background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;white-space:pre-wrap">{{ key_info.key }}</pre>
+  <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('newkey').textContent)">Копировать</button></div>{% endif %}
+<div class="box"><h2>Проверить ключ</h2>
+  {% if verify_info %}<p class="alert {{ 'soon' if verify_info.ok else 'late' }}" style="margin-top:0">{{ verify_info.text }}</p>{% endif %}
+  <form method="post" action="{{ url_for('owner_verify') }}">
+    <label>Ключ</label><textarea name="key" rows="3" required style="font-family:Consolas,monospace"></textarea>
+    <label>Machine ID (необязательно)</label><input name="machine" placeholder="если пусто — эта машина">
+    <button>Проверить</button></form></div>
+<div class="box wrap"><h2>Журнал действий владельца</h2>
+  {% if log_rows %}<table><tr><th>Когда</th><th>Кто</th><th>Действие</th><th>Машина</th><th>Срок</th><th>Ключ</th><th>Примечание</th></tr>
+  {% for r in log_rows %}<tr><td class="mute" style="white-space:nowrap">{{ r.at or '' }}</td><td>{{ r.who or '' }}</td><td>{{ r.action or '' }}</td>
+    <td class="path">{{ r.machine or '—' }}</td><td>{{ r.expiry or r.days or '—' }}</td><td class="path">{{ r.key_hash or '—' }}</td><td class="mute">{{ r.note or '' }}</td></tr>{% endfor %}</table>
+  {% else %}<div class="empty">Пока нет записей.</div>{% endif %}</div>
+
+{% elif view == 'license' %}
+<div class="grid">
+  <div class="box" style="margin-bottom:0"><h2>Подписка и лицензии</h2>
+    <div class="kpi"><div><span>Статус</span><b style="color:{{ 'var(--warn)' if st != 'licensed' else 'var(--accent)' }}">{{ status_title }}</b></div>
+      {% for k, v in facts %}<div><span>{{ k }}</span><b>{{ v }}</b></div>{% endfor %}</div>
+    {% if note %}<p class="alert late">{{ note }}</p>{% endif %}
+    <p class="mute" style="margin-bottom:0">Идентификатор этой машины: <code id="licmid">{{ mid }}</code>
+      <button type="button" class="ghost" style="color:var(--ink)" onclick="navigator.clipboard.writeText(document.getElementById('licmid').textContent)">Копировать</button></p></div>
+  <div>
+    <form class="box" method="post"><h2>Пробный период</h2>
+      <p class="mute" style="margin-top:0">Сколько дней даётся новой установке.</p>
+      <input type="hidden" name="action" value="set_trial">
+      <label>Срок (дней)</label><input name="trial_days" type="number" value="{{ info.get('days', 14) if info is mapping and info.get('days') is not none else 14 }}" min="1">
+      <button>Сохранить</button></form>
+    <div class="box"><h2>Сброс</h2>
+      <p class="mute" style="margin-top:0">Начнёт пробный период заново и снимет ключ.</p>
+      <form method="post" style="margin:0" onsubmit="return confirm('Сбросить лицензию и начать пробный период заново?')">
+        <input type="hidden" name="action" value="reset">
+        <button class="ghost" style="color:var(--warn)">Сбросить лицензию</button></form></div>
+  </div>
+</div>
+<p class="mute">Покупатель вводит ключ на странице «Подписка» при входе. Ключи генерируются в разделе «Владелец».</p>
+
 {% elif view == 'diagnostics' %}
 <div class="box"><h2>Состояние файлов</h2>
   <div class="kpi"><div><span>Версия</span><b>{{ d.version }}</b></div><div><span>Лицензия</span><b>{{ d.license }}</b></div><div><span>Файлов в базе</span><b>{{ d.missing|length + 0 }}</b></div><div><span>Нет на диске</span><b style="color:{{ 'var(--warn)' if d.missing else 'inherit' }}">{{ d.missing|length }}</b></div>
