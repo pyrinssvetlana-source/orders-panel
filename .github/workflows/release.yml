@@ -36,8 +36,24 @@ jobs:
       - name: Build installer
         run: python build_installer.py
 
+      - name: Prepare signing key
+        shell: pwsh
+        env:
+          KEY_PEM: ${{ secrets.ORDERS_PANEL_KEY_PEM }}
+        run: |
+          if (-not $env:KEY_PEM) { Write-Host "Секрет ORDERS_PANEL_KEY_PEM не задан - релиз выйдет без подписи"; exit 0 }
+          New-Item -ItemType Directory -Force keygen/keys | Out-Null
+          [IO.File]::WriteAllBytes("keygen/keys/private.pem", [Convert]::FromBase64String($env:KEY_PEM))
+
       - name: Prepare update package
-        run: python make_update.py "Release ${{ github.ref_name }}"
+        shell: pwsh
+        env:
+          ORDERS_PANEL_KEY_PASSWORD: ${{ secrets.ORDERS_PANEL_KEY_PASSWORD }}
+        run: |
+          $notes = git log -1 --pretty=%s
+          python make_update.py "$notes"
+          $m = Get-Content updates/version.json -Raw | ConvertFrom-Json
+          if ($m.sig) { Write-Host "version.json подписан" } else { Write-Host "ВНИМАНИЕ: version.json без подписи" }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

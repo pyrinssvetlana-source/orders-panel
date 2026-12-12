@@ -17,6 +17,8 @@ settings.json
 *.log
 startup.log
 error.log
+instance.json
+update_health.json
 
 # Update packages (binary artifacts)
 update/

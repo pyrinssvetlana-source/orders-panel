@@ -127,7 +127,8 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.17.5"
+APP_VERSION = "3.18.0"
+APP_STARTED = datetime.now()
 SCHEMA_VERSION = 7                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
@@ -857,6 +858,9 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, who TEXT, action TEXT,
             machine TEXT, days INTEGER, expiry TEXT, key_hash TEXT, note TEXT);
 
+        CREATE TABLE IF NOT EXISTS ui_prefs(
+            user_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated TEXT,
+            PRIMARY KEY(user_id, key));
         CREATE TABLE IF NOT EXISTS pay_links(
             id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, token TEXT UNIQUE,
             amount REAL, created TEXT, reported TEXT, note TEXT, who TEXT);
@@ -1145,7 +1149,7 @@ def apply_update(new_exe):
 def load_user():
     g.user = None
     if "_csrf" not in session: session["_csrf"] = secrets.token_urlsafe(24)
-    if request.endpoint in ("static", "pwa_manifest", "pwa_sw", "pwa_icon"): return
+    if request.endpoint in ("static", "pwa_manifest", "pwa_sw", "pwa_icon", "pwa_offline"): return
     if (request.path.startswith("/s/") or request.path.startswith("/brief")
             or request.path.startswith("/c/") or request.path.startswith("/intake/")
             or request.path.startswith("/pay/")): return
@@ -1710,7 +1714,29 @@ def portfolio_page():
     return render("portfolio", rows=shown, tab=tab, cnt={"total": len(rows), "done": done, "missing": len(rows) - done})
 
 def render(view, **kw):
+    kw.setdefault("ui_prefs", ui_prefs_get(g.user["id"]) if getattr(g, "user", None) else {})
     return render_template_string(PAGE, view=view, user=g.user, root=STORAGE_ROOT, **kw)
+
+@app.route("/ui/prefs", methods=["POST"])
+def ui_prefs_save():
+    """Сохраняет состояние разделов текущего пользователя."""
+    if not g.user: abort(403)
+    data = request.get_json(silent=True) or {}
+    items = data.get("items")
+    if not isinstance(items, dict): return {"ok": False, "error": "нет данных"}, 400
+    for key, value in list(items.items())[:100]:
+        key = str(key)[:80]
+        if not re.fullmatch(r"[A-Za-z0-9_\-:#.]{1,80}", key): continue
+        ui_prefs_set(g.user["id"], key, "1" if str(value) in ("1", "true", "True") else "0")
+    db().commit()
+    return {"ok": True}
+
+@app.route("/ui/prefs/reset", methods=["POST"])
+def ui_prefs_reset():
+    if not g.user: abort(403)
+    db().execute("DELETE FROM ui_prefs WHERE user_id=?", (g.user["id"],)); db().commit()
+    flash("Вид разделов сброшен")
+    return redirect(request.referrer or url_for("index"))
 
 
 # ---------- PWA: манифест, иконки, service worker ----------
@@ -1756,13 +1782,18 @@ def pwa_icon(size):
     from flask import Response
     return Response(_pwa_icon(size), mimetype="image/png")
 
+@app.route("/offline")
+def pwa_offline():
+    return simple_page("Нет сети", "<p>Программа не может связаться с компьютером. Проверьте, что панель запущена и связь восстановилась.</p><p><a href='/'>Попробовать снова</a></p>")
+
 @app.route("/sw.js")
 def pwa_sw():
     from flask import Response
-    js = """const CACHE='orders-v2';
-self.addEventListener('install',function(e){e.waitUntil(caches.open(CACHE).then(function(c){return c.addAll(['/manifest.webmanifest','/icon-192.png','/icon-512.png']);}));self.skipWaiting();});
+    js = """const CACHE='orders-v3';
+self.addEventListener('install',function(e){e.waitUntil(caches.open(CACHE).then(function(c){return c.addAll(['/offline','/manifest.webmanifest','/icon-192.png','/icon-512.png']);}));self.skipWaiting();});
 self.addEventListener('activate',function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==CACHE;}).map(function(k){return caches.delete(k);}));}));self.clients.claim();});
-self.addEventListener('fetch',function(e){var r=e.request;if(r.method!=='GET')return;if(r.mode==='navigate')return;  // страницы не кэшируем: иначе после обновления видна старая версия и старый токен формы
+self.addEventListener('fetch',function(e){var r=e.request;if(r.method!=='GET')return;
+if(r.mode==='navigate'){e.respondWith(fetch(r).catch(function(){return caches.match('/offline');}));return;}  // страницы не кэшируем: иначе после обновления видна старая версия и старый токен формы
 e.respondWith(fetch(r).then(function(res){if(res.ok&&r.url.indexOf(self.location.origin)===0){var c=res.clone();caches.open(CACHE).then(function(ca){ca.put(r,c);});}return res;}).catch(function(){return caches.match(r);}));});
 """
     return Response(js, mimetype="application/javascript")
@@ -2507,6 +2538,18 @@ def kv_get(k, d=""):
 def kv_set(k, v):
     db().execute("INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)", (k, str(v))); db().commit()
 
+def ui_prefs_get(uid):
+    """Свёрнутые разделы пользователя: server-side, чтобы не терялись при смене порта."""
+    try:
+        rows = db().execute("SELECT key, value FROM ui_prefs WHERE user_id=?", (uid,)).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {r["key"]: r["value"] for r in rows}
+
+def ui_prefs_set(uid, key, value):
+    db().execute("INSERT OR REPLACE INTO ui_prefs(user_id,key,value,updated) VALUES(?,?,?,?)",
+                 (uid, key, value, iso_now()))
+
 def archive_settings():
     return {"enabled": kv_get("archive_enabled", "1") == "1", "days_done": int(kv_get("archive_days_done", "14")),
             "days_open": int(kv_get("archive_days_open", "14")), "wait_portfolio": kv_get("archive_wait_portfolio", "0") == "1",
@@ -2718,7 +2761,8 @@ def mask_key(k): return "•" * 8 + k[-4:] if len(k) > 8 else "•" * len(k)
 def agent_cfg():
     return {"model": kv_get("agent_model", AGENT_MODELS[0]), "brand": kv_get("agent_brand", ""), "brief": kv_get("agent_brief", ""),
             "max_pages": int(kv_get("agent_max_pages", "3")), "max_images": int(kv_get("agent_max_images", "10")),
-            "long_side": int(kv_get("agent_long_side", "2000"))}
+            "long_side": int(kv_get("agent_long_side", "2000")),
+            "limit_month": int(kv_get("agent_limit_month", "0") or 0)}
 
 def claude_call(system, content, tool=None, max_tokens=4096, timeout=240):
     """Запрос к Claude API (Messages). С tool возвращает структурированный ввод инструмента. -> (результат, (токены_вх, токены_исх))"""
@@ -3025,10 +3069,26 @@ def start_run(o, sample_id, note, opts, parent_id=None):
                        (o["id"], iso_now(), "queued", "В очереди...", sample_id, note, actor(), parent_id, json.dumps(opts)))
     db().commit(); bg_run(agent_worker, cur.lastrowid)
 
+def agent_month_usage():
+    """Расход токенов с первого числа месяца."""
+    start = date.today().replace(day=1).isoformat()
+    try:
+        r = db().execute("SELECT COUNT(*), COALESCE(SUM(tokens_in+tokens_out),0) FROM agent_runs "
+                         "WHERE status='done' AND created>=?", (start,)).fetchone()
+        return int(r[0] or 0), int(r[1] or 0)
+    except sqlite3.Error:
+        return 0, 0
+
 def agent_guard(oid):
     o = get_order(oid)
     if o["archived"]: flash("Заказ в архиве. Сначала восстановите его."); return o, False
     if not agent_key(): flash("Агент не подключён: нужен ключ API (раздел «ИИ-агент»)."); return o, False
+    limit = agent_cfg()["limit_month"]
+    if limit:
+        _, used = agent_month_usage()
+        if used >= limit:
+            flash(f"Месячный лимит токенов исчерпан: {used} из {limit}. Увеличьте лимит в разделе «ИИ-агент».")
+            return o, False
     return o, True
 
 @app.route("/order/<int:oid>/agent/run", methods=["POST"])
@@ -3084,9 +3144,11 @@ def agent_page():
     try: import PIL; has_pil = True
     except ImportError: has_pil = False
     runs = db().execute("SELECT COUNT(*), COALESCE(SUM(tokens_in),0), COALESCE(SUM(tokens_out),0) FROM agent_runs WHERE status='done'").fetchone()
+    mruns, mtokens = agent_month_usage()
     return render("agent", ag=agent_cfg(), key_mask=mask_key(key) if key else "", key_env=bool(os.environ.get("ANTHROPIC_API_KEY")),
                   samples=samples, models=AGENT_MODELS, studying=any(x["status"] == "studying" for x in samples), has_pil=has_pil,
-                  usage={"runs": runs[0], "tin": runs[1], "tout": runs[2]})
+                  usage={"runs": runs[0], "tin": runs[1], "tout": runs[2], "limit": agent_cfg()["limit_month"],
+                         "month_runs": mruns, "month_tokens": mtokens})
 
 @app.route("/agent/settings", methods=["POST"])
 @manager_only
@@ -3096,8 +3158,9 @@ def agent_settings_save():
     if not re.fullmatch(r"[\w.\-]{3,60}", model): flash("Название модели указано неверно"); return back
     try:
         mp, mi, ls = int(f.get("max_pages", "3")), int(f.get("max_images", "10")), int(f.get("long_side", "2000"))
-        if not (1 <= mp <= 8 and 1 <= mi <= 20 and 800 <= ls <= 4000): raise ValueError
-    except ValueError: flash("Проверьте числа: страниц 1–8, изображений 1–20, размер 800–4000 px"); return back
+        limit = int(f.get("limit_month", "0") or 0)
+        if not (1 <= mp <= 8 and 1 <= mi <= 20 and 800 <= ls <= 4000) or not (0 <= limit <= 100000000): raise ValueError
+    except ValueError: flash("Проверьте числа: страниц 1–8, изображений 1–20, размер 800–4000 px, лимит от 0"); return back
     st, key = load_settings(), f.get("api_key", "").strip()
     if f.get("clear_key"): st.pop("ANTHROPIC_API_KEY", None)
     elif key: st["ANTHROPIC_API_KEY"] = key
@@ -3105,6 +3168,7 @@ def agent_settings_save():
     except OSError as e: flash(f"Не удалось сохранить ключ: {e}"); return back
     kv_set("agent_model", model); kv_set("agent_brand", f.get("brand", "").strip()); kv_set("agent_brief", f.get("brief", "").strip())
     kv_set("agent_max_pages", mp); kv_set("agent_max_images", mi); kv_set("agent_long_side", ls)
+    kv_set("agent_limit_month", limit)
     flash("Настройки агента сохранены"); return back
 
 @app.route("/agent/test", methods=["POST"])
@@ -6357,6 +6421,23 @@ def imap_loop():
         except (TypeError, ValueError): minutes = 10
         time.sleep(minutes * 60)
 
+def telegram_send(chat_id, text, token=None):
+    """Отправка клиенту в Telegram через бота. Нужен числовой chat_id клиента."""
+    token = (token or load_settings().get("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (chat_id or "").strip()
+    if not token: return False, "не задан токен бота (Настройки → Уведомления)"
+    if not re.fullmatch(r"-?\d{5,20}", chat_id): return False, "у клиента не указан числовой chat_id"
+    try:
+        from urllib.request import Request, urlopen
+        from urllib.parse import urlencode
+        data = urlencode({"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": "1"}).encode()
+        req = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data, method="POST")
+        with urlopen(req, timeout=20) as r: j = json.loads(r.read().decode("utf-8"))
+        if j.get("ok"): return True, None
+        return False, j.get("description") or "Telegram вернул ошибку"
+    except Exception as e:
+        return False, str(e)[:300]
+
 def client_notify(o, event, text, channel="email", subject="", to=""):
     cl = get_client(o["client_id"]) if o["client_id"] else None
     to = (to or (cl["email"] if cl else "") or "").strip()
@@ -6437,6 +6518,14 @@ def order_notify(oid):
         return redirect(url_for("order", oid=oid) + "#msg")
     cl = get_client(o["client_id"]) if o["client_id"] else None
     val = (cl["telegram"] if channel == "tg" else cl["whatsapp"]) if cl else ""
+    if channel == "tg" and re.fullmatch(r"-?\d{5,20}", (val or "").strip()):
+        ok2, err2 = telegram_send(val, text)
+        if ok2:
+            db().execute("INSERT INTO client_outbox(order_id,client_id,channel,event,status,error,created,who,subject,body) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                         (o["id"], o["client_id"], channel, event, "ok", None, iso_now(), actor(), subject, text)); db().commit()
+            flash("Сообщение отправлено в Telegram")
+            return redirect(url_for("order", oid=oid) + "#msg")
+        flash(f"Telegram не отправил: {err2}. Открываю чат вручную.")
     url = chat_url("tg" if channel == "tg" else "wa", val or "") if val else None
     title = "Telegram" if channel == "tg" else "WhatsApp"
     err = None if url else f"У клиента не указан {title}"
@@ -6474,6 +6563,14 @@ def outbox_resend(oid, mid):
         return redirect(url_for("order", oid=oid) + "#msg")
     cl = get_client(o["client_id"]) if o["client_id"] else None
     val = (cl["telegram"] if channel == "tg" else cl["whatsapp"]) if cl else ""
+    if channel == "tg" and re.fullmatch(r"-?\d{5,20}", (val or "").strip()):
+        ok2, err2 = telegram_send(val, body)
+        if ok2:
+            db().execute("INSERT INTO client_outbox(order_id,client_id,channel,event,status,error,created,who,subject,body) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                         (o["id"], o["client_id"], channel, m["event"], "ok", None, iso_now(), actor(), m["subject"], body)); db().commit()
+            flash("Сообщение отправлено в Telegram")
+            return redirect(url_for("order", oid=oid) + "#msg")
+        flash(f"Telegram не отправил: {err2}. Открываю чат вручную.")
     url = chat_url("tg" if channel == "tg" else "wa", val or "") if val else None
     title = "Telegram" if channel == "tg" else "WhatsApp"
     err = None if url else f"У клиента не указан {title}"
@@ -6717,7 +6814,31 @@ def security_page():
     return render("security", secret=secret, enabled=bool(u["totp_enabled"]), rows=rows, fails=fails,
                   otpauth=otpauth, hours=hours)
 
-# --- диагностика файлов ---
+# --- состояние системы и диагностика файлов ---
+def last_backup():
+    """Последний снимок: имя, дата, размер, сколько всего снимков."""
+    try:
+        zips = sorted(BACKUP_DIR.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return None
+    if not zips: return None
+    p = zips[0]; st = p.stat()
+    return {"name": p.name, "at": datetime.fromtimestamp(st.st_mtime).strftime("%d.%m.%Y %H:%M"),
+            "size": human(st.st_size), "count": len(zips)}
+
+def system_state():
+    up = int((datetime.now() - APP_STARTED).total_seconds() // 60)
+    bak = last_backup()
+    log_path = BASE / "app.log"
+    try: log_size = human(log_path.stat().st_size) if log_path.exists() else "—"
+    except OSError: log_size = "—"
+    try: dbsize = human(DB_PATH.stat().st_size) if DB_PATH.exists() else "—"
+    except OSError: dbsize = "—"
+    return {"port": RUN_PORT or cfg("PORT", "5000"), "host": RUN_HOST or cfg("HOST", "127.0.0.1"),
+            "uptime": (f"{up // 60} ч {up % 60} мин" if up >= 60 else f"{up} мин"),
+            "backup": bak, "db": dbsize, "log_size": log_size,
+            "update_source": cfg("UPDATE_SOURCE", "") or "не задан"}
+
 def diagnostics_data():
     rows = db().execute("SELECT v.id, v.file_id, v.name, v.path, f.order_id, f.name AS fname "
                         "FROM file_versions v LEFT JOIN files f ON f.id=v.file_id").fetchall()
@@ -6752,7 +6873,7 @@ def diagnostics_data():
     try: free = shutil.disk_usage(STORAGE_ROOT).free
     except OSError: pass
     return {"missing": missing, "orphans": orphans[:300], "scanned": total, "truncated": total >= limit,
-            "version": APP_VERSION, "license": license_status()[0],
+            "version": APP_VERSION, "license": license_status()[0], "sys": system_state(),
             "dbsize": human(DB_PATH.stat().st_size) if DB_PATH.exists() else "?",
             "journal": journal, "integrity": integrity,
             "free": human(free) if free is not None else "?",
@@ -6809,7 +6930,7 @@ def diagnostics_bundle():
         flash(f"Не удалось собрать архив: {e}")
         return redirect(url_for("diagnostics_page"))
     resp.call_on_close(lambda: tmp.unlink(missing_ok=True))
-    threading.Timer(120, lambda: tmp.unlink(missing_ok=True)).start()
+    _t = threading.Timer(120, lambda: tmp.unlink(missing_ok=True)); _t.daemon = True; _t.start()
     return resp
 
 # --- приём заявок: вебхук (Telegram/сайт) и публичная форма ---
@@ -7081,23 +7202,41 @@ def reconcile_pdf(cid):
     return send_file(io.BytesIO(data), mimetype="application/pdf", as_attachment=True,
                      download_name=f"Сверка_{cid}.pdf")
 
+def _late_days(o):
+    """Сколько дней прошло после срока заказа. None — срока нет или он не в ISO."""
+    try: return (date.today() - date.fromisoformat(o["deadline"])).days
+    except (TypeError, ValueError): return None
+
 @app.route("/documents")
 @manager_only
 def documents_page():
     rows = db().execute("SELECT o.*, c.name cname FROM orders o LEFT JOIN clients c ON c.id=o.client_id "
                         "WHERE o.archived=0 ORDER BY o.id DESC").fetchall()
-    body = ("<div class='kpi'><div><span>Заказов с суммой</span><b>" + str(sum(1 for o in rows if float(o["amount"] or 0))) +
+    debts = sorted(((o, order_debt(o)) for o in rows), key=lambda x: (-x[1], x[0]["id"]))
+    total_debt = sum(d for _, d in debts if d > 0)
+    debtors = sum(1 for _, d in debts if d > 0)
+    overdue = sum(1 for o, d in debts if d > 0 and (_late_days(o) or 0) > 0)
+    body = ("<div class='kpi'><div><span>Долг всего</span><b style='color:" +
+            ("var(--warn)" if total_debt > 0 else "inherit") + "'>" + money(total_debt) +
+            "</b></div><div><span>Должников</span><b>" + str(debtors) +
+            "</b></div><div><span>Просрочено по сроку</span><b style='color:" +
+            ("var(--warn)" if overdue else "inherit") + "'>" + str(overdue) +
             "</b></div><div><span>КП и счета</span><b>" + str(sum(1 for o in rows if o["quote_no"])) +
             "</b></div><div><span>Актов</span><b>" + str(sum(1 for o in rows if o["act_no"])) +
-            "</b></div></div><table><tr><th>№</th><th>Заказ</th><th>Клиент</th><th>КП/счёт</th><th>Акт</th><th>Сумма</th><th>Оплачено</th><th>Долг</th><th></th></tr>")
-    for o in rows:
-        debt = order_debt(o)
+            "</b></div></div>"
+            "<p class='mute'>Долг — сумма заказа минус оплаты. «Просрочено» — срок заказа прошёл, а долг остался.</p>"
+            "<table><tr><th>№</th><th>Заказ</th><th>Клиент</th><th>КП/счёт</th><th>Акт</th><th>Сумма</th><th>Оплачено</th><th>Долг</th><th>Просрочка</th><th></th></tr>")
+    for o, debt in debts:
+        days = _late_days(o)
+        od = f"{days} дн." if debt > 0 and days and days > 0 else "—"
+        remind = f" · <a href='{url_for('order', oid=o['id'])}#msg'>Напомнить</a>" if debt > 0 else ""
         body += (f"<tr><td>{o['id']}</td><td><a href='{url_for('order', oid=o['id'])}'>{_html.escape(o['title'])}</a></td>"
                  f"<td>{_html.escape(o['cname'] or o['client'] or '—')}</td>"
                  f"<td>{_html.escape(o['quote_no'] or '—')}</td><td>{_html.escape(o['act_no'] or '—')}</td>"
                  f"<td>{money(o['amount'] or 0)}</td><td>{money(order_paid(o['id']))}</td>"
                  f"<td style='color:{'var(--warn)' if debt > 0 else 'inherit'}'>{money(debt)}</td>"
-                 f"<td><a href='{url_for('quote_page', oid=o['id'])}'>КП</a> · <a href='{url_for('act_pdf', oid=o['id'])}'>Акт</a></td></tr>")
+                 f"<td style='color:{'var(--warn)' if od != '—' else 'inherit'}'>{od}</td>"
+                 f"<td><a href='{url_for('quote_page', oid=o['id'])}'>КП</a> · <a href='{url_for('act_pdf', oid=o['id'])}'>Акт</a>{remind}</td></tr>")
     body += "</table>"
     return render("documents", docs_html=body)
 
@@ -7268,6 +7407,43 @@ def export_xlsx(kind):
                 db().execute("SELECT * FROM orders WHERE archived=0 ORDER BY id DESC").fetchall()]
         return xlsx_response(["№", "Заказ", "Клиент", "КП/счёт", "Акт", "Сумма", "Оплачено"], rows, "documents.xlsx")
     abort(404)
+
+@app.route("/export/full")
+@manager_only
+def export_full():
+    """Полный архив для переноса: база, ключ, настройки и файлы заказов."""
+    import tempfile
+    tmp = Path(tempfile.gettempdir()) / f"OrdersPanel_full_{datetime.now():%Y%m%d_%H%M%S}.zip"
+    snap = tmp.with_suffix(".db")
+    skip = {"backups", "updates", "Корзина", "__pycache__"}
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            if DB_PATH.exists():
+                _db_snapshot(snap)
+                zf.write(snap, "orders.db")
+            if KEY_PATH.exists(): zf.write(KEY_PATH, "secret.key")
+            if SETTINGS.exists(): zf.write(SETTINGS, "settings.json")
+            for p in STORAGE_ROOT.rglob("*"):
+                if p.is_dir() or p == DB_PATH: continue
+                rel = p.relative_to(STORAGE_ROOT)
+                if rel.parts and rel.parts[0] in skip: continue
+                zf.write(p, str(Path("storage") / rel))
+            zf.writestr("ПРОЧТИ_МЕНЯ.txt",
+                        "Полный архив OrdersPanel версии " + APP_VERSION + ".\n\n"
+                        "1. Распакуйте архив в постоянную папку, например D:/Заказы.\n"
+                        "2. Запустите программу. На странице входа откройте «Папка хранилища» и укажите папку storage из архива.\n"
+                        "3. Войдите со старым логином и паролем: пользователи и заказы уже в базе.\n\n"
+                        "Файл secret.key нужен для расшифровки старых данных — не удаляйте его.\n")
+        resp = send_file(tmp, as_attachment=True, download_name=f"OrdersPanel_full_{APP_VERSION}.zip")
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        flash(f"Не удалось собрать полный архив: {e}")
+        return redirect(url_for("import_page"))
+    finally:
+        snap.unlink(missing_ok=True)
+    resp.call_on_close(lambda: tmp.unlink(missing_ok=True))
+    _t = threading.Timer(600, lambda: tmp.unlink(missing_ok=True)); _t.daemon = True; _t.start()
+    return resp
 
 @app.route("/import", methods=["GET", "POST"])
 @manager_only
@@ -7762,6 +7938,7 @@ table.cal td{max-height:96px;overflow:auto}
 </style></head><body>
 {% if user %}<header>
 <button type="button" class="burger" id="burger" aria-label="Меню" aria-expanded="false" aria-controls="drawer"><span></span><span></span><span></span></button>
+<script>window.UI_PREFS={{ ui_prefs|tojson }};function uiSave(k,v){try{localStorage.setItem('collapse:'+k,v)}catch(e){}try{fetch('/ui/prefs',{method:'POST',headers:{"Content-Type":"application/json"},body:JSON.stringify({items:{[k]:v}})});}catch(e){}}</script>
 <h1><a href="{{ url_for('index') }}" style="color:inherit">Панель заказов</a></h1><span class="mute">v{{ APP_VERSION }}</span>
 {% if section %}<span class="crumb" aria-label="Открытый раздел">{% if section_parent %}<a href="{{ section_parent[1] }}">{{ section_parent[0] }}</a> <span class="mute">›</span> {% endif %}<b aria-current="page">{{ section }}</b></span>{% endif %}
 <span class="me">{{ user.full_name }} · {{ ROLES[user.role] }}</span>
@@ -7891,8 +8068,10 @@ if(stb)stb.onclick=async function(){var r=await window.pywebview.api.pick_folder
       <a class="tab" href="/export/xlsx/orders">⬇ Заказы (XLSX)</a>
       <a class="tab" href="/export/xlsx/payments">⬇ Платежи (XLSX)</a>
       <a class="tab" href="/export/xlsx/clients">⬇ Клиенты (XLSX)</a>
-      <a class="tab" href="/export/xlsx/documents">⬇ Реестр документов (XLSX)</a>
-    </div></div>
+                  <a class="tab" href="/export/xlsx/documents">⬇ Реестр документов (XLSX)</a>
+      <a class="tab" href="{{ url_for('export_full') }}">⬇ Полный архив с файлами (ZIP)</a>
+    </div>
+    <p class="mute" style="margin-bottom:0">Полный архив — для переноса на другой компьютер. В нём база, ключ, настройки и все файлы заказов. На новом компьютере распакуйте архив и укажите папку <code>storage</code> при входе: «Папка хранилища» → «Открыть».</p></div>
 </div>
 
 {% elif view == 'settings' %}
@@ -7903,6 +8082,7 @@ if(stb)stb.onclick=async function(){var r=await window.pywebview.api.pick_folder
   <a class="box" href="{{ url_for('settings_docs_page') }}" style="text-decoration:none;color:inherit"><h2>Реквизиты</h2><p class="mute">Данные для КП, счетов и документов.</p></a>
   <a class="box" href="{{ url_for('settings_intake_page') }}" style="text-decoration:none;color:inherit"><h2>Приём заявок</h2><p class="mute">Вебхук, команды Telegram-бота.</p></a>
   {% if user.id == 1 %}<a class="box" href="{{ url_for('settings_license_page') }}" style="text-decoration:none;color:inherit"><h2>Подписка и лицензии</h2><p class="mute">Срок пробного периода, генерация ключей продления.</p></a>{% endif %}
+  <form class="box" method="post" action="{{ url_for('ui_prefs_reset') }}"><h2>Вид разделов</h2><p class="mute">Свёрнутые и развёрнутые блоки запоминаются для вашего пользователя. Сброс вернёт их к обычному виду.</p><button>Сбросить вид</button></form>
 </div>
 
 {% elif view == 'settings_general' %}
@@ -8048,11 +8228,13 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
   <label>Общие указания агенту</label><textarea name="brief" rows="4" placeholder="Например: деловой тон, без восклицательных знаков, всегда указывать, что работа выполнена на заказ">{{ ag.brief }}</textarea>
   <div class="row"><div><label>Макс. страниц</label><input type="number" min="1" max="8" name="max_pages" value="{{ ag.max_pages }}"></div>
     <div><label>Макс. изображений</label><input type="number" min="1" max="20" name="max_images" value="{{ ag.max_images }}"></div>
-    <div><label>Размер, px (длинная сторона)</label><input type="number" min="800" max="4000" name="long_side" value="{{ ag.long_side }}"></div></div>
+    <div><label>Размер, px (длинная сторона)</label><input type="number" min="800" max="4000" name="long_side" value="{{ ag.long_side }}"></div>
+    <div><label>Лимит токенов в месяц</label><input type="number" min="0" name="limit_month" value="{{ ag.limit_month }}"></div></div>
+  <p class="mute">Лимит 0 — без ограничения. Когда лимит исчерпан, новые сборки не запускаются.</p>
   <button>Сохранить</button></form>
 <div><div class="box"><h2>Проверка</h2>
   <form method="post" action="{{ url_for('agent_test') }}"><button>Проверить подключение</button></form>
-  <p class="mute">Выполнено сборок: {{ usage.runs }} · токенов: {{ usage.tin }} вх. / {{ usage.tout }} исх.<br>Материалы заказа и образцы отправляются в Anthropic API для анализа.</p></div>
+  <p class="mute">Выполнено сборок: {{ usage.runs }} · токенов: {{ usage.tin }} вх. / {{ usage.tout }} исх.<br>В этом месяце: {{ usage.month_runs }} сборок, {{ usage.month_tokens }} токенов{% if usage.limit %} из {{ usage.limit }}{% else %} (лимита нет){% endif %}.<br>Материалы заказа и образцы отправляются в Anthropic API для анализа.</p></div>
   <form class="box" method="post" action="{{ url_for('agent_sample_upload') }}" enctype="multipart/form-data"><h2>Загрузить образец портфолио</h2>
     <label>Название</label><input name="name" placeholder="Например: Лендинги, светлый стиль">
     <label>Файл образца (JPG)</label><input type="file" name="file" accept=".jpg,.jpeg,.png,.webp" required>
@@ -8702,6 +8884,19 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
 <p class="mute">Покупатель вводит ключ на странице «Подписка» при входе. Ключи генерируются в разделе «Владелец».</p>
 
 {% elif view == 'diagnostics' %}
+<div class="box"><h2>Система</h2>
+  <div class="kpi">
+    <div><span>Адрес</span><b>{{ d.sys.host }}:{{ d.sys.port }}</b></div>
+    <div><span>Работает без перезапуска</span><b>{{ d.sys.uptime }}</b></div>
+    <div><span>Размер базы</span><b>{{ d.sys.db }}</b></div>
+    <div><span>Снимков</span><b>{{ d.sys.backup.count if d.sys.backup else 0 }}</b></div>
+    <div><span>Последний снимок</span><b style="font-size:14px">{{ d.sys.backup.at if d.sys.backup else 'нет' }}</b></div>
+    <div><span>Размер журнала</span><b>{{ d.sys.log_size }}</b></div>
+    <div><span>Источник обновлений</span><b style="font-size:12px;word-break:break-all">{{ d.sys.update_source }}</b></div>
+    <div><span>Лицензия</span><b>{{ d.license }}</b></div>
+  </div>
+  <p class="mute" style="margin-bottom:0">Если снимков нет — проверьте папку снимков и свободное место. Снимок перед обновлением создаётся сам.</p>
+</div>
 <div class="box"><h2>Состояние файлов</h2>
   <div class="kpi"><div><span>Версия</span><b>{{ d.version }}</b></div><div><span>Лицензия</span><b>{{ d.license }}</b></div><div><span>Файлов в базе</span><b>{{ d.missing|length + 0 }}</b></div><div><span>Нет на диске</span><b style="color:{{ 'var(--warn)' if d.missing else 'inherit' }}">{{ d.missing|length }}</b></div>
   <div><span>Файлов на диске проверено</span><b>{{ d.scanned }}</b></div><div><span>Вне базы</span><b>{{ d.orphans|length }}</b></div><div><span>Размер базы</span><b>{{ d.dbsize }}</b></div>
@@ -8735,7 +8930,7 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
     <button type="button" class="taskbtn" id="msgbtn" aria-haspopup="true" aria-expanded="false" title="Сообщение клиенту">💬 Клиенту</button>
     <div class="taskpop" id="msgpop" role="dialog" aria-label="Сообщить клиенту" style="min-width:0;width:min(420px,calc(100vw - 24px))">
       <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px"><b style="flex:1">Сообщить клиенту</b><button type="button" class="tclose" id="msgclose" title="Закрыть">✕</button></div>
-      <p class="mute" style="margin:0 0 8px;font-size:12px;overflow-wrap:anywhere">E-mail: {{ cl.email or 'не указан' }} · Telegram: {{ cl.telegram or '—' }} · WhatsApp: {{ cl.whatsapp or '—' }}</p>
+      <p class="mute" style="margin:0 0 8px;font-size:12px;overflow-wrap:anywhere">E-mail: {{ cl.email or 'не указан' }} · Telegram: {{ cl.telegram or '—' }} · WhatsApp: {{ cl.whatsapp or '—' }}{% if cl.telegram and not cl.telegram.lstrip('-').isdigit() %}<br>Чтобы бот отправлял сам, укажите в карточке клиента числовой chat_id вместо имени.{% endif %}</p>
       {% if mgr %}
       <form method="post" action="{{ url_for('order_notify', oid=o.id) }}" style="margin:0" id="msgform">
         <label>Готовый текст</label>
@@ -8746,7 +8941,7 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
         <label>Текст</label><textarea id="msgtext" name="text" rows="5" style="width:100%;min-width:0">{{ notify_texts.custom }}</textarea>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
           <button name="channel" value="email" style="margin:0;flex:none">✉ На почту</button>
-          <button name="channel" value="tg" formtarget="_blank" class="ghost" style="color:var(--ink);margin:0;flex:none" title="Скопирует текст и откроет чат">Telegram</button>
+          <button name="channel" value="tg" formtarget="_blank" class="ghost" style="color:var(--ink);margin:0;flex:none" title="Отправит ботом, если у клиента числовой chat_id. Иначе скопирует текст и откроет чат">Telegram</button>
           <button name="channel" value="wa" formtarget="_blank" class="ghost" style="color:var(--ink);margin:0;flex:none" title="Скопирует текст и откроет чат">WhatsApp</button>
           <button type="button" id="msgcopy" class="ghost" style="color:var(--ink);margin:0;flex:none">📋 Скопировать текст</button></div>
         <p class="mute" id="msgcopyok" style="display:none;margin:6px 0 0">Текст скопирован. Вставьте его в чат.</p>
@@ -8850,9 +9045,9 @@ b.addEventListener('click',function(e){e.stopPropagation();set(x.classList.conta
 if(location.hash==='#sec-tasks')set(true);});
 document.addEventListener('DOMContentLoaded',function(){var KEY='collapse:';
 function apply(el,collapsed){el.classList.toggle('collapsed',collapsed);var btn=el.querySelector('.collapse-btn');if(btn){btn.setAttribute('aria-expanded',collapsed?'false':'true');btn.textContent=collapsed?'▸':'▾';}}
-function load(el){if(!el.id)return;var saved=null;try{saved=localStorage.getItem(KEY+el.id)}catch(e){}var collapsed=saved==='1';if(location.hash==='#'+el.id)collapsed=false;apply(el,collapsed);}
-document.querySelectorAll('.fsec.collapsible,.collapsible').forEach(function(el){if(!el.querySelector('.collapse-btn'))return;load(el);var btn=el.querySelector('.collapse-btn');btn.addEventListener('click',function(e){e.stopPropagation();var collapsed=!el.classList.contains('collapsed');apply(el,collapsed);try{localStorage.setItem(KEY+el.id,collapsed?'1':'0')}catch(e){}});});
-window.addEventListener('hashchange',function(){var id=location.hash.replace('#','');var el=document.getElementById(id);if(el&&(el.classList.contains('fsec')||el.classList.contains('collapsible'))&&el.querySelector('.collapse-btn')){apply(el,false);try{localStorage.setItem(KEY+id,'0')}catch(e){}}});});
+function load(el){if(!el.id)return;var saved=null;var srv=window.UI_PREFS&&window.UI_PREFS[el.id];if(srv==='1'||srv==='0')saved=srv;else try{saved=localStorage.getItem(KEY+el.id)}catch(e){}var collapsed=saved==='1';if(location.hash==='#'+el.id)collapsed=false;apply(el,collapsed);}
+document.querySelectorAll('.fsec.collapsible,.collapsible').forEach(function(el){if(!el.querySelector('.collapse-btn'))return;load(el);var btn=el.querySelector('.collapse-btn');btn.addEventListener('click',function(e){e.stopPropagation();var collapsed=!el.classList.contains('collapsed');apply(el,collapsed);try{localStorage.setItem(KEY+el.id,collapsed?'1':'0')}catch(e){}if(window.uiSave)uiSave(el.id,collapsed?'1':'0');});});
+window.addEventListener('hashchange',function(){var id=location.hash.replace('#','');var el=document.getElementById(id);if(el&&(el.classList.contains('fsec')||el.classList.contains('collapsible'))&&el.querySelector('.collapse-btn')){apply(el,false);try{localStorage.setItem(KEY+id,'0')}catch(e){}if(window.uiSave)uiSave(id,'0');}});});
 (function(){var w=document.getElementById('msgwrap'),btn=document.getElementById('msgbtn'),cls=document.getElementById('msgclose');if(!w||!btn)return;
 btn.addEventListener('click',function(e){e.stopPropagation();var on=!w.classList.contains('pinned');w.classList.remove('closed');w.classList.toggle('pinned',on);btn.setAttribute('aria-expanded',on?'true':'false');if(on){var t=document.getElementById('msgtext');if(t)setTimeout(function(){t.focus()},50);}});
 if(cls)cls.addEventListener('click',function(e){e.stopPropagation();w.classList.remove('pinned');w.classList.add('closed');btn.setAttribute('aria-expanded','false');});
@@ -9351,6 +9546,8 @@ def free_port(host, port):
     return port
 
 INSTANCE = None                     # дескриптор мьютекса держим до выхода из программы
+WINDOW_TITLE = "Панель заказов"     # заголовок окна программы
+INSTANCE_FILE = DATA_ROOT / "instance.json"     # порт запущенной копии из этой папки
 
 def already_running():
     """True, если копия программы из этой папки уже запущена. Мьютекс не даёт открыть вторую
@@ -9364,6 +9561,60 @@ def already_running():
         return ctypes.windll.kernel32.GetLastError() == 183      # ERROR_ALREADY_EXISTS
     except Exception:
         return False
+
+
+def write_instance(port):
+    """Запоминает порт запущенной копии: по нему вторая копия находит её окно."""
+    try: INSTANCE_FILE.write_text(json.dumps({"port": int(port), "pid": os.getpid()}), encoding="utf-8")
+    except (OSError, ValueError): pass
+
+
+def running_port(default):
+    """Порт уже запущенной копии из этой папки. Если он не отвечает, возвращает default."""
+    try: port = int(json.loads(INSTANCE_FILE.read_text(encoding="utf-8")).get("port") or 0)
+    except (OSError, ValueError, TypeError, AttributeError): return default
+    if port <= 0: return default
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1): return port
+    except OSError:
+        return default
+
+
+def focus_existing_window():
+    """Показывает окно уже запущенной копии из этой же папки. True, если окно нашлось."""
+    if os.name != "nt": return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u, k = ctypes.windll.user32, ctypes.windll.kernel32
+        handles = []
+        each = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def collect(hwnd, _):
+            n = u.GetWindowTextLengthW(hwnd)
+            if n:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                u.GetWindowTextW(hwnd, buf, n + 1)
+                if buf.value == WINDOW_TITLE: handles.append(hwnd)
+            return True
+        u.EnumWindows(each(collect), 0)
+        for hwnd in handles:
+            pid = wintypes.DWORD()
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            h = k.OpenProcess(0x1000, False, pid.value)      # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h: continue
+            try:
+                exe = ctypes.create_unicode_buffer(1024); size = wintypes.DWORD(1024)
+                ok = k.QueryFullProcessImageNameW(h, 0, exe, ctypes.byref(size))
+            finally:
+                k.CloseHandle(h)
+            if not ok or Path(exe.value).parent.resolve() != BASE: continue
+            if u.IsIconic(hwnd): u.ShowWindow(hwnd, 9)       # SW_RESTORE
+            u.SetForegroundWindow(hwnd)
+            u.BringWindowToTop(hwnd)
+            return True
+    except Exception:
+        return False
+    return False
 
 
 def report_error(text):
@@ -9391,8 +9642,17 @@ def main():
     except ValueError: want = 5000
     if want <= 0: want = 5000
     if already_running():
-        url = f"http://127.0.0.1:{want}"
+        url = f"http://127.0.0.1:{running_port(want)}"
         print(f"Программа уже запущена: {url}")
+        if focus_existing_window(): return              # окно уже есть - просто показываем его
+        wv = None                                       # окно закрыли, а копия работает: открываем своё
+        if cfg("WINDOW", "1") != "0":
+            try: import webview as wv
+            except ImportError: print("pywebview не установлен - открываю браузер")
+        if wv is not None:
+            wv.create_window(WINDOW_TITLE, url, width=1280, height=820, min_size=(900, 600))
+            wv.start()
+            return
         try: webbrowser.open(url)
         except Exception: pass
         return
@@ -9413,6 +9673,7 @@ def main():
     host = cfg("HOST", "127.0.0.1")
     port = free_port(host, want)
     RUN_HOST, RUN_PORT = host, port
+    write_instance(port)
     url = f"http://127.0.0.1:{port}"
     info = [f"Программа лежит в: {BASE}",
             f"config.txt: {'найден' if CONFIG_FILE.exists() else 'НЕ НАЙДЕН'} ({CONFIG_FILE})",
@@ -9439,7 +9700,7 @@ def main():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try: webview.settings["ALLOW_DOWNLOADS"] = True      # скачивание файлов с диалогом сохранения
     except Exception: pass
-    webview.create_window("Панель заказов", url, width=1280, height=820, min_size=(900, 600), js_api=JsApi())
+    webview.create_window(WINDOW_TITLE, url, width=1280, height=820, min_size=(900, 600), js_api=JsApi())
     webview.start()                                       # вернётся, когда окно закроют
     try: srv.shutdown()
     except Exception: pass

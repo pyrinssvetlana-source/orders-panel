@@ -71,6 +71,19 @@ def main():
             except (OSError, json.JSONDecodeError):
                 pass
         time.sleep(1)
+    # второй запуск должен не открывать второе окно, а завершиться сам
+    if proc.poll() is None:
+        t0 = time.time()
+        second = subprocess.Popen([str(exe)])
+        try:
+            code = second.wait(timeout=30)
+            print("второй запуск завершился за %.1f с, код %s" % (time.time() - t0, code))
+            if code != 0:
+                errors.append(f"второй запуск вернул код {code}")
+        except subprocess.TimeoutExpired:
+            second.kill()
+            errors.append("второй запуск не завершился за 30 с: возможно, открылось второе окно")
+
     proc.terminate()
     try:
         proc.wait(timeout=15)

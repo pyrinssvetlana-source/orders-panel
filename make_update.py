@@ -39,10 +39,12 @@ for field, name in (("exe", "OrdersPanel.exe"), ("setup", "OrdersPanelSetup.exe"
 # Пароль: переменная окружения ORDERS_PANEL_KEY_PASSWORD.
 priv_path = here / "keygen" / "keys" / "private.pem"
 priv_pw = os.environ.get("ORDERS_PANEL_KEY_PASSWORD", "")
-if priv_path.is_file() and priv_pw:
+if priv_path.is_file():
     try:
         from cryptography.hazmat.primitives import serialization
-        priv = serialization.load_pem_private_key(priv_path.read_bytes(), password=priv_pw.encode("utf-8"))
+        # Ключ может быть без пароля — тогда пароль не передаём.
+        priv = serialization.load_pem_private_key(priv_path.read_bytes(),
+                                                  password=priv_pw.encode("utf-8") if priv_pw else None)
         raw = json.dumps({k: v for k, v in m.items() if k != "sig"},
                          ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         m["sig"] = base64.urlsafe_b64encode(priv.sign(raw)).rstrip(b"=").decode("ascii")
@@ -50,7 +52,7 @@ if priv_path.is_file() and priv_pw:
     except Exception as e:
         print(f"подпись не добавлена: {e}")
 else:
-    print("подпись не добавлена: нет приватного ключа или ORDERS_PANEL_KEY_PASSWORD")
+    print("подпись не добавлена: нет файла keygen/keys/private.pem")
 
 (out / "version.json").write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
 # копия рядом с exe: UPDATE_SOURCE=updates работает без абсолютных путей
