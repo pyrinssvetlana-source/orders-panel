@@ -127,7 +127,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.18.0"
+APP_VERSION = "3.18.1"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 7                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -9549,6 +9549,20 @@ INSTANCE = None                     # дескриптор мьютекса де
 WINDOW_TITLE = "Панель заказов"     # заголовок окна программы
 INSTANCE_FILE = DATA_ROOT / "instance.json"     # порт запущенной копии из этой папки
 
+def _pid_alive(pid):
+    """Процесс с таким номером ещё работает?"""
+    if os.name != "nt": return False
+    try:
+        import ctypes
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))     # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h: return False
+        code = ctypes.c_ulong()
+        ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(h)
+        return bool(ok) and code.value == 259                               # STILL_ACTIVE
+    except Exception:
+        return False
+
 def already_running():
     """True, если копия программы из этой папки уже запущена. Мьютекс не даёт открыть вторую
     копию: она держит exe и мешает обновлению."""
@@ -9556,11 +9570,21 @@ def already_running():
     if os.name != "nt": return False
     try:
         import ctypes
+        ctypes.windll.kernel32.SetLastError(0)
         name = "OrdersPanel_" + hashlib.md5(str(BASE).lower().encode("utf-8")).hexdigest()[:16]
         INSTANCE = ctypes.windll.kernel32.CreateMutexW(None, False, name)
-        return ctypes.windll.kernel32.GetLastError() == 183      # ERROR_ALREADY_EXISTS
+        if ctypes.windll.kernel32.GetLastError() == 183: return True      # ERROR_ALREADY_EXISTS
     except Exception:
-        return False
+        pass
+    # Запасной признак: живая копия записала свой номер и порт, и порт отвечает.
+    try:
+        data = json.loads(INSTANCE_FILE.read_text(encoding="utf-8"))
+        pid, port = int(data.get("pid") or 0), int(data.get("port") or 0)
+        if pid and pid != os.getpid() and port and _pid_alive(pid):
+            with socket.create_connection(("127.0.0.1", port), timeout=1): return True
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return False
 
 
 def write_instance(port):
