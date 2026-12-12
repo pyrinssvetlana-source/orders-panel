@@ -65,3 +65,11 @@ jobs:
           if (Test-Path $log) { Get-Content $log -Tail 20 }
       - name: Check installed program
         run: python tests/check_install.py
+
+      - name: Save build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrdersPanel-windows
+          path: |
+            dist/OrdersPanel.exe
+            dist/OrdersPanelSetup.exe

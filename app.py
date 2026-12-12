@@ -127,8 +127,8 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.17.2"
-SCHEMA_VERSION = 6                                     # версия схемы БД (см. MIGRATIONS)
+APP_VERSION = "3.17.3"
+SCHEMA_VERSION = 7                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
     2: "3.10: документы, деньги, безопасность",
@@ -136,6 +136,7 @@ MIGRATIONS = {
     4: "3.14: права менеджеров, ответы клиентов, IMAP, шаблоны сообщений",
     5: "3.14: система подписки/лицензии (trial, ключи, machine binding)",
     6: "3.17.2: журнал действий владельца",
+    7: "3.17.3: режим только чтения, архив диагностики",
 }
 SOON_ARCHIVE_DAYS = 7                                # за сколько дней показывать «Скоро в архив»
 
@@ -625,6 +626,7 @@ def owner_page():
         if p.is_file():
             key_path = str(p); break
     _msgs = "".join(f"<div class='box ok'>{m}</div>" for m in get_flashed_messages())
+    _readonly = load_settings().get("READ_ONLY") == "1"
     try:
         _log_rows = db().execute("SELECT * FROM owner_log ORDER BY id DESC LIMIT 20").fetchall()
     except Exception:
@@ -667,6 +669,11 @@ pre{{background:#f4f4f4;padding:10px;border-radius:6px;white-space:pre-wrap;word
 <label>Пароль приватного ключа</label><input type='password' name='password' required>
 <button type='submit'>Сгенерировать</button></form>
 {_owner_result_html()}</div>
+<div class='box'><h2>Режим только чтения</h2>
+<p class='mute'>Для поддержки: страницы открываются, но изменения не сохраняются.</p>
+<form method='post' action='{url_for("owner_readonly")}'>
+<input type='hidden' name='on' value='{0 if _readonly else 1}'>
+<button type='submit'>{'Выключить' if _readonly else 'Включить'}</button></form></div>
 <div class='box'><h2>Проверить ключ</h2>
 <form method='post' action='{url_for("owner_verify")}'>
 <label>Ключ</label><textarea name='key' rows='3' required></textarea>
@@ -746,6 +753,21 @@ def owner_keygen():
     g._owner_result = "<div class='box ok'><h3>Ключ сгенерирован</h3><pre>%s</pre><p>Срок до %s</p></div>" % (key, expiry)
     # store in session for display after redirect? use flash with key
     flash("Ключ: " + key)
+    return redirect(url_for("owner_page"))
+
+
+@app.route("/owner/readonly", methods=["POST"])
+@owner_only
+def owner_readonly():
+    st = load_settings()
+    on = request.form.get("on") == "1"
+    st["READ_ONLY"] = "1" if on else "0"
+    try:
+        save_settings(st)
+        owner_log_add("readonly", note="включён" if on else "выключен")
+        flash("Режим только чтения включён" if on else "Режим только чтения выключен")
+    except OSError as e:
+        flash(f"Не удалось сохранить: {e}")
     return redirect(url_for("owner_page"))
 
 
@@ -1267,6 +1289,17 @@ def perm_guard():
         if not has_perm("settings"): abort(403)
     if ep in ("dashboard", "reports_page", "documents_page") and not has_perm("money"):
         abort(403)
+
+@app.before_request
+def readonly_guard():
+    """Режим только чтения блокирует изменения для всех, кроме выключения режима и входа."""
+    if request.method != "POST":
+        return
+    if load_settings().get("READ_ONLY") != "1":
+        return
+    if request.endpoint in ("owner_readonly", "login", "logout", "activate"):
+        return
+    abort(403)
 
 def can_view_all(): return bool(g.user) and g.user["role"] in ("manager", "viewer", "owner")
 
@@ -6767,6 +6800,7 @@ def diagnostics_data():
     try: free = shutil.disk_usage(STORAGE_ROOT).free
     except OSError: pass
     return {"missing": missing, "orphans": orphans[:300], "scanned": total, "truncated": total >= limit,
+            "version": APP_VERSION, "license": license_status()[0],
             "dbsize": human(DB_PATH.stat().st_size) if DB_PATH.exists() else "?",
             "journal": journal, "integrity": integrity,
             "free": human(free) if free is not None else "?",
@@ -8653,7 +8687,7 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
 </div>
 {% elif view == 'diagnostics' %}
 <div class="box"><h2>Состояние файлов</h2>
-  <div class="kpi"><div><span>Файлов в базе</span><b>{{ d.missing|length + 0 }}</b></div><div><span>Нет на диске</span><b style="color:{{ 'var(--warn)' if d.missing else 'inherit' }}">{{ d.missing|length }}</b></div>
+  <div class="kpi"><div><span>Версия</span><b>{{ d.version }}</b></div><div><span>Лицензия</span><b>{{ d.license }}</b></div><div><span>Файлов в базе</span><b>{{ d.missing|length + 0 }}</b></div><div><span>Нет на диске</span><b style="color:{{ 'var(--warn)' if d.missing else 'inherit' }}">{{ d.missing|length }}</b></div>
   <div><span>Файлов на диске проверено</span><b>{{ d.scanned }}</b></div><div><span>Вне базы</span><b>{{ d.orphans|length }}</b></div><div><span>Размер базы</span><b>{{ d.dbsize }}</b></div>
   <div><span>Журнал базы</span><b style="color:{{ 'var(--soon)' if d.journal != 'WAL' else 'inherit' }}">{{ d.journal }}</b></div>
   <div><span>Целостность базы</span><b style="color:{{ 'var(--warn)' if d.integrity != 'целая' else 'inherit' }}">{{ d.integrity }}</b></div>

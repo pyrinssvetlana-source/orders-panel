@@ -16,6 +16,9 @@ class OwnerUITests(unittest.TestCase):
             appmod.db().execute("UPDATE users SET role='owner' WHERE id=1")
             appmod.db().execute("UPDATE users SET session_epoch=0 WHERE id=1")
             appmod.db().commit()
+            st = appmod.load_settings()
+            st.pop("READ_ONLY", None)
+            appmod.save_settings(st)
         self.client = appmod.app.test_client()
         with self.client.session_transaction() as s:
             s["uid"] = 1
@@ -49,6 +52,18 @@ class OwnerUITests(unittest.TestCase):
         r = self.client.get("/diagnostics/bundle")
         self.assertEqual(r.status_code, 200)
         self.assertIn("zip", (r.headers.get("Content-Type") or "").lower())
+        r.close()
+
+    def test_read_only_blocks_posts(self):
+        try:
+            r = self.client.post("/owner/readonly", data={"on": "1"})
+            self.assertEqual(r.status_code, 302)
+            r = self.client.post("/filters/save", data={})
+            self.assertEqual(r.status_code, 403)
+        finally:
+            self.client.post("/owner/readonly", data={"on": "0"})
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 200)
 
 
 if __name__ == "__main__":
