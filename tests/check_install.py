@@ -72,14 +72,24 @@ def main():
                 pass
         time.sleep(1)
     # второй запуск не должен поднимать второй сервер: порт в instance.json не меняется.
-    # Отметка update_health.json появляется раньше instance.json, поэтому ждём файл порта.
-    inst = exe.parent / "instance.json"
+    # Порт записывается в папку данных (Roaming), а не рядом с exe. Отметка запуска
+    # появляется раньше файла порта, поэтому сначала ждём файл.
+    inst_paths = [roaming / "OrdersPanel" / "instance.json", exe.parent / "instance.json"]
+
+    def read_port_file():
+        for p in inst_paths:
+            try:
+                return p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+        return ""
+
     deadline = time.time() + 60
     while time.time() < deadline:
-        if inst.is_file() and inst.read_text(encoding="utf-8", errors="replace").strip():
+        if read_port_file().strip():
             break
         time.sleep(1)
-    before = inst.read_text(encoding="utf-8", errors="replace") if inst.exists() else ""
+    before = read_port_file()
     if not before.strip():
         errors.append("instance.json не появился: первый запуск не записал порт")
     if proc.poll() is None:
@@ -90,12 +100,12 @@ def main():
             print("второй запуск завершился за %.1f с, код %s" % (time.time() - t0, code))
             if code != 0:
                 errors.append(f"второй запуск вернул код {code}")
-            after = inst.read_text(encoding="utf-8", errors="replace") if inst.exists() else ""
+            after = read_port_file()
             if before and after != before:
                 errors.append(f"второй запуск изменил порт: было {before.strip()}, стало {after.strip()}")
         except subprocess.TimeoutExpired:
             second.kill()
-            after = inst.read_text(encoding="utf-8", errors="replace") if inst.exists() else ""
+            after = read_port_file()
             if before and after == before:
                 print("второй запуск ждёт окна, но второй сервер не поднялся: порт тот же")
             else:
