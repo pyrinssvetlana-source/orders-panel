@@ -84,13 +84,22 @@ def main():
                 continue
         return ""
 
+    def port_of(raw):
+        """Номер порта из instance.json. Номер процесса может меняться — важен порт."""
+        try:
+            return int(json.loads(raw).get("port") or 0)
+        except (ValueError, TypeError, AttributeError):
+            return 0
+
     deadline = time.time() + 60
     while time.time() < deadline:
         if read_port_file().strip():
             break
         time.sleep(1)
     before = read_port_file()
-    if not before.strip():
+    before_port = port_of(before)
+    print("порт от первого запуска:", before_port)
+    if not before_port:
         errors.append("instance.json не появился: первый запуск не записал порт")
     if proc.poll() is None:
         t0 = time.time()
@@ -101,12 +110,12 @@ def main():
             if code != 0:
                 errors.append(f"второй запуск вернул код {code}")
             after = read_port_file()
-            if before and after != before:
-                errors.append(f"второй запуск изменил порт: было {before.strip()}, стало {after.strip()}")
+            if before_port and port_of(after) != before_port:
+                errors.append(f"второй запуск изменил порт: было {before_port}, стало {port_of(after)}")
         except subprocess.TimeoutExpired:
             second.kill()
             after = read_port_file()
-            if before and after == before:
+            if before_port and port_of(after) == before_port:
                 print("второй запуск ждёт окна, но второй сервер не поднялся: порт тот же")
             else:
                 errors.append(f"второй запуск не завершился за 30 с и изменил порт: было {before.strip()!r}, стало {after.strip()!r}")
