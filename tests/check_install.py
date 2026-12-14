@@ -72,9 +72,16 @@ def main():
                 pass
         time.sleep(1)
     # второй запуск не должен поднимать второй сервер: порт в instance.json не меняется.
-    # На сервере CI нет рабочего стола, поэтому второе окно может ждать — это не ошибка.
+    # Отметка update_health.json появляется раньше instance.json, поэтому ждём файл порта.
     inst = exe.parent / "instance.json"
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if inst.is_file() and inst.read_text(encoding="utf-8", errors="replace").strip():
+            break
+        time.sleep(1)
     before = inst.read_text(encoding="utf-8", errors="replace") if inst.exists() else ""
+    if not before.strip():
+        errors.append("instance.json не появился: первый запуск не записал порт")
     if proc.poll() is None:
         t0 = time.time()
         second = subprocess.Popen([str(exe)])
@@ -83,13 +90,16 @@ def main():
             print("второй запуск завершился за %.1f с, код %s" % (time.time() - t0, code))
             if code != 0:
                 errors.append(f"второй запуск вернул код {code}")
+            after = inst.read_text(encoding="utf-8", errors="replace") if inst.exists() else ""
+            if before and after != before:
+                errors.append(f"второй запуск изменил порт: было {before.strip()}, стало {after.strip()}")
         except subprocess.TimeoutExpired:
             second.kill()
             after = inst.read_text(encoding="utf-8", errors="replace") if inst.exists() else ""
             if before and after == before:
                 print("второй запуск ждёт окна, но второй сервер не поднялся: порт тот же")
             else:
-                errors.append("второй запуск не завершился за 30 с и изменил порт: похоже на второй сервер")
+                errors.append(f"второй запуск не завершился за 30 с и изменил порт: было {before.strip()!r}, стало {after.strip()!r}")
 
     proc.terminate()
     try:
