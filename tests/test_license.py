@@ -170,6 +170,24 @@ class LicenseTests(unittest.TestCase):
         finally:
             appmod.LICENSE_PUBLIC_KEY_B64 = old_pub
 
+    def test_owner_needs_no_subscription(self):
+        with appmod.app.app_context():
+            appmod.db().execute(
+                "INSERT OR REPLACE INTO license_state(id, trial_started_at, trial_days, machine_id, last_seen) VALUES(1,?,?,?,?)",
+                ("2000-01-01 00:00:00", 14, appmod.machine_id(), appmod.iso_now()))
+            appmod.db().commit()
+            st, _ = appmod.license_status()
+            self.assertEqual(st, "expired")
+            # владелец программы — первый пользователь; ключ не нужен
+            appmod.g.user = {"id": 1, "role": "owner"}
+            st, info = appmod.license_status()
+            self.assertEqual(st, "licensed")
+            self.assertEqual(info.get("reason"), "owner")
+            # второй пользователь без ключа остаётся без подписки
+            appmod.g.user = {"id": 2, "role": "manager"}
+            st, _ = appmod.license_status()
+            self.assertEqual(st, "expired")
+
     def test_trial_status(self):
         with appmod.app.app_context():
             st, info = appmod.license_status()

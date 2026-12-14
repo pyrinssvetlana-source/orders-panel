@@ -127,7 +127,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.18.1"
+APP_VERSION = "3.18.2"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 7                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -439,10 +439,23 @@ def _license_row():
             pass
     return r
 
+def _owner_account():
+    """Первый пользователь программы (id=1) — владелец. Подписка ему не нужна:
+    владелец программы работает на любой машине без ключа."""
+    try:
+        u = getattr(g, "user", None)
+        if not u:
+            return False
+        return int(u["id"]) == 1 and u["role"] in ("owner", "manager")
+    except Exception:
+        return False
+
 def license_status():
     """Возвращает (state, info): state in {licensed, trial, expired}; info dict."""
     if os.environ.get("LICENSE_DISABLED") == "1":
         return "licensed", {"reason": "disabled"}
+    if _owner_account():
+        return "licensed", {"reason": "owner", "until": "бессрочно"}
     r = _license_row()
     if r is None:
         return "licensed", {"reason": "no-row"}
@@ -3860,6 +3873,9 @@ def activate():
     elif st == "trial":
         title = "Пробный период"
         sub = f"Осталось дней: {info.get('left', 0)}"
+    elif info.get("reason") == "owner":
+        title = "Подписка не нужна"
+        sub = "Вы владелец программы: на этой машине ключ не требуется."
     else:
         title = "Подписка активна"
         sub = f"Действует до {info.get('until')}"
@@ -3937,6 +3953,9 @@ def settings_license_page():
         facts = [("Начало пробного периода", _fmt_date(info.get("started")) or "—"),
                  ("Срок", "%s дн." % (info.get("days") or 0)),
                  ("Осталось", "%s дн." % max(0, int(info.get("left") or 0)))]
+    elif st == "licensed" and info.get("reason") == "owner":
+        status_title = "Лицензия не требуется"
+        facts = [("Причина", "вы владелец программы")]
     elif st == "licensed":
         status_title = "Лицензия активна"
         facts = [("Действует до", until)] if until else []

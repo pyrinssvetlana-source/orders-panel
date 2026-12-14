@@ -1,7 +1,7 @@
 """Страница лицензий показывает строки, а не сырой словарь статуса.
 
 Раньше шаблон выводил словарь info целиком: trial {'started': ..., 'days': ...}.
-Тест ловит этот возврат.
+Тест ловит этот возврат. Владелец программы (id=1) работает без ключа.
 """
 import re
 import unittest
@@ -41,13 +41,10 @@ class LicensePageTests(unittest.TestCase):
         self.assertNotIn("'days':", self.page)
         self.assertNotIn("'left':", self.page)
 
-    def test_trial_rows(self):
-        self.assertIn("Пробный период", self.page)
-        self.assertIn("Начало пробного периода", self.page)
-        self.assertIn("Срок", self.page)
-        self.assertIn("Осталось", self.page)
-        self.assertIn("14 дн.", self.page)
-        self.assertRegex(self.page, r"\d{2}\.\d{2}\.\d{4}")
+    def test_owner_needs_no_key(self):
+        # первый пользователь — владелец программы, подписка ему не нужна
+        self.assertIn("Лицензия не требуется", self.page)
+        self.assertIn("вы владелец программы", self.page)
 
     def test_machine_id_shown(self):
         self.assertIn(appmod.machine_id(), self.page)
