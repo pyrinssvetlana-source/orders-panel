@@ -110,8 +110,8 @@ input[type=checkbox],input[type=radio]{width:auto}.chk{display:flex;gap:8px;alig
 .burger span{display:block;width:20px;height:2px;background:var(--ink);border-radius:2px}
 .burger:hover{background:var(--bg)}
 .scrim{position:fixed;inset:0;background:rgba(0,0,0,.35);opacity:0;pointer-events:none;transition:opacity .14s ease;z-index:40}.scrim.open{opacity:1;pointer-events:auto}
-.drawer{position:fixed;top:0;left:0;bottom:0;width:280px;max-width:85vw;background:var(--panel);border-right:1px solid var(--line);opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-100%);transition:transform .2s ease,opacity .2s ease,visibility 0s linear .2s;z-index:50;padding:16px 0;display:flex;flex-direction:column;overflow-y:auto}
-.drawer.open{opacity:1;visibility:visible;pointer-events:auto;transform:translateY(0);transition:transform .2s ease,opacity .2s ease,visibility 0s}
+.drawer{position:fixed;top:56px;left:16px;width:220px;max-width:85vw;max-height:70vh;background:var(--panel);border:1px solid var(--line);border-radius:10px;opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px) scale(.98);transform-origin:top left;transition:opacity .14s ease,transform .14s ease,visibility 0s linear .14s;z-index:50;padding:8px 0;display:flex;flex-direction:column;overflow-y:auto;box-shadow:0 12px 32px rgba(0,0,0,.35)}
+.drawer.open{opacity:1;visibility:visible;pointer-events:auto;transform:translateY(0) scale(1);transition:opacity .14s ease,transform .14s ease,visibility 0s}
 .drawer a{display:block;padding:11px 20px;color:var(--ink)}.drawer a:hover{background:var(--bg);text-decoration:none}
 .drawer a.cur{border-left:3px solid var(--accent);padding-left:17px;color:var(--accent);font-weight:600}
 .d-head{padding:4px 20px 14px}.d-sep{height:1px;background:var(--line);margin:8px 0}.d-foot{margin-top:auto;padding:14px 20px 4px;font-size:12px;word-break:break-all}
@@ -256,7 +256,7 @@ tbody tr[data-href]:hover{background:rgba(47,168,255,.07)}
 .ini{background:var(--blue);color:var(--accent-ink);box-shadow:0 4px 14px rgba(11,141,255,.35)}
 .ini.none{background:#3a4046;color:var(--mute);box-shadow:none}
 .ph{border-color:rgba(255,255,255,.09);box-shadow:var(--raise)}
-.drawer{background:linear-gradient(180deg,#2c3035,#212428);border-right:1px solid rgba(255,255,255,.06);box-shadow:14px 0 44px rgba(0,0,0,.6)}
+.drawer{background:linear-gradient(180deg,#2c3035,#212428);border:1px solid rgba(255,255,255,.08);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.45)}
 .drawer a{border-radius:12px;margin:2px 10px;padding:11px 14px}
 .drawer a:hover{background:rgba(255,255,255,.05)}
 .drawer .d-link{border-radius:12px;margin:2px 10px;padding:11px 14px;width:calc(100% - 20px)}.drawer .d-link:hover{background:rgba(255,255,255,.05)}
