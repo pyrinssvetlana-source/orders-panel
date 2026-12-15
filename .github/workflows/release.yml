@@ -61,7 +61,7 @@ jobs:
           files: |
             updates/version.json
             updates/app.py
-            updates/orders_format.py
+            updates/orders_*.py
             updates/OrdersPanel.exe
             updates/OrdersPanelSetup.exe
           generate_release_notes: true
