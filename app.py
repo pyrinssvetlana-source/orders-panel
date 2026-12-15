@@ -154,7 +154,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.19.0"
+APP_VERSION = "3.20.0"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 7                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -1531,7 +1531,7 @@ textarea{width:100%;padding:8px;border:1px solid #ccd5cf;border-radius:6px;font:
 </style></head><body>
 {% for m in get_flashed_messages() %}<div style="background:#fff3cd;color:#856404;padding:10px 12px;border-radius:8px;margin:8px 0">{{ m }}</div>{% endfor %}
 <h1>Заказ №{{ o.id }}: {{ o.title }}</h1>
-<p class="mute">Клиент: {{ cl.name if cl else (o.client or '—') }} · Статус: <span class="st">{{ o.status }}</span> · Срок: {{ o.deadline or '—' }}</p>
+<p class="mute">Клиент: {{ cl.name if cl else (o.client or '—') }} · Статус: <span class="st">{{ o.status }}</span> · Срок: {{ o.deadline|ru_date }}</p>
 {% if o.description %}<div class="card">{{ o.description }}</div>{% endif %}
 {% if amount or paid %}<div class="card"><h2 style="margin:0 0 8px">Оплата</h2><div class="money">
   <div><span class="mute">Стоимость</span><b>{{ amount|money }}</b></div>
@@ -2622,6 +2622,18 @@ def parse_iso(v):
 def fmt_dt(v):
     d = parse_iso(v); return d.strftime("%d.%m.%Y %H:%M") if d else "—"
 app.jinja_env.filters["dt"] = fmt_dt
+
+def fmt_date(v):
+    """Дата в едином виде ДД.ММ.ГГГГ. Принимает ISO (YYYY-MM-DD) и ДД.ММ.ГГГГ [ЧЧ:ММ]."""
+    s = str(v or "").strip()
+    if not s: return "—"
+    try: return date.fromisoformat(s[:10]).strftime("%d.%m.%Y")
+    except ValueError: pass
+    for n, f in ((16, "%d.%m.%Y %H:%M"), (10, "%d.%m.%Y")):
+        try: return datetime.strptime(s[:n], f).strftime("%d.%m.%Y")
+        except ValueError: pass
+    return s
+app.jinja_env.filters["ru_date"] = fmt_date
 
 def touch(oid):
     db().execute("UPDATE orders SET updated_at=? WHERE id=?", (iso_now(), oid)); db().commit()
@@ -4434,18 +4446,42 @@ def save_photo(c, f):
 @manager_only
 def clients():
     reg, q = request.args.get("regular") == "1", request.args.get("q", "").strip().lower()
+    try: sleep_days = max(1, int((request.args.get("sleep") or "").strip() or 0))
+    except ValueError: sleep_days = 0
     clean_photos()
-    rows = db().execute("SELECT c.*, (SELECT COUNT(*) FROM orders o WHERE o.client_id=c.id) n FROM clients c "
-                        + ("WHERE regular=1" if reg else "")).fetchall()
-    rows = sorted([r for r in rows if not q or q in f"{r['name']} {r['phone'] or ''} {r['email'] or ''}".lower()],
-                  key=lambda r: r["name"].lower())
+    raw_rows = db().execute(
+        "SELECT c.*, (SELECT COUNT(*) FROM orders o WHERE o.client_id=c.id) n, "
+        "(SELECT MAX(COALESCE(NULLIF(o.created_iso,''), o.updated_at, '')) FROM orders o WHERE o.client_id=c.id) last_iso, "
+        "(SELECT MAX(o.created) FROM orders o WHERE o.client_id=c.id) last_created "
+        "FROM clients c " + ("WHERE regular=1" if reg else "")).fetchall()
+    today = date.today()
+    rows = []
+    for r in raw_rows:
+        d = dict(r)
+        last_d = None
+        iso = str(d.get("last_iso") or "")[:10]
+        if iso:
+            try: last_d = date.fromisoformat(iso)
+            except ValueError: last_d = None
+        if last_d is None:
+            try: last_d = datetime.strptime(str(d.get("last_created") or "")[:16], "%d.%m.%Y %H:%M").date()
+            except ValueError: last_d = None
+        d["last_date"] = last_d.isoformat() if last_d else ""
+        d["idle_days"] = (today - last_d).days if last_d else None
+        if q and q not in f"{d['name']} {d['phone'] or ''} {d['email'] or ''}".lower(): continue
+        if sleep_days and not (d["n"] and d["idle_days"] is not None and d["idle_days"] >= sleep_days): continue
+        rows.append(d)
+    if sleep_days:
+        rows.sort(key=lambda r: (-(r["idle_days"] or 0), r["name"].lower()))
+    else:
+        rows.sort(key=lambda r: r["name"].lower())
     try: page = max(1, int(request.args.get("page", "1")))
     except ValueError: page = 1
     per = 50
     pages = max(1, (len(rows) + per - 1) // per)
     if page > pages: page = pages
     rows = rows[(page - 1) * per: page * per]
-    return render("clients", rows=rows, reg=reg, q=q, page=page, pages=pages, per=per)
+    return render("clients", rows=rows, reg=reg, q=q, sleep=sleep_days, page=page, pages=pages, per=per)
 
 def find_client_dupe(phone="", email="", exclude=None):
     """Похожий клиент по телефону или почте (защита от дублей)."""
@@ -5467,10 +5503,41 @@ def notify_external(text):
             errors.append("Почта: " + str(e)[:200])
     return ok, errors
 
+def toast_xml(title, text):
+    """XML для всплывающего уведомления Windows."""
+    esc = lambda s: _html.escape(str(s or ""), quote=True)
+    return ("<toast><visual><binding template=\"ToastText02\">"
+            f"<text id=\"1\">{esc(title)}</text><text id=\"2\">{esc(text)}</text>"
+            "</binding></visual></toast>")
+
+def _desktop_notify_worker(title, text):
+    try:
+        xml = toast_xml(title, text)
+        ps = ("$ErrorActionPreference='SilentlyContinue';"
+              "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;"
+              "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;"
+              "$x = New-Object Windows.Data.Xml.Dom.XmlDocument;"
+              f"$x.LoadXml('{xml}');"
+              "$t = New-Object Windows.UI.Notifications.ToastNotification $x;"
+              "$a = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
+              "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($a).Show($t)")
+        subprocess.run(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                       capture_output=True, timeout=15, creationflags=0x08000000)
+    except Exception:
+        pass
+
+def desktop_notify(title, text):
+    """Всплывающее уведомление Windows в фоне (настройка WINDOWS_NOTIFY=0 выключает)."""
+    if os.name != "nt" or app.config.get("TESTING"): return
+    if str(cfg("WINDOWS_NOTIFY", "1")).strip() == "0": return
+    threading.Thread(target=_desktop_notify_worker, args=(title, str(text)[:300]), daemon=True).start()
+
 def push(text):
     """Внешнее уведомление в фоне, чтобы не тормозить запрос."""
     if cfg("TELEGRAM_BOT_TOKEN", "") or cfg("SMTP_HOST", ""):
         threading.Thread(target=notify_external, args=(text,), daemon=True).start()
+    if str(cfg("WINDOWS_NOTIFY", "1")).strip() != "0":
+        desktop_notify("Панель заказов", text)
 
 def reminder_loop():
     """Раз в час: напоминания о просроченных заказах и задачах (не чаще раза в день)."""
@@ -7132,6 +7199,28 @@ def pay_link_url(o, amount):
                .replace("{no}", o["quote_no"] or str(o["id"]))
                .replace("{title}", o["title"] or ""))
 
+def qr_png(text):
+    """PNG с QR-кодом для ссылки оплаты. None, если библиотека qrcode не установлена."""
+    try:
+        import qrcode
+        img = qrcode.make(text)
+        buf = io.BytesIO(); img.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:
+        return None
+
+@app.route("/pay/<token>/qr.png")
+def pay_qr(token):
+    o = db().execute("SELECT * FROM orders WHERE pay_token=?", (token,)).fetchone() or abort(404)
+    amount = order_debt(o) or float(o["amount"] or 0)
+    link = pay_link_url(o, amount)
+    if not link: abort(404)
+    data = qr_png(link)
+    if not data: abort(503)
+    resp = send_file(io.BytesIO(data), mimetype="image/png")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
 @app.route("/pay/<token>")
 def pay_page(token):
     o = db().execute("SELECT * FROM orders WHERE pay_token=?", (token,)).fetchone() or abort(404)
@@ -7145,6 +7234,10 @@ def pay_page(token):
             + "</p>")
     if link:
         body += f"<p><a class='paybtn' href='{_html.escape(link, quote=True)}'>Оплатить онлайн</a></p>"
+        body += (f"<p style='text-align:center'><img src='{url_for('pay_qr', token=token)}' "
+                 "alt='QR-код для оплаты' width='220' height='220' "
+                 "style='border:1px solid #e2e8f0;border-radius:10px;background:#fff;padding:8px'>"
+                 "<br><span class='mute'>Наведите камеру телефона, чтобы открыть оплату</span></p>")
     else:
         body += ("<p class='mute'>Онлайн-оплата не подключена. Переведите сумму по реквизитам из счёта "
                  "и нажмите кнопку ниже.</p>")
@@ -8550,16 +8643,17 @@ tick();
     <form method="get" action="{{ url_for('portable_zip') }}"><button>⬇ Скачать пакет</button></form></div></div>
 
 {% elif view == 'clients' %}
-<div class="tabs"><a class="tab {{ 'on' if not reg }}" href="{{ url_for('clients') }}">Все клиенты</a><a class="tab {{ 'on' if reg }}" href="{{ url_for('clients', regular=1) }}">★ Постоянные клиенты</a></div>
+<div class="tabs"><a class="tab {{ 'on' if not reg and not sleep }}" href="{{ url_for('clients') }}">Все клиенты</a><a class="tab {{ 'on' if reg }}" href="{{ url_for('clients', regular=1) }}">★ Постоянные клиенты</a><a class="tab {{ 'on' if sleep }}" href="{{ url_for('clients', sleep=60) }}">😴 Спящие (60+ дн.)</a></div>
 <div class="grid">
   <div class="box wrap">
-    <form method="get" class="row" style="margin-bottom:10px"><input name="q" value="{{ q }}" placeholder="Поиск по имени, телефону, e-mail">{% if reg %}<input type="hidden" name="regular" value="1">{% endif %}</form>
-    {% if rows %}<table><tr><th></th><th>Клиент</th><th>Контакты</th><th>Заказов</th></tr>
+    <form method="get" class="row" style="margin-bottom:10px"><input name="q" value="{{ q }}" placeholder="Поиск по имени, телефону, e-mail"><select name="sleep" aria-label="Спящие клиенты"><option value="">Все клиенты</option>{% for d in (30, 60, 90, 180) %}<option value="{{ d }}" {{ 'selected' if sleep == d }}>Спящие {{ d }}+ дн.</option>{% endfor %}</select>{% if reg %}<input type="hidden" name="regular" value="1">{% endif %}<button style="flex:none">Найти</button></form>
+    {% if rows %}<table><tr><th></th><th>Клиент</th><th>Контакты</th><th>Заказов</th><th>Последний заказ</th></tr>
     {% for r in rows %}<tr><td>{{ cphoto(r) }}</td>
       <td><a href="{{ url_for('client', cid=r.id) }}"><b>{{ r.name }}</b></a>{% if r.regular %} <span class="st star">★</span>{% endif %}</td>
-      <td class="mute">{{ r.phone or '' }}<br>{{ r.email or '' }}{% if r.telegram %}<br>TG: {{ r.telegram }}{% endif %}{% if r.whatsapp %}<br>WA: {{ r.whatsapp }}{% endif %}</td><td>{{ r.n }}</td></tr>{% endfor %}</table>
-    {% if pages > 1 %}<div class="pager"><a class="tab {{ 'off' if page <= 1 }}" href="{{ url_for('clients', regular=1 if reg else None, q=q or None, page=page - 1) if page > 1 else '#' }}">←</a><span class="mute">Страница {{ page }} из {{ pages }}</span><a class="tab {{ 'off' if page >= pages }}" href="{{ url_for('clients', regular=1 if reg else None, q=q or None, page=page + 1) if page < pages else '#' }}">→</a><span class="mute">по {{ per }} на странице</span></div>{% endif %}
-    {% else %}{{ emptybox('Постоянных клиентов пока нет. Отметьте клиента в его карточке.' if reg else 'Клиентов пока нет.') }}{% endif %}
+      <td class="mute">{{ r.phone or '' }}<br>{{ r.email or '' }}{% if r.telegram %}<br>TG: {{ r.telegram }}{% endif %}{% if r.whatsapp %}<br>WA: {{ r.whatsapp }}{% endif %}</td><td>{{ r.n }}</td>
+      <td class="mute">{{ r.last_date|ru_date if r.last_date else '—' }}{% if r.idle_days is not none %} · {{ r.idle_days }} дн.{% endif %}</td></tr>{% endfor %}</table>
+    {% if pages > 1 %}<div class="pager"><a class="tab {{ 'off' if page <= 1 }}" href="{{ url_for('clients', regular=1 if reg else None, sleep=sleep or None, q=q or None, page=page - 1) if page > 1 else '#' }}">←</a><span class="mute">Страница {{ page }} из {{ pages }}</span><a class="tab {{ 'off' if page >= pages }}" href="{{ url_for('clients', regular=1 if reg else None, sleep=sleep or None, q=q or None, page=page + 1) if page < pages else '#' }}">→</a><span class="mute">по {{ per }} на странице</span></div>{% endif %}
+    {% else %}{{ emptybox('Спящих клиентов нет — все недавно заказывали.' if sleep else ('Постоянных клиентов пока нет. Отметьте клиента в его карточке.' if reg else 'Клиентов пока нет.')) }}{% endif %}
   </div>
   <form class="box" method="post" action="{{ url_for('client_add') }}" enctype="multipart/form-data"><h2>Новый клиент</h2>
     <label>Имя / компания</label><input name="name" required><label>Телефон</label><input name="phone">
@@ -8584,7 +8678,7 @@ tick();
 <div class="grid">
   <div class="box wrap"><h2>Заказы клиента</h2>
     {% if orders %}<table><tr><th>№</th><th>Заказ</th><th>Срок</th><th>Статус</th></tr>
-    {% for o in orders %}<tr><td>{{ o.id }}</td><td><a href="{{ url_for('order', oid=o.id) }}"><b>{{ o.title }}</b></a>{% if o.archived %} <span class="st">📦 архив</span>{% endif %}</td><td>{{ o.deadline or '—' }}</td><td><span class="st st-{{ o.status }}">{{ o.status }}</span></td></tr>{% endfor %}</table>
+    {% for o in orders %}<tr><td>{{ o.id }}</td><td><a href="{{ url_for('order', oid=o.id) }}"><b>{{ o.title }}</b></a>{% if o.archived %} <span class="st">📦 архив</span>{% endif %}</td><td>{{ o.deadline|ru_date }}</td><td><span class="st st-{{ o.status }}">{{ o.status }}</span></td></tr>{% endfor %}</table>
     {% else %}{{ emptybox('Заказов пока нет.') }}{% endif %}</div>
   <div>
     <form class="box" method="post" action="{{ url_for('client_edit', cid=c.id) }}" enctype="multipart/form-data"><h2>Клиент №{{ c.id }}</h2>
@@ -8680,7 +8774,7 @@ tick();
       <td>{{ o.id }}</td>
       <td><div class="who">{{ avatar(cmap.get(o.client_id)) }}<div><a href="{{ url_for('order', oid=o.id) }}"><b>{{ o.title }}</b></a><br><span class="mute">{{ '★ ' if regs.get(o.client_id) }}{% if cmap.get(o.client_id) and not o.archived %}<a href="{{ url_for('client', cid=o.client_id) }}" title="Карточка клиента">{{ o.client }}</a>{% if cmap[o.client_id].phone %} · {{ cmap[o.client_id].phone }}{% endif %}{% else %}{{ o.client or 'Клиент не указан' }}{% endif %}</span></div></div></td>
       <td>{{ names.get(o.assignee_id) or '—' }}</td>
-      <td>{{ o.deadline or '—' }}{% if d %}<span class="due {{ d[0] }}">{{ d[1] }}</span>{% endif %}</td>
+      <td>{{ o.deadline|ru_date }}{% if d %}<span class="due {{ d[0] }}">{{ d[1] }}</span>{% endif %}</td>
       <td><span class="st st-{{ o.status }}">{{ o.status }}</span>
         {% if user.role != 'viewer' and (user.role in ('manager', 'owner') or o.status != 'Выполнен') %}<form class="stform" method="post" action="{{ url_for('set_status', oid=o.id) }}">
           <input type="hidden" name="next" value="{{ request.full_path.rstrip('?') }}">
@@ -8782,7 +8876,7 @@ tick();
     <td><b>{{ t.title }}</b>{% if t.description %}<br><span class="mute" style="font-size:12px">{{ t.description }}</span>{% endif %}</td>
     <td><a href="{{ url_for('order', oid=t.order_id) }}">№{{ t.order_id }} {{ t.order_title }}</a></td>
     <td>{{ t.assignee_name or '—' }}</td>
-    <td>{{ t.due or '—' }}</td>
+    <td>{{ t.due|ru_date }}</td>
     <td>{{ t.priority or 0 }}</td>
     <td style="white-space:nowrap">
       <span class="tasktimer" data-seconds="{{ t.timer_seconds or 0 }}" data-started="{{ t.timer_started or '' }}" style="font-variant-numeric:tabular-nums">{{ (t.timer_seconds or 0)|fmt_time }}</span>
@@ -8856,7 +8950,7 @@ tick();
 {% for o in orders %}{% if o.deadline <= soon %}<tr>
   <td>{{ o.id }}</td><td><a href="{{ url_for('order', oid=o.id) }}"><b>{{ o.title }}</b></a></td>
   <td class="mute">{{ o.client or '—' }}</td>
-  <td class="{{ 'due late' if o.deadline < today else ('due soon' if o.deadline == today else '') }}">{{ o.deadline }}</td>
+  <td class="{{ 'due late' if o.deadline < today else ('due soon' if o.deadline == today else '') }}">{{ o.deadline|ru_date }}</td>
   <td class="mute">{{ names.get(o.assignee_id) or '—' }}</td>
   <td><span class="st st-{{ o.status }}">{{ o.status }}</span></td>
   <td>{% if user.role != 'viewer' %}<form method="post" action="{{ url_for('set_status', oid=o.id) }}" style="margin:0"><input type="hidden" name="next" value="{{ url_for('today_page') }}">
@@ -8867,7 +8961,7 @@ tick();
 {% for t in tasks %}{% if t.due <= soon %}<tr>
   <td>{{ t.title }}</td><td><a href="{{ url_for('order', oid=t.order_id) }}#sec-tasks">№{{ t.order_id }} {{ t.otitle }}</a></td>
   <td class="mute">{{ t.aname or '—' }}</td>
-  <td class="{{ 'due late' if t.due < today else ('due soon' if t.due == today else '') }}">{{ t.due }}</td>
+  <td class="{{ 'due late' if t.due < today else ('due soon' if t.due == today else '') }}">{{ t.due|ru_date }}</td>
   <td><span class="st">{{ t.status }}</span></td></tr>{% endif %}{% endfor %}</table>
 {% else %}<div class="empty">Открытых задач с датой нет.</div>{% endif %}</div>
 <div class="box"><h2>Клиенты без ответа</h2>
@@ -8884,7 +8978,7 @@ tick();
   {% for o in cols[s] %}<a class="bcard" href="{{ url_for('order', oid=o.id) }}" draggable="true" data-id="{{ o.id }}">
     <b>№{{ o.id }} {{ o.title }}</b>
     <span class="mute">{{ cmap.get(o.client_id).name if cmap.get(o.client_id) else (o.client or '—') }}</span>
-    <span class="bmeta"><span class="{{ 'due late' if o.deadline and o.deadline < today_iso else '' }}">{{ o.deadline or 'без срока' }}</span><span class="mute">{{ names.get(o.assignee_id) or '' }}</span></span></a>{% endfor %}
+    <span class="bmeta"><span class="{{ 'due late' if o.deadline and o.deadline < today_iso else '' }}">{{ o.deadline|ru_date if o.deadline else 'без срока' }}</span><span class="mute">{{ names.get(o.assignee_id) or '' }}</span></span></a>{% endfor %}
   {% if not cols[s] %}<div class="empty">Пусто</div>{% endif %}
 </div>{% endfor %}
 </div>
@@ -9251,7 +9345,7 @@ tick();setInterval(tick,1000);})();
           {% if t.created %}<br><span class="mute" style="font-size:11px">создана {{ t.created[:10] }}{% if t.created_by %} · автор №{{ t.created_by }}{% endif %}</span>{% endif %}
         </td>
         <td class="mute">{{ t.assignee_name or '—' }}</td>
-        <td class="mute">{{ t.due or '—' }}</td>
+        <td class="mute">{{ t.due|ru_date }}</td>
         <td style="white-space:nowrap">
           {% if mgr or t.created_by == user.id or t.assignee_id == user.id %}
           <details class="fmenu"><summary class="ib" title="Ещё" aria-label="Ещё">⋯</summary><div class="fmenu-list">
@@ -9341,6 +9435,7 @@ tick();setInterval(tick,1000);})();
         <a class="tl" href="{{ url_for('quote_doc', oid=o.id) }}" style="margin-left:6px">Документ</a> · <a href="{{ url_for('quote_pdf', oid=o.id) }}">PDF</a>
         · <a href="{{ url_for('act_pdf', oid=o.id) }}">Акт</a></p>
       {% if pay_url %}<p class="mute" style="margin:4px 0 0">Ссылка на оплату: <input readonly value="{{ pay_url }}" onclick="this.select()" style="font-size:12px"></p>
+      <p style="margin:8px 0 0"><img src="{{ url_for('pay_qr', token=pay_token) }}" alt="QR-код для оплаты" width="140" height="140" style="border:1px solid var(--line);border-radius:8px;background:#fff;padding:4px"></p>
       {% else %}<p class="mute" style="margin:4px 0 0"><a href="{{ url_for('pay_page', token=pay_token) }}" target="_blank">Страница оплаты для клиента</a> · шаблон ссылки задаётся в Настройках</p>{% endif %}
       <h2 style="margin-top:18px">Затраты и маржа</h2>
       {% if costs %}<table><tr><th>Затрата</th><th>Сумма</th><th></th></tr>
@@ -9402,7 +9497,7 @@ tick();setInterval(tick,1000);})();
       <form method="post" action="{{ url_for('order_keep', oid=o.id) }}"><button class="ghost" style="margin-top:8px">{{ 'Снять закрепление' if o.keep else 'Не архивировать автоматически' }}</button></form></div>
     {% else %}
     <div class="box"><h2>Заказ №{{ o.id }}: {{ o.title }}</h2>
-      <p class="mute">Срок: {{ o.deadline or '—' }}<br>Статус: <span class="st st-{{ o.status }}">{{ o.status }}</span></p>
+      <p class="mute">Срок: {{ o.deadline|ru_date }}<br>Статус: <span class="st st-{{ o.status }}">{{ o.status }}</span></p>
       <p style="white-space:pre-wrap">{{ o.description or 'Описание не заполнено.' }}</p>
       {% if o.archived %}{% elif o.status != 'Выполнен' %}<form method="post" action="{{ url_for('set_status', oid=o.id) }}" class="row">
         <select name="status">{% for s in ['В работе', 'На проверке'] %}<option {{ 'selected' if s == o.status }}>{{ s }}</option>{% endfor %}</select><button style="margin:0">Сменить статус</button></form>

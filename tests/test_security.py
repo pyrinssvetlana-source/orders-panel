@@ -173,6 +173,64 @@ class SecurityTests(unittest.TestCase):
         finally:
             self._drop_user(uid)
 
+    def test_dates_single_format(self):
+        self.assertEqual(appmod.fmt_date("2026-12-10"), "10.12.2026")
+        self.assertEqual(appmod.fmt_date("2026-12-10 15:30:00"), "10.12.2026")
+        self.assertEqual(appmod.fmt_date("10.12.2026 15:30"), "10.12.2026")
+        self.assertEqual(appmod.fmt_date(""), "—")
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertNotIn("2000-01-01", html)
+
+    def test_desktop_notify_escapes_xml(self):
+        xml = appmod.toast_xml("A & B", "<текст>")
+        self.assertIn("A &amp; B", xml)
+        self.assertIn("&lt;текст&gt;", xml)
+        appmod.desktop_notify("тест", "текст")      # в TESTING ничего не запускает
+
+    def test_qr_png_for_pay_link(self):
+        with appmod.app.app_context():
+            appmod.g.user = {"id": 1, "role": "manager", "username": "admin"}
+            cur = appmod.db().execute("INSERT INTO orders(title,created,created_iso,status,folder,amount,pay_token) "
+                                      "VALUES('тест qr',?,?,'Новый','',500,'tok-qr-sec')",
+                                      (appmod.now(), appmod.iso_now()))
+            oid = cur.lastrowid; appmod.db().commit()
+        try:
+            old = appmod.load_settings
+            appmod.load_settings = lambda: {"PAY_LINK_TEMPLATE": "https://pay.example/{order}?sum={sum}"}
+            try:
+                r = self.client.get("/pay/tok-qr-sec/qr.png")
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.mimetype, "image/png")
+                self.assertTrue(r.get_data().startswith(b"\x89PNG"))
+                page = self.client.get("/pay/tok-qr-sec").get_data(as_text=True)
+                self.assertIn("qr.png", page)
+            finally:
+                appmod.load_settings = old
+        finally:
+            with appmod.app.app_context():
+                appmod.db().execute("DELETE FROM orders WHERE id=?", (oid,))
+                appmod.db().commit()
+
+    def test_sleeping_clients_filter(self):
+        with appmod.app.app_context():
+            cur = appmod.db().execute("INSERT INTO clients(name,created) VALUES('Спящий тест',?)",
+                                      (appmod.now(),))
+            cid = cur.lastrowid
+            appmod.db().execute("INSERT INTO orders(title,client_id,created,created_iso,status,folder) "
+                                "VALUES('старый',?,?,?,'Выполнен','')",
+                                (cid, appmod.now(), "2020-01-01 10:00:00"))
+            appmod.db().commit()
+        try:
+            html = self.client.get("/clients?sleep=60").get_data(as_text=True)
+            self.assertIn("Спящий тест", html)
+            html2 = self.client.get("/clients?sleep=60&q=Тестовый").get_data(as_text=True)
+            self.assertNotIn("Спящий тест", html2)
+        finally:
+            with appmod.app.app_context():
+                appmod.db().execute("DELETE FROM orders WHERE client_id=?", (cid,))
+                appmod.db().execute("DELETE FROM clients WHERE id=?", (cid,))
+                appmod.db().commit()
+
     def test_old_logs_are_cleaned(self):
         with appmod.app.app_context():
             appmod.db().execute(
