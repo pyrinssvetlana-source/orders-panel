@@ -154,7 +154,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.21.0"
+APP_VERSION = "3.22.0"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 7                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -1431,7 +1431,26 @@ def dashboard():
     paid_map = {r["order_id"]: float(r["s"] or 0) for r in
                 db().execute("SELECT order_id, SUM(amount) s FROM payments GROUP BY order_id").fetchall()}
     total_paid = sum(paid_map.get(o["id"], 0) for o in allo)
-    body = "<div class='kpi'>"
+    # состояние системы: снимки базы и место на диске
+    health_problems = []
+    zips = sorted(BACKUP_DIR.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+    last_bk = datetime.fromtimestamp(zips[0].stat().st_mtime) if zips else None
+    if not last_bk:
+        health_problems.append("ещё не сделано ни одного снимка базы")
+    elif (datetime.now() - last_bk).total_seconds() > 48 * 3600:
+        health_problems.append(f"последний снимок базы {fmt_date(last_bk.isoformat())} — старше 2 суток")
+    try: free_bytes = shutil.disk_usage(STORAGE_ROOT).free
+    except OSError: free_bytes = None
+    if free_bytes is not None and free_bytes < 1024 ** 3:
+        health_problems.append("на диске меньше 1 ГБ свободного места")
+    health_html = ("<div class='box'><h2>Состояние системы</h2>"
+                   + ("<div class='alert late'>" + "<br>".join(_html.escape(x) for x in health_problems) + "</div>" if health_problems else
+                      "<p class='mute' style='margin:0'>Снимки базы свежие, место на диске есть.</p>")
+                   + "<p class='mute' style='margin:8px 0 0'>Последний снимок: "
+                   + (fmt_date(last_bk.isoformat()) if last_bk else "нет")
+                   + (f" · свободно на диске: {human(free_bytes)}" if free_bytes is not None else "")
+                   + f" · <a href='{url_for('diagnostics_page')}'>Диагностика</a></p></div>")
+    body = health_html + "<div class='kpi'>"
     for s, c in status_counts.items():
         body += f"<div><span>{_html.escape(s)}</span><b>{c}</b></div>"
     body += (f"<div><span>Всего активных</span><b>{len(allo)}</b></div>"
@@ -2563,11 +2582,30 @@ def cleanup_old_logs(days=180):
     except sqlite3.Error as e:
         log.warning("Чистка журналов не выполнена: %s", e)
 
+def maybe_vacuum():
+    """Сжимает базу, если в ней много свободных страниц и на диске достаточно места."""
+    try:
+        with closing(_connect(DB_PATH)) as c:
+            page = c.execute("PRAGMA page_count").fetchone()[0] or 0
+            free = c.execute("PRAGMA freelist_count").fetchone()[0] or 0
+            psize = c.execute("PRAGMA page_size").fetchone()[0] or 4096
+            if page < 1000 or free < 200 or free / page < 0.25:
+                return False
+            need = page * psize
+            if shutil.disk_usage(DB_PATH.parent).free < need * 2:
+                return False
+            c.execute("VACUUM")
+            return True
+    except (sqlite3.Error, OSError) as e:
+        log.warning("Сжатие базы не выполнено: %s", e)
+        return False
+
 def maintenance_loop():
-    """Раз в сутки чистит старые журналы."""
+    """Раз в сутки чистит старые журналы и при необходимости сжимает базу."""
     while True:
         time.sleep(24 * 3600)
         cleanup_old_logs()
+        maybe_vacuum()
 
 def audit(action, entity, entity_id=None, old=None, new=None, note=None):
     try:
@@ -4321,6 +4359,7 @@ def settings_notify():
     st["AUTO_NOTIFY"] = "1" if request.form.get("AUTO_NOTIFY") else "0"
     st["AUTO_REMIND_DEBT"] = "1" if request.form.get("AUTO_REMIND_DEBT") else "0"
     st["WINDOWS_NOTIFY"] = "1" if request.form.get("WINDOWS_NOTIFY") else "0"
+    st["WEEKLY_SUMMARY"] = "1" if request.form.get("WEEKLY_SUMMARY") else "0"
     st.setdefault("AUTO_NOTIFY_STATUSES", "На проверке,Выполнен")
     st["IMAP_SSL"] = "1" if request.form.get("IMAP_SSL") else "0"
     pw = (request.form.get("SMTP_PASS") or "").strip()
@@ -5592,14 +5631,54 @@ def push(text):
                     if now_ts - v > 60: del _PUSH_SEEN[k]
         desktop_notify("Панель заказов", text)
 
+def weekly_summary_text():
+    """Короткая сводка для руководителя за последние 7 дней."""
+    now = datetime.now()
+    today = now.date()
+    cut = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    iso_cut = (now - timedelta(days=7)).strftime("%Y-%m-%d")
+    new_n = db().execute(
+        "SELECT COUNT(*) FROM orders WHERE archived=0 AND (COALESCE(created_iso,created)>=? OR substr(COALESCE(created_iso,created),1,10)>=?)",
+        (cut, iso_cut)).fetchone()[0]
+    done_n = db().execute(
+        "SELECT COUNT(*) FROM orders WHERE archived=0 AND status='Выполнен' AND COALESCE(completed_at,updated_at,'')>=?",
+        (cut,)).fetchone()[0]
+    paid_week = float(db().execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE created>=?", (cut,)).fetchone()[0] or 0)
+    debt_rows = db().execute(
+        "SELECT o.amount, COALESCE(SUM(p.amount),0) paid FROM orders o "
+        "LEFT JOIN payments p ON p.order_id=o.id WHERE o.archived=0 GROUP BY o.id").fetchall()
+    total_debt = sum(max(0.0, float(r["amount"] or 0) - float(r["paid"] or 0)) for r in debt_rows)
+    overdue = 0
+    soon = 0
+    for o in db().execute("SELECT deadline FROM orders WHERE archived=0 AND status NOT IN ('Выполнен','Отменён') "
+                          "AND deadline IS NOT NULL AND deadline<>''").fetchall():
+        try: d = (date.fromisoformat(o["deadline"]) - today).days
+        except ValueError: continue
+        if d < 0: overdue += 1
+        elif d <= 7: soon += 1
+    lines = ["📊 Сводка за неделю:",
+             f"• Новых заказов: {new_n}",
+             f"• Выполнено: {done_n}",
+             f"• Оплачено: {money(paid_week)}",
+             f"• Общий долг: {money(total_debt)}",
+             f"• Просрочено: {overdue}",
+             f"• Срок на этой неделе: {soon}"]
+    return "\n".join(lines)
+
 def reminder_loop():
-    """Раз в час: напоминания о просроченных заказах и задачах (не чаще раза в день)."""
+    """Раз в час: напоминания о просроченных заказах и задачах (не чаще раза в день), сводка по понедельникам."""
     time.sleep(60)
     while True:
         try:
             with app.app_context():
                 run_auto_repeats()
                 auto_debt_reminders()
+                if str(cfg("WEEKLY_SUMMARY", "1")).strip() != "0" and datetime.now().weekday() == 0:
+                    y, w, _ = date.today().isocalendar()
+                    wk = f"weekly_summary:{y}-W{w:02d}"
+                    if kv_get(wk, "") != "1":
+                        push(weekly_summary_text())
+                        kv_set(wk, "1")
                 key = "reminded:" + date.today().isoformat()
                 if kv_get(key, "") != "1":
                     lines = []
@@ -8438,6 +8517,7 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
     <input name="PAY_LINK_TEMPLATE" value="{{ st.get('PAY_LINK_TEMPLATE','') }}" placeholder="https://pay.example.ru/?sum={sum}&order={order}">
     <p class="mute">Подстановки: {sum} — сумма, {order} — номер заказа, {no} — номер счёта, {title} — название. Если пусто, клиенту показывается страница «я оплатил» без кнопки провайдера.</p>
     <label class="chk"><input type="checkbox" name="WINDOWS_NOTIFY" {{ 'checked' if st.get('WINDOWS_NOTIFY', '1') != '0' }}> Всплывающие уведомления Windows на этом компьютере</label>
+    <label class="chk"><input type="checkbox" name="WEEKLY_SUMMARY" {{ 'checked' if st.get('WEEKLY_SUMMARY', '1') != '0' }}> Еженедельная сводка по понедельникам (новые заказы, оплаты, долги, сроки)</label>
     <label class="chk"><input type="checkbox" name="AUTO_NOTIFY" {{ 'checked' if st.get('AUTO_NOTIFY') == '1' }}> Письмо клиенту при смене статуса</label>
     <label>На какие статусы отправлять</label><input name="AUTO_NOTIFY_STATUSES" value="{{ st.get('AUTO_NOTIFY_STATUSES','На проверке,Выполнен') }}">
     <label class="chk"><input type="checkbox" name="AUTO_REMIND_DEBT" {{ 'checked' if st.get('AUTO_REMIND_DEBT') == '1' }}> Напоминать клиенту о долге (не чаще раза в 7 дней)</label>

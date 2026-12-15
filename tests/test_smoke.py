@@ -107,6 +107,24 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertIn("Состояние файлов", r.get_data(as_text=True))
 
+    def test_weekly_summary_and_health(self):
+        with appmod.app.app_context():
+            appmod.db().execute(
+                "UPDATE orders SET amount=1000, created_iso=? WHERE id=2", (appmod.iso_now(),))
+            appmod.db().execute(
+                "INSERT INTO payments(order_id,amount,note,who,created) VALUES(2,400,'тест','admin',?)",
+                (appmod.iso_now(),))
+            appmod.db().commit()
+        with appmod.app.app_context():
+            txt = appmod.weekly_summary_text()
+        self.assertIn("Сводка за неделю", txt)
+        self.assertIn("Оплачено:", txt)
+        self.assertIn("Общий долг:", txt)
+        self.assertIn("Срок на этой неделе", txt)
+        html = self.client.get("/dashboard").get_data(as_text=True)
+        self.assertIn("Состояние системы", html)
+        self.assertTrue("снимок" in html or "место на диске" in html)
+
     def test_order_page_has_new_blocks(self):
         r = self.client.get("/order/2")
         text = r.get_data(as_text=True)
