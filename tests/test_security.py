@@ -127,6 +127,64 @@ class SecurityTests(unittest.TestCase):
                 import shutil
                 shutil.rmtree(folder, ignore_errors=True)
 
+    def test_json_post_needs_csrf_header(self):
+        old = appmod.app.config["TESTING"]
+        appmod.app.config["TESTING"] = False
+        try:
+            r = self.client.post("/ui/prefs", json={"items": {"sec_json": "1"}})
+            self.assertEqual(r.status_code, 403)
+            html = self.client.get("/").get_data(as_text=True)
+            token = html.split('name="csrf" content="')[1].split('"')[0]
+            r = self.client.post("/ui/prefs", json={"items": {"sec_json": "1"}},
+                                 headers={"X-CSRF-Token": token})
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(r.get_json()["ok"])
+        finally:
+            appmod.app.config["TESTING"] = old
+            with appmod.app.app_context():
+                appmod.db().execute("DELETE FROM ui_prefs WHERE key='sec_json'")
+                appmod.db().commit()
+
+    def test_manager_without_money_perm_is_limited(self):
+        uid = self._add_user("sec_nomoney", "manager")
+        try:
+            with appmod.app.app_context():
+                appmod.db().execute("UPDATE users SET permissions='delete' WHERE id=?", (uid,))
+                appmod.db().commit()
+            self._login(uid)
+            old = appmod.app.config["TESTING"]
+            appmod.app.config["TESTING"] = False
+            try:
+                self.assertEqual(self.client.get("/dashboard").status_code, 403)
+                self.assertEqual(self.client.get("/reports").status_code, 403)
+                self.assertEqual(self.client.get("/").status_code, 200)
+            finally:
+                appmod.app.config["TESTING"] = old
+        finally:
+            self._drop_user(uid)
+
+    def test_role_sections_closed(self):
+        uid = self._add_user("sec_exec", "executor")
+        try:
+            self._login(uid)
+            for path in ("/settings", "/users", "/security", "/diagnostics"):
+                self.assertEqual(self.client.get(path).status_code, 403, path)
+            self.assertEqual(self.client.get("/owner").status_code, 403)
+        finally:
+            self._drop_user(uid)
+
+    def test_old_logs_are_cleaned(self):
+        with appmod.app.app_context():
+            appmod.db().execute(
+                "INSERT INTO audit(at,action,entity) VALUES('2000-01-01 00:00:00','old','test')")
+            appmod.db().execute(
+                "INSERT INTO login_log(at,username,ok) VALUES('2000-01-01 00:00:00','old',0)")
+            appmod.db().commit()
+        appmod.cleanup_old_logs()
+        with appmod.app.app_context():
+            self.assertIsNone(appmod.db().execute("SELECT 1 FROM audit WHERE action='old'").fetchone())
+            self.assertIsNone(appmod.db().execute("SELECT 1 FROM login_log WHERE username='old'").fetchone())
+
     def test_update_check_sees_newer_version(self):
         upd = appmod.UPDATE_DIR
         upd.mkdir(parents=True, exist_ok=True)

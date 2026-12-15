@@ -42,24 +42,51 @@ DATA_ROOT.mkdir(parents=True, exist_ok=True)
 
 CONFIG_FILE = BASE / "config.txt"
 
+_CONFIG_CACHE = {"mtime": None, "text": ""}
+
 def read_config_text():
     """config.txt может быть в UTF-8 или в ANSI (cp1251) - читаем оба варианта."""
-    try: raw = CONFIG_FILE.read_bytes()
+    try:
+        mtime = CONFIG_FILE.stat().st_mtime_ns
+        if _CONFIG_CACHE["mtime"] == mtime: return _CONFIG_CACHE["text"]
+        raw = CONFIG_FILE.read_bytes()
     except OSError: return ""
+    text = ""
     for enc in ("utf-8-sig", "cp1251"):
-        try: return raw.decode(enc)
+        try:
+            text = raw.decode(enc); break
         except UnicodeDecodeError: pass
-    return ""
+    _CONFIG_CACHE.update(mtime=mtime, text=text)
+    return text
 
 SETTINGS = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "OrdersPanel" / "settings.json"
+_SETTINGS_CACHE = {"mtime": None, "data": {}}
+_SETTINGS_LOCK = threading.Lock()
 
 def load_settings():
-    try: return json.loads(SETTINGS.read_text(encoding="utf-8"))
-    except (OSError, ValueError): return {}
+    """Настройки читаются с диска только при изменении файла."""
+    try: mtime = SETTINGS.stat().st_mtime_ns
+    except OSError: return {}
+    with _SETTINGS_LOCK:
+        if _SETTINGS_CACHE["mtime"] == mtime:
+            return dict(_SETTINGS_CACHE["data"])
+    try:
+        data = json.loads(SETTINGS.read_text(encoding="utf-8"))
+        if not isinstance(data, dict): data = {}
+    except (OSError, ValueError):
+        data = {}
+    with _SETTINGS_LOCK:
+        _SETTINGS_CACHE["mtime"] = mtime
+        _SETTINGS_CACHE["data"] = data
+    return dict(data)
 
 def save_settings(d):
     SETTINGS.parent.mkdir(parents=True, exist_ok=True)
     SETTINGS.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _SETTINGS_LOCK:
+        _SETTINGS_CACHE["data"] = dict(d)
+        try: _SETTINGS_CACHE["mtime"] = SETTINGS.stat().st_mtime_ns
+        except OSError: _SETTINGS_CACHE["mtime"] = None
 
 def cfg(key, default):
     settings = load_settings()
@@ -127,7 +154,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.18.2"
+APP_VERSION = "3.19.0"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 7                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -146,7 +173,8 @@ app.jinja_env.globals["ORDER_SOURCES"] = ORDER_SOURCES
 if not KEY_PATH.exists(): KEY_PATH.write_text(secrets.token_hex(32))
 app.secret_key = KEY_PATH.read_text()
 app.config.update(MAX_CONTENT_LENGTH=2 * 1024**3, SESSION_COOKIE_SAMESITE="Lax",
-                  SESSION_COOKIE_HTTPONLY=True)
+                  SESSION_COOKIE_HTTPONLY=True,
+                  SESSION_COOKIE_SECURE=str(cfg("COOKIE_SECURE", "0")).strip() == "1")
 app.permanent_session_lifetime = timedelta(hours=max(1, int(cfg("SESSION_HOURS", "12") or 12)))
 app.config["PERMANENT_SESSION_LIFETIME"] = app.permanent_session_lifetime
 
@@ -185,10 +213,15 @@ def csrf_protect():
     if request.method not in ("POST", "PUT", "PATCH", "DELETE"): return
     if app.config.get("TESTING"): return
     if any(request.path.startswith(p) for p in CSRF_SAFE_PREFIX): return
-    if request.mimetype not in ("application/x-www-form-urlencoded", "multipart/form-data"): return
-    sent, tok = request.form.get("_csrf", ""), session.get("_csrf", "")
+    if request.mimetype == "application/json":
+        sent = request.headers.get("X-CSRF-Token", "")
+    elif request.mimetype in ("application/x-www-form-urlencoded", "multipart/form-data"):
+        sent = request.form.get("_csrf", "")
+    else:
+        return
+    tok = session.get("_csrf", "")
     if not tok or not sent or not secrets.compare_digest(sent, tok):
-        log.warning("Отклонена форма без CSRF-токена: %s %s", request.method, request.path)
+        log.warning("Отклонён запрос без CSRF-токена: %s %s", request.method, request.path)
         abort(403)
 
 @app.after_request
@@ -241,8 +274,12 @@ LICENSE_PUBLIC_KEY_B64 = "WlGE5E7l47dD1pNyNqk4pL/GOZT9nd+hHM57ge2euqE="
 LICENSE_WHITELIST = ("static", "pwa_manifest", "pwa_sw", "pwa_icon", "login", "setup",
                      "login_storage", "activate", "license_status", "settings_license_page")
 
+_MACHINE_ID = None
+
 def machine_id():
-    """Стабильный идентификатор машины (без внешних зависимостей)."""
+    """Стабильный идентификатор машины (без внешних зависимостей). Считается один раз за запуск."""
+    global _MACHINE_ID
+    if _MACHINE_ID: return _MACHINE_ID
     try:
         import platform, uuid
         parts = [platform.node(), platform.system(), platform.machine(), platform.processor()]
@@ -259,9 +296,10 @@ def machine_id():
         except Exception:
             pass
         raw = "|".join(str(p) for p in parts)
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+        _MACHINE_ID = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
     except Exception:
-        return hashlib.sha256(str(time.time()).encode()).hexdigest()[:24]
+        _MACHINE_ID = hashlib.sha256(str(time.time()).encode()).hexdigest()[:24]
+    return _MACHINE_ID
 
 def _parse_iso(s):
     if not s: return None
@@ -450,27 +488,28 @@ def _owner_account():
     except Exception:
         return False
 
-def license_status():
-    """Возвращает (state, info): state in {licensed, trial, expired}; info dict."""
-    if os.environ.get("LICENSE_DISABLED") == "1":
-        return "licensed", {"reason": "disabled"}
-    if _owner_account():
-        return "licensed", {"reason": "owner", "until": "бессрочно"}
-    r = _license_row()
-    if r is None:
-        return "licensed", {"reason": "no-row"}
-    now = datetime.now()
-    last = _parse_iso(r["last_seen"])
-    effective = now
-    if last is not None and now < last - timedelta(days=1):
-        effective = last
-    # обновляем last_seen в БД
+_LICENSE_CACHE = {}                                 # результат проверки лицензии на несколько секунд
+_LICENSE_CACHE_TTL = 5
+_LICENSE_SEEN_AT = 0.0                              # когда последний раз писали last_seen
+_LICENSE_SEEN_EVERY = 60                            # не чаще раза в минуту
+_LICENSE_LOCK = threading.Lock()
+
+def _license_cache_clear():
+    _LICENSE_CACHE.clear()
+
+def _license_touch_seen(r):
+    """Обновляет last_seen в БД и внешних источниках, но не чаще раза в минуту."""
+    global _LICENSE_SEEN_AT
+    now_ts = time.time()
+    with _LICENSE_LOCK:
+        if now_ts - _LICENSE_SEEN_AT < _LICENSE_SEEN_EVERY:
+            return
+        _LICENSE_SEEN_AT = now_ts
     try:
         db().execute("UPDATE license_state SET last_seen=? WHERE id=1", (iso_now(),))
         db().commit()
     except Exception:
         pass
-    # обновляем last_seen во внешних источниках
     try:
         ext = _external_merged() or {}
         ext.setdefault("trial_started_at", r["trial_started_at"])
@@ -482,6 +521,14 @@ def license_status():
         _write_external_states(ext)
     except Exception:
         pass
+
+def _license_status_compute(r):
+    now = datetime.now()
+    last = _parse_iso(r["last_seen"])
+    effective = now
+    if last is not None and now < last - timedelta(days=1):
+        effective = last
+    _license_touch_seen(r)
     # привязка к машине
     mid = machine_id()
     if r["machine_id"] and r["machine_id"] != mid:
@@ -496,6 +543,25 @@ def license_status():
         return "trial", {"started": r["trial_started_at"], "days": days,
                         "left": max(0, left), "machine": r["machine_id"]}
     return "expired", {"machine": r["machine_id"], "until": r["licensed_until"]}
+
+def license_status():
+    """Возвращает (state, info): state in {licensed, trial, expired}; info dict."""
+    if os.environ.get("LICENSE_DISABLED") == "1":
+        return "licensed", {"reason": "disabled"}
+    if _owner_account():
+        return "licensed", {"reason": "owner", "until": "бессрочно"}
+    r = _license_row()
+    if r is None:
+        return "licensed", {"reason": "no-row"}
+    key = (str(STORAGE_ROOT), r["trial_started_at"], r["trial_days"],
+           r["licensed_until"], r["machine_id"], r["last_seen"])
+    now_ts = time.time()
+    hit = _LICENSE_CACHE.get(key)
+    if hit and hit[0] > now_ts:
+        return hit[1], dict(hit[2])
+    st, info = _license_status_compute(r)
+    _LICENSE_CACHE[key] = (now_ts + _LICENSE_CACHE_TTL, st, dict(info))
+    return st, info
 
 def generate_license_key(machine, days, secret=None):
     """Генерация ключей перенесена в keygen/keygen.py (только у вендора)."""
@@ -568,6 +634,7 @@ def activate_license(key):
         r = db().execute("SELECT * FROM license_state WHERE id=1").fetchone()
         if r is not None:
             _sync_license_state(r)
+        _license_cache_clear()
     except Exception as e:
         return False, f"Не удалось сохранить: {e}"
     return True, res
@@ -1190,13 +1257,6 @@ def manager_only(f):
     @wraps(f)
     def w(*a, **k):
         if g.user["role"] not in ("manager", "owner"): abort(403)
-        return f(*a, **k)
-    return w
-
-def owner_only(f):
-    @wraps(f)
-    def w(*a, **k):
-        if g.user["role"] != "owner": abort(403)
         return f(*a, **k)
     return w
 
@@ -1890,6 +1950,7 @@ def set_storage_root(new):
     try: TRASH_DIR.mkdir(parents=True, exist_ok=True)
     except OSError: pass
     init_db()
+    _license_cache_clear()
     try:
         if KEY_PATH.exists(): app.secret_key = KEY_PATH.read_text().strip()
     except OSError: pass
@@ -2484,6 +2545,26 @@ def update_upload():
 
 # ---------- архив ----------
 def iso_now(): return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def cleanup_old_logs(days=180):
+    """Удаляет старые записи журналов и обновляет статистику SQLite."""
+    cut = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    cut_short = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with closing(_connect(DB_PATH)) as c, c:
+            c.execute("DELETE FROM audit WHERE at<?", (cut,))
+            c.execute("DELETE FROM login_log WHERE at<?", (cut,))
+            c.execute("DELETE FROM login_fails WHERE at<?", (cut_short,))
+            c.execute("DELETE FROM rate_events WHERE at<?", (cut_short,))
+            c.execute("PRAGMA optimize")
+    except sqlite3.Error as e:
+        log.warning("Чистка журналов не выполнена: %s", e)
+
+def maintenance_loop():
+    """Раз в сутки чистит старые журналы."""
+    while True:
+        time.sleep(24 * 3600)
+        cleanup_old_logs()
 
 def audit(action, entity, entity_id=None, old=None, new=None, note=None):
     try:
@@ -7957,7 +8038,7 @@ table.cal td{max-height:96px;overflow:auto}
 </style></head><body>
 {% if user %}<header>
 <button type="button" class="burger" id="burger" aria-label="Меню" aria-expanded="false" aria-controls="drawer"><span></span><span></span><span></span></button>
-<script>window.UI_PREFS={{ ui_prefs|tojson }};function uiSave(k,v){try{localStorage.setItem('collapse:'+k,v)}catch(e){}try{fetch('/ui/prefs',{method:'POST',headers:{"Content-Type":"application/json"},body:JSON.stringify({items:{[k]:v}})});}catch(e){}}</script>
+<script>window.UI_PREFS={{ ui_prefs|tojson }};function uiSave(k,v){try{localStorage.setItem('collapse:'+k,v)}catch(e){}try{var mt=document.querySelector('meta[name="csrf"]');fetch('/ui/prefs',{method:'POST',headers:{"Content-Type":"application/json","X-CSRF-Token":mt?mt.content:''},body:JSON.stringify({items:{[k]:v}})});}catch(e){}}</script>
 <h1><a href="{{ url_for('index') }}" style="color:inherit">Панель заказов</a></h1><span class="mute">v{{ APP_VERSION }}</span>
 {% if section %}<span class="crumb" aria-label="Открытый раздел">{% if section_parent %}<a href="{{ section_parent[1] }}">{{ section_parent[0] }}</a> <span class="mute">›</span> {% endif %}<b aria-current="page">{{ section }}</b></span>{% endif %}
 <span class="me">{{ user.full_name }} · {{ ROLES[user.role] }}</span>
@@ -9699,7 +9780,7 @@ def main():
         try: webbrowser.open(url)
         except Exception: pass
         return
-    init_db(); remote_update_check(); threading.Thread(target=auto_update_loop, daemon=True).start(); threading.Thread(target=auto_backup, daemon=True).start(); threading.Thread(target=scheduled_backup_loop, daemon=True).start(); start_archive_scheduler(); start_file_sync(); threading.Thread(target=reminder_loop, daemon=True).start(); threading.Thread(target=imap_loop, daemon=True).start()
+    init_db(); cleanup_old_logs(); remote_update_check(); threading.Thread(target=auto_update_loop, daemon=True).start(); threading.Thread(target=auto_backup, daemon=True).start(); threading.Thread(target=scheduled_backup_loop, daemon=True).start(); start_archive_scheduler(); start_file_sync(); threading.Thread(target=reminder_loop, daemon=True).start(); threading.Thread(target=imap_loop, daemon=True).start(); threading.Thread(target=maintenance_loop, daemon=True).start()
     try: (DATA_ROOT / "update").mkdir(exist_ok=True)
     except OSError: pass
     # проверка обновлений из локальной папки STORAGE_ROOT/updates
