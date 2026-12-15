@@ -378,10 +378,12 @@ table.cal td{max-height:96px;overflow:auto}
 </nav>
 <script>
 (function(){var b=document.getElementById('burger'),d=document.getElementById('drawer'),s=document.getElementById('scrim');
-function set(o){d.classList.toggle('open',o);s.classList.toggle('open',o);b.setAttribute('aria-expanded',o);d.setAttribute('aria-hidden',!o);
- if(o)d.querySelector('a').focus();else if(d.contains(document.activeElement))b.focus()}
+function set(o,focus){d.classList.toggle('open',o);s.classList.toggle('open',o);b.setAttribute('aria-expanded',o);d.setAttribute('aria-hidden',!o);
+ if(o && focus!==false){try{d.querySelector('a').focus()}catch(e){}}else if(!o && d.contains(document.activeElement))b.focus();
+ try{if(o)sessionStorage.setItem('op_menu','1');else sessionStorage.removeItem('op_menu')}catch(e){}}
 b.onclick=function(){set(!d.classList.contains('open'))};s.onclick=function(){set(false)};
-document.addEventListener('keydown',function(e){if(e.key==='Escape')set(false)})})();
+document.addEventListener('keydown',function(e){if(e.key==='Escape')set(false)});
+try{if(sessionStorage.getItem('op_menu')==='1')set(true,false)}catch(e){}})();
 (function(){var b=document.getElementById('pfbtn'),p=document.getElementById('pfpanel');
 function tog(o){p.hidden=!o;b.setAttribute('aria-expanded',o)}
 b.onclick=function(e){e.stopPropagation();tog(p.hidden)};
