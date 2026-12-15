@@ -27,6 +27,7 @@ from pathlib import Path
 from flask import (Flask, g, render_template_string, request, redirect,
                    url_for, send_file, abort, flash, session, get_flashed_messages, Response)
 from werkzeug.security import generate_password_hash, check_password_hash
+from orders_format import human, fmt_time, fmt_date, parse_money
 
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 
@@ -154,9 +155,9 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.22.0"
+APP_VERSION = "3.23.0"
 APP_STARTED = datetime.now()
-SCHEMA_VERSION = 7                                     # версия схемы БД (см. MIGRATIONS)
+SCHEMA_VERSION = 8                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
     2: "3.10: документы, деньги, безопасность",
@@ -165,6 +166,7 @@ MIGRATIONS = {
     5: "3.14: система подписки/лицензии (trial, ключи, machine binding)",
     6: "3.17.2: журнал действий владельца",
     7: "3.17.3: режим только чтения, архив диагностики",
+    8: "3.23: шаблоны заказов с задачами и позициями, аудит изменений",
 }
 SOON_ARCHIVE_DAYS = 7                                # за сколько дней показывать «Скоро в архив»
 
@@ -270,6 +272,9 @@ def close_db(_):
 # ---------- система подписки/лицензий ----------
 # Публичный ключ Ed25519 для проверки лицензионных ключей OPS2 (приватный ключ только у вендора).
 LICENSE_PUBLIC_KEY_B64 = "WlGE5E7l47dD1pNyNqk4pL/GOZT9nd+hHM57ge2euqE="
+# Отдельный открытый ключ для подписи обновлений. Закрытый ключ хранится только у вендора
+# (keygen/keys/update_private.pem) и передаётся в сборку секретом ORDERS_PANEL_KEY_PEM.
+UPDATE_PUBLIC_KEY_B64 = "XDqfehcerD2P+e3Z/KLcFSPtZVDB7Vr2SrUHjwJAUWc="
 LICENSE_WHITELIST = ("static", "pwa_manifest", "pwa_sw", "pwa_icon", "login", "setup",
                      "login_storage", "activate", "license_status", "settings_license_page")
 
@@ -618,14 +623,14 @@ def _meta_canon(meta):
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 def verify_update_meta(meta):
-    """Проверяет подпись version.json, если она есть. None = подписи нет."""
+    """Проверяет обязательную подпись version.json. Без подписи обновление не принимается."""
     sig = (meta or {}).get("sig")
     if not sig:
-        return None
+        raise ValueError("в version.json нет подписи — обновление не принимается")
     if not _CRYPTO_OK:
         raise ValueError("нет библиотеки cryptography для проверки подписи обновления")
     try:
-        pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(LICENSE_PUBLIC_KEY_B64))
+        pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(UPDATE_PUBLIC_KEY_B64))
         pub.verify(_b64url_dec(str(sig)), _meta_canon(meta))
     except Exception:
         raise ValueError("подпись version.json не совпадает")
@@ -879,6 +884,14 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
             title TEXT NOT NULL, description TEXT, client_id INTEGER,
             deadline_days INTEGER DEFAULT 0, created_by INTEGER, created TEXT);
+        CREATE TABLE IF NOT EXISTS order_template_tasks(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, template_id INTEGER NOT NULL,
+            title TEXT NOT NULL, description TEXT, priority INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS order_template_items(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, template_id INTEGER NOT NULL,
+            name TEXT NOT NULL, qty REAL DEFAULT 1, price REAL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS idx_tpl_tasks ON order_template_tasks(template_id);
+        CREATE INDEX IF NOT EXISTS idx_tpl_items ON order_template_items(template_id);
         CREATE TABLE IF NOT EXISTS notifications(
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
             kind TEXT NOT NULL, entity TEXT, entity_id INTEGER,
@@ -1431,6 +1444,23 @@ def dashboard():
     paid_map = {r["order_id"]: float(r["s"] or 0) for r in
                 db().execute("SELECT order_id, SUM(amount) s FROM payments GROUP BY order_id").fetchall()}
     total_paid = sum(paid_map.get(o["id"], 0) for o in allo)
+    # нагрузка исполнителей и просроченные заказы
+    users_dash = db().execute("SELECT id, full_name, role FROM users ORDER BY full_name").fetchall()
+    wl = {u["id"]: {"name": u["full_name"], "active": 0, "late": 0, "tasks": 0} for u in users_dash}
+    late_orders = []
+    for o in allo:
+        if o["assignee_id"] in wl:
+            wl[o["assignee_id"]]["active"] += 1
+        if o["deadline"]:
+            try: dl = _dt.date.fromisoformat(o["deadline"])
+            except ValueError: dl = None
+            if dl and dl < today and o["status"] not in ("Выполнен", "Отменён"):
+                if o["assignee_id"] in wl: wl[o["assignee_id"]]["late"] += 1
+                late_orders.append((dl, o))
+    for r in db().execute("SELECT assignee_id, COUNT(*) n FROM tasks WHERE status NOT IN ('Выполнена','Отменена') "
+                          "AND assignee_id IS NOT NULL GROUP BY assignee_id").fetchall():
+        if r["assignee_id"] in wl: wl[r["assignee_id"]]["tasks"] = r["n"]
+    late_orders.sort(key=lambda x: x[0])
     # состояние системы: снимки базы и место на диске
     health_problems = []
     zips = sorted(BACKUP_DIR.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -1443,6 +1473,10 @@ def dashboard():
     except OSError: free_bytes = None
     if free_bytes is not None and free_bytes < 1024 ** 3:
         health_problems.append("на диске меньше 1 ГБ свободного места")
+    try: lost_n = len(lost_files())
+    except Exception: lost_n = 0
+    if lost_n:
+        health_problems.append(f"записей о файлах без файла на диске: {lost_n}")
     health_html = ("<div class='box'><h2>Состояние системы</h2>"
                    + ("<div class='alert late'>" + "<br>".join(_html.escape(x) for x in health_problems) + "</div>" if health_problems else
                       "<p class='mute' style='margin:0'>Снимки базы свежие, место на диске есть.</p>")
@@ -1459,6 +1493,25 @@ def dashboard():
              f"<div><span>Оплачено</span><b>{money(total_paid)}</b></div>"
              f"<div><span>Долг</span><b>{money(total_amount - total_paid)}</b></div>"
              "</div>")
+    body += ("<div class='grid'><div class='box'><h2>Нагрузка исполнителей</h2>"
+             "<table><tr><th>Сотрудник</th><th>Активных заказов</th><th>Просрочено</th><th>Открытых задач</th></tr>")
+    for _uid, w in wl.items():
+        body += (f"<tr><td>{_html.escape(w['name'] or '—')}</td><td>{w['active']}</td>"
+                 f"<td style='color:{'var(--warn)' if w['late'] else 'inherit'}'>{w['late']}</td><td>{w['tasks']}</td></tr>")
+    body += "</table></div><div class='box'><h2>Просроченные заказы</h2>"
+    if late_orders:
+        body += "<table><tr><th>Заказ</th><th>Срок</th><th>Исполнитель</th><th>Статус</th></tr>"
+        for dl, o in late_orders[:10]:
+            an = (wl.get(o["assignee_id"]) or {}).get("name") or "—"
+            body += (f"<tr><td><a href='{url_for('order', oid=o['id'])}'>№{o['id']} {_html.escape(o['title'])}</a></td>"
+                     f"<td class='mute'>{fmt_date(o['deadline'])}</td><td>{_html.escape(an)}</td>"
+                     f"<td>{_html.escape(o['status'] or '')}</td></tr>")
+        body += "</table>"
+        if len(late_orders) > 10:
+            body += f"<p class='mute'>Показаны первые 10 из {len(late_orders)}.</p>"
+    else:
+        body += "<p class='mute' style='margin:0'>Просроченных заказов нет.</p>"
+    body += "</div></div>"
     peak = max(day_counts.values()) or 1
     body += "<div class='box'><h2>Заказы по дням (30 дней)</h2><div class='bars'>"
     for d, c in day_counts.items():
@@ -1708,17 +1761,7 @@ def save_uploads(o, kind, files):
         n += 1
     db().commit(); touch(o["id"]); return n
 
-def human(n):
-    for u in ("Б", "КБ", "МБ", "ГБ"):
-        if n < 1024: return f"{n:.0f} {u}" if u == "Б" else f"{n:.1f} {u}"
-        n /= 1024
-    return f"{n:.1f} ТБ"
 app.jinja_env.filters["human"] = human
-def fmt_time(sec):
-    """Секунды -> ЧЧ:ММ:СС."""
-    sec = int(sec or 0)
-    h, r = divmod(sec, 3600); m, s = divmod(r, 60)
-    return f"{h:02d}:{m:02d}:{s:02d}"
 app.jinja_env.filters["fmt_time"] = fmt_time
 
 SECTIONS = {"index": "Заказы", "dashboard": "Дашборд", "tasks_page": "Задачи", "notifications_page": "Уведомления", "agent_page": "ИИ-агент", "portfolio_page": "Портфолио", "archive_page": "Архив", "clients": "Клиенты", "users": "Сотрудники", "settings_page": "Настройки",
@@ -2158,6 +2201,19 @@ def check_update_file(p, meta=None):
         raise ValueError("контрольная сумма не совпала - файл повреждён или подменён")
     return ver
 
+_EXTRA_NAME_RE = re.compile(r"^[A-Za-z0-9_]+\.py$")
+
+def update_extra_files(meta):
+    """Дополнительные модули обновления из version.json: {имя: sha256}."""
+    files = (meta or {}).get("files") or {}
+    if not isinstance(files, dict): raise ValueError("поле files в version.json повреждено")
+    out = {}
+    for name, sha in files.items():
+        if not _EXTRA_NAME_RE.match(str(name)):
+            raise ValueError(f"недопустимое имя файла обновления: {name}")
+        out[str(name)] = str(sha or "").strip().lower()
+    return out
+
 def check_update():
     """Читает version.json из источника обновлений."""
     loc = update_meta_path()
@@ -2228,6 +2284,18 @@ def download_update(info):
             with urlopen(urljoin(info["loc"], name), timeout=120) as r, open(dest, "wb") as out: shutil.copyfileobj(r, out)
         else: shutil.copy(Path(info["loc"]).parent / name, dest)
         check_update_file(dest, info["m"])        # контрольная сумма и версия проверяются всегда
+        if key == "script":                      # к app.py прилагаются модули orders_*.py
+            for fname, want_sha in update_extra_files(info["m"]).items():
+                edest = UPDATE_TMP / fname
+                if IS_URL(info["loc"]):
+                    from urllib.parse import urljoin; from urllib.request import urlopen
+                    with urlopen(urljoin(info["loc"], fname), timeout=120) as r, open(edest, "wb") as out:
+                        shutil.copyfileobj(r, out)
+                else:
+                    shutil.copy(Path(info["loc"]).parent / fname, edest)
+                if hashlib.sha256(edest.read_bytes()).hexdigest() != want_sha:
+                    edest.unlink(missing_ok=True)
+                    raise ValueError(f"контрольная сумма файла {fname} не совпала")
     except Exception:
         dest.unlink(missing_ok=True)
         raise
@@ -2308,6 +2376,10 @@ def install_update(p, meta=None):
             f'start "" "{SELF}"\r\ndel "%~f0"\r\n', encoding="utf-8")
     else:
         shutil.copy2(p, SELF); p.unlink(missing_ok=True)
+        for fname, want_sha in update_extra_files(meta or {}).items():
+            src = UPDATE_TMP / fname
+            if src.is_file() and hashlib.sha256(src.read_bytes()).hexdigest() == want_sha:
+                shutil.copy2(src, SELF.parent / fname)
 
 RELAUNCH_BAT = DATA_ROOT / "relaunch.bat"
 
@@ -2664,16 +2736,6 @@ def fmt_dt(v):
     d = parse_iso(v); return d.strftime("%d.%m.%Y %H:%M") if d else "—"
 app.jinja_env.filters["dt"] = fmt_dt
 
-def fmt_date(v):
-    """Дата в едином виде ДД.ММ.ГГГГ. Принимает ISO (YYYY-MM-DD) и ДД.ММ.ГГГГ [ЧЧ:ММ]."""
-    s = str(v or "").strip()
-    if not s: return "—"
-    try: return date.fromisoformat(s[:10]).strftime("%d.%m.%Y")
-    except ValueError: pass
-    for n, f in ((16, "%d.%m.%Y %H:%M"), (10, "%d.%m.%Y")):
-        try: return datetime.strptime(s[:n], f).strftime("%d.%m.%Y")
-        except ValueError: pass
-    return s
 app.jinja_env.filters["ru_date"] = fmt_date
 
 def touch(oid):
@@ -2732,6 +2794,7 @@ def archive_order(oid, reason="manual"):
     db().execute("UPDATE orders SET archived=1, archived_at=?, archive_reason=?, archive_root=?, archive_folder=? WHERE id=?",
                  (iso_now(), reason, stored, leaf, oid)); db().commit()
     log_archive(o, "archive", reason)
+    audit("archive", "order", oid, note=reason)
 
 def restore_order(oid):
     o = db().execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
@@ -2744,6 +2807,7 @@ def restore_order(oid):
     db().execute("UPDATE orders SET archived=0, archived_at=NULL, archive_reason=NULL, archive_root=NULL, archive_folder=NULL, "
                  "updated_at=? WHERE id=?", (iso_now(), oid)); db().commit()
     log_archive(o, "restore", "manual")
+    audit("restore", "order", oid)
 
 def archive_candidates(st=None):
     """Заказы с рассчитанным сроком архивации (закреплённые и отключённые статусы пропускаются)."""
@@ -4183,8 +4247,16 @@ def backups_restore():
 @app.route("/audit")
 @manager_only
 def audit_page():
-    rows = db().execute("SELECT * FROM audit ORDER BY id DESC LIMIT 200").fetchall()
-    return render("audit", rows=rows)
+    entity = (request.args.get("entity") or "").strip()
+    eid = (request.args.get("eid") or "").strip()
+    action = (request.args.get("action") or "").strip()
+    where, args = [], []
+    if entity: where.append("entity=?"); args.append(entity)
+    if eid.isdigit(): where.append("entity_id=?"); args.append(int(eid))
+    if action: where.append("action=?"); args.append(action)
+    sql = "SELECT * FROM audit" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC LIMIT 200"
+    rows = db().execute(sql, args).fetchall()
+    return render("audit", rows=rows, entity=entity, eid=eid, action=action)
 
 @app.route("/notifications")
 def notifications_page():
@@ -4219,7 +4291,10 @@ def notifications_read_all():
 @app.route("/templates")
 @manager_only
 def templates_page():
-    rows = db().execute("SELECT t.*, c.name AS client_name FROM order_templates t LEFT JOIN clients c ON c.id=t.client_id ORDER BY t.id DESC").fetchall()
+    rows = db().execute("SELECT t.*, c.name AS client_name, "
+                        "(SELECT COUNT(*) FROM order_template_tasks tt WHERE tt.template_id=t.id) AS n_tasks, "
+                        "(SELECT COUNT(*) FROM order_template_items ti WHERE ti.template_id=t.id) AS n_items "
+                        "FROM order_templates t LEFT JOIN clients c ON c.id=t.client_id ORDER BY t.id DESC").fetchall()
     return render("templates", rows=rows, clients=all_clients())
 
 @app.route("/template/new", methods=["POST"])
@@ -4240,19 +4315,58 @@ def template_new():
 @app.route("/template/<int:tid>/delete", methods=["POST"])
 @manager_only
 def template_delete(tid):
+    db().execute("DELETE FROM order_template_tasks WHERE template_id=?", (tid,))
+    db().execute("DELETE FROM order_template_items WHERE template_id=?", (tid,))
     db().execute("DELETE FROM order_templates WHERE id=?", (tid,)); db().commit(); flash("Шаблон удалён")
     return redirect(url_for("templates_page"))
 
 @app.route("/template/<int:tid>/apply", methods=["POST"])
 @manager_only
 def template_apply(tid):
-    t = db().execute("SELECT * FROM order_templates WHERE id=?", (tid,)).fetchone()
-    if not t: flash("Шаблон не найден"); return redirect(url_for("templates_page"))
-    deadline = (date.today() + timedelta(days=t["deadline_days"] or 0)).isoformat() if (t["deadline_days"] or 0) else ""
+    tpl = db().execute("SELECT * FROM order_templates WHERE id=?", (tid,)).fetchone()
+    if not tpl: flash("Шаблон не найден"); return redirect(url_for("templates_page"))
+    deadline = (date.today() + timedelta(days=tpl["deadline_days"] or 0)).isoformat() if (tpl["deadline_days"] or 0) else ""
     cur = db().execute("INSERT INTO orders(title,description,client_id,deadline,status,folder,created,created_iso,updated_at,assignee_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (t["title"], t["description"], t["client_id"], deadline, "Новый", "", iso_now(), iso_now(), iso_now(), None))
-    db().commit(); flash("Заказ создан из шаблона")
-    return redirect(url_for("order", oid=cur.lastrowid))
+        (tpl["title"], tpl["description"], tpl["client_id"], deadline, "Новый", "", iso_now(), iso_now(), iso_now(), None))
+    oid = cur.lastrowid
+    # перенос задач и позиций КП из шаблона
+    for t in db().execute("SELECT * FROM order_template_tasks WHERE template_id=? ORDER BY id", (tid,)).fetchall():
+        db().execute("INSERT INTO tasks(order_id,title,description,assignee_id,due,status,priority,created,updated,created_by) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                     (oid, t["title"], t["description"] or "", None, "", "Новая", t["priority"] or 0,
+                      iso_now(), iso_now(), g.user["id"]))
+    for i in db().execute("SELECT * FROM order_template_items WHERE template_id=? ORDER BY id", (tid,)).fetchall():
+        db().execute("INSERT INTO quote_items(order_id,name,qty,price) VALUES(?,?,?,?)",
+                     (oid, i["name"], i["qty"] or 1, i["price"] or 0))
+    db().commit()
+    audit("create", "order", oid, note=f"из шаблона «{tpl['name']}»")
+    flash("Заказ создан из шаблона")
+    return redirect(url_for("order", oid=oid))
+
+@app.route("/order/<int:oid>/template", methods=["POST"])
+@manager_only
+def order_template_save(oid):
+    """Сохраняет заказ как шаблон: описание, задачи и позиции КП."""
+    o = get_order(oid)
+    title = (o["title"] or "").strip() or "Без названия"
+    name = (request.form.get("name") or "").strip()[:80] or f"Шаблон: {title}"[:80]
+    days = 0
+    if o["deadline"]:
+        try: days = max(0, (date.fromisoformat(o["deadline"]) - date.today()).days)
+        except ValueError: days = 0
+    cur = db().execute("INSERT INTO order_templates(name,title,description,client_id,deadline_days,created_by,created) VALUES(?,?,?,?,?,?,?)",
+                       (name, title, o["description"] or "", o["client_id"], days, g.user["id"], iso_now()))
+    tid = cur.lastrowid
+    for t in db().execute("SELECT title, description, priority FROM tasks WHERE order_id=? ORDER BY id", (oid,)).fetchall():
+        db().execute("INSERT INTO order_template_tasks(template_id,title,description,priority) VALUES(?,?,?,?)",
+                     (tid, t["title"], t["description"] or "", t["priority"] or 0))
+    for i in db().execute("SELECT name, qty, price FROM quote_items WHERE order_id=? ORDER BY id", (oid,)).fetchall():
+        db().execute("INSERT INTO order_template_items(template_id,name,qty,price) VALUES(?,?,?,?)",
+                     (tid, i["name"], i["qty"] or 1, i["price"] or 0))
+    db().commit()
+    audit("template", "order_template", tid, note=f"из заказа №{oid}")
+    flash(f"Шаблон «{name}» сохранён")
+    return redirect(url_for("templates_page"))
 
 @app.route("/settings/storage", methods=["POST"])
 @manager_only
@@ -4978,10 +5092,28 @@ def edit(oid):
          (f.get("source") or "").strip() if f.get("source") in ORDER_SOURCES else "", repeat_days,
          new_status, iso_now(), oid))
     touch(oid)
+    new_o = get_order(oid)
+    # журнал: каждое изменённое поле отдельной записью
+    def _uname(uid):
+        if not uid: return "—"
+        r = db().execute("SELECT full_name FROM users WHERE id=?", (uid,)).fetchone()
+        return r["full_name"] if r else f"№{uid}"
+    if new_o["title"] != o["title"]:
+        audit("edit", "order", oid, o["title"], new_o["title"], note="название")
+    if (new_o["deadline"] or "") != (o["deadline"] or ""):
+        audit("edit", "order", oid, o["deadline"] or "—", new_o["deadline"] or "—", note="срок")
+    if (new_o["assignee_id"] or None) != (o["assignee_id"] or None):
+        audit("edit", "order", oid, _uname(o["assignee_id"]), _uname(new_o["assignee_id"]), note="исполнитель")
+    if (new_o["client_id"] or None) != (o["client_id"] or None):
+        old_cl = get_client(o["client_id"])["name"] if o["client_id"] else "—"
+        new_cl = get_client(new_o["client_id"])["name"] if new_o["client_id"] else "—"
+        audit("edit", "order", oid, old_cl, new_cl, note="клиент")
+    if (new_o["description"] or "") != (o["description"] or ""):
+        audit("edit", "order", oid, (o["description"] or "")[:200], (new_o["description"] or "")[:200], note="описание")
     if new_status != o["status"]:
         audit("status", "order", oid, o["status"], new_status)
-        auto_notify_order(get_order(oid), o["status"], new_status)
-    search_index_order(get_order(oid))
+        auto_notify_order(new_o, o["status"], new_status)
+    search_index_order(new_o)
     flash("Сохранено"); return redirect(url_for("order", oid=oid))
 
 @app.route("/order/<int:oid>/status", methods=["POST"])
@@ -5318,16 +5450,6 @@ def money(v):
     except (TypeError, ValueError): v = 0
     return f"{v:,.2f}".replace(",", " ").replace(".", ",") + " ₽"
 app.jinja_env.filters["money"] = money
-
-def parse_money(v, default=0.0, lo=None):
-    """Сумма из формы: допускает запятую и пробелы, округляет до копеек."""
-    try:
-        d = Decimal(str(v if v is not None else "").replace(",", ".").replace("\u00a0", "").replace(" ", ""))
-    except (InvalidOperation, ValueError, TypeError):
-        return default
-    d = d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    x = float(d)
-    return max(lo, x) if lo is not None else x
 
 def order_paid(oid):
     return round(float(db().execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE order_id=?", (oid,)).fetchone()[0] or 0), 2)
@@ -6268,16 +6390,32 @@ def orders_bulk():
     elif action == "assign":
         a = request.form.get("assignee", "")
         field, value, done = "assignee_id", int(a) if a.isdigit() else None, "Исполнитель назначен"
+    elif action == "deadline":
+        dval = (request.form.get("new_deadline") or "").strip()
+        if dval:
+            try: dval = date.fromisoformat(dval).isoformat()
+            except ValueError: flash("Неверная дата срока"); return back_to(url_for("index"))
+        field, value, done = "deadline", dval, "Срок изменён"
     else:
         flash("Неизвестное действие"); return back_to(url_for("index"))
+    done_n = 0
     for oid in ids:
-        old = db().execute("SELECT status FROM orders WHERE id=?", (oid,)).fetchone()
+        old = db().execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+        if not old: continue
+        if old["archived"] and field != "status":
+            continue
         db().execute(f"UPDATE orders SET {field}=?, updated_at=? WHERE id=?", (value, iso_now(), oid))
         if field == "status":
             db().execute("UPDATE orders SET completed_at=CASE WHEN ?='Выполнен' THEN ? ELSE NULL END WHERE id=?",
                          (value, iso_now(), oid))
-            auto_notify_order(get_order(oid), old["status"] if old else None, value)
-    db().commit(); flash(f"{done}: {len(ids)}")
+            audit("status", "order", oid, old["status"], value, note="массово")
+            auto_notify_order(get_order(oid), old["status"], value)
+        elif field == "assignee_id":
+            audit("edit", "order", oid, old["assignee_id"], value, note="исполнитель (массово)")
+        elif field == "deadline":
+            audit("edit", "order", oid, old["deadline"] or "—", value or "—", note="срок (массово)")
+        done_n += 1
+    db().commit(); flash(f"{done}: {done_n}")
     return back_to(url_for("index"))
 
 # --- сравнение версий файла ---
@@ -7171,12 +7309,34 @@ def diagnostics_data():
     except sqlite3.Error as e: integrity = f"ошибка: {e}"
     try: free = shutil.disk_usage(STORAGE_ROOT).free
     except OSError: pass
-    return {"missing": missing, "orphans": orphans[:300], "scanned": total, "truncated": total >= limit,
+    return {"missing": missing, "lost": lost_files(), "orphans": orphans[:300], "scanned": total, "truncated": total >= limit,
             "version": APP_VERSION, "license": license_status()[0], "sys": system_state(),
             "dbsize": human(DB_PATH.stat().st_size) if DB_PATH.exists() else "?",
             "journal": journal, "integrity": integrity,
             "free": human(free) if free is not None else "?",
             "free_ok": free is None or free >= 1024 ** 3}
+
+def lost_files():
+    """Записи таблицы files, у которых нет файла на диске в папке заказа."""
+    out = []
+    try:
+        rows = db().execute("SELECT f.*, o.title AS order_title, o.folder, o.archived, o.archive_root, o.archive_folder "
+                            "FROM files f JOIN orders o ON o.id=f.order_id ORDER BY f.order_id, f.id").fetchall()
+    except sqlite3.Error:
+        return out
+    for r in rows:
+        kind = r["kind"] if r["kind"] in KINDS else "material"
+        try:
+            o = {"archived": r["archived"], "archive_root": r["archive_root"],
+                 "archive_folder": r["archive_folder"], "folder": r["folder"]}
+            p = order_base(o) / KINDS[kind] / r["name"]
+        except Exception:
+            continue
+        if not p.is_file():
+            out.append({"order_id": r["order_id"], "order_title": r["order_title"],
+                        "file_id": r["id"], "name": r["name"], "kind": KINDS[kind],
+                        "uploaded": r["uploaded"], "path": str(p)})
+    return out
 
 @app.route("/diagnostics")
 @manager_only
@@ -8700,8 +8860,15 @@ ab.onclick=async function(){var r=await window.pywebview.api.pick_folder();if(r)
 {% elif view == 'audit' %}
 <div class="box wrap">
   <h2 style="margin:0 0 8px">Журнал изменений</h2>
-  {% if rows %}<table><tr><th>Время</th><th>Пользователь</th><th>Действие</th><th>Объект</th><th>ID</th><th>Было</th><th>Стало</th></tr>
-  {% for r in rows %}<tr><td class="mute" style="white-space:nowrap">{{ r['at']|dt }}</td><td>{{ r['username'] }}</td><td>{{ r['action'] }}</td><td>{{ r['entity'] }}</td><td>{{ r['entity_id'] }}</td><td class="mute">{{ r['old_value'] }}</td><td class="mute">{{ r['new_value'] }}</td></tr>{% endfor %}</table>
+  <form method="get" class="filters" style="margin-bottom:10px">
+    <select name="entity" aria-label="Объект"><option value="">Все объекты</option>{% for k, v in (('order','Заказ'),('file','Файл'),('client','Клиент'),('user','Сотрудник')) %}<option value="{{ k }}" {{ 'selected' if entity == k }}>{{ v }}</option>{% endfor %}</select>
+    <input name="eid" value="{{ eid }}" inputmode="numeric" placeholder="ID объекта" style="max-width:130px" aria-label="ID объекта">
+    <input name="action" value="{{ action }}" placeholder="Действие (например, edit)" style="max-width:210px" aria-label="Действие">
+    <button>Показать</button>
+    {% if entity or eid or action %}<a href="{{ url_for('audit_page') }}">Сбросить</a>{% endif %}
+  </form>
+  {% if rows %}<table><tr><th>Время</th><th>Пользователь</th><th>Действие</th><th>Объект</th><th>ID</th><th>Было</th><th>Стало</th><th>Примечание</th></tr>
+  {% for r in rows %}<tr><td class="mute" style="white-space:nowrap">{{ r['at']|dt }}</td><td>{{ r['username'] or '—' }}</td><td>{{ r['action'] }}</td><td>{{ r['entity'] }}</td><td>{% if r['entity'] == 'order' and r['entity_id'] %}<a href="{{ url_for('order', oid=r['entity_id']) }}">{{ r['entity_id'] }}</a>{% else %}{{ r['entity_id'] or '—' }}{% endif %}</td><td class="mute">{{ r['old_value'] or '' }}</td><td class="mute">{{ r['new_value'] or '' }}</td><td class="mute">{{ r['note'] or '' }}</td></tr>{% endfor %}</table>
   {% else %}<div class="empty">Событий пока нет.</div>{% endif %}
 </div>
 
@@ -8716,8 +8883,9 @@ ab.onclick=async function(){var r=await window.pywebview.api.pick_folder();if(r)
   </form>
 </div>
 <div class="box wrap">
-  {% if rows %}<table><tr><th>Имя</th><th>Заказ</th><th>Клиент</th><th>Срок (дн.)</th><th></th></tr>
-  {% for t in rows %}<tr><td>{{ t.name }}</td><td>{{ t.title }}</td><td>{{ t.client_name or '—' }}</td><td>{{ t.deadline_days }}</td>
+  {% if rows %}<table><tr><th>Имя</th><th>Заказ</th><th>Клиент</th><th>Срок (дн.)</th><th>Состав</th><th></th></tr>
+  {% for t in rows %}<tr><td>{{ t.name }}</td><td><b>{{ t.title }}</b>{% if t.description %}<br><span class="mute" style="font-size:12px">{{ t.description[:120] }}</span>{% endif %}</td><td>{{ t.client_name or '—' }}</td><td>{{ t.deadline_days }}</td>
+    <td class="mute">{{ t.n_tasks }} задач · {{ t.n_items }} позиций КП</td>
     <td style="white-space:nowrap"><form method="post" action="{{ url_for('template_apply', tid=t.id) }}" style="display:inline"><button class="ghost">Создать заказ</button></form>
       <form method="post" action="{{ url_for('template_delete', tid=t.id) }}" style="display:inline" onsubmit="return confirm('Удалить шаблон?')"><button class="ghost">Удалить</button></form></td></tr>{% endfor %}</table>
   {% else %}<div class="empty">Шаблонов пока нет.</div>{% endif %}
@@ -8931,6 +9099,8 @@ tick();
       <button name="action" value="status">Применить статус</button>
       <select name="assignee" aria-label="Исполнитель"><option value="">Исполнитель…</option>{% for e in execs %}<option value="{{ e.id }}">{{ e.full_name }}</option>{% endfor %}</select>
       <button name="action" value="assign">Назначить</button>
+      <input type="date" name="new_deadline" aria-label="Новый срок заказа">
+      <button name="action" value="deadline">Указать срок</button>
       <button name="action" value="archive" class="ghost" style="color:var(--warn)" onclick="return confirm('Отправить выбранные заказы в архив?')">В архив</button>
     </form>{% endif %}
     {% if orders %}<table><tr>{% if user.role in ('manager', 'owner') %}<th><input type="checkbox" aria-label="Выбрать все" onclick="document.querySelectorAll('.osel').forEach(function(c){c.checked=this.checked},this)"></th>{% endif %}<th>№</th><th>Заказ</th><th>Исполнитель</th><th>Срок</th><th>Статус</th><th>Файлы<br><span class="mute">мат./гот./исх.</span></th><th>Задачи</th><th>Портфолио</th></tr>
@@ -9258,7 +9428,7 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
   <p class="mute" style="margin-bottom:0">Если снимков нет — проверьте папку снимков и свободное место. Снимок перед обновлением создаётся сам.</p>
 </div>
 <div class="box"><h2>Состояние файлов</h2>
-  <div class="kpi"><div><span>Версия</span><b>{{ d.version }}</b></div><div><span>Лицензия</span><b>{{ d.license }}</b></div><div><span>Файлов в базе</span><b>{{ d.missing|length + 0 }}</b></div><div><span>Нет на диске</span><b style="color:{{ 'var(--warn)' if d.missing else 'inherit' }}">{{ d.missing|length }}</b></div>
+  <div class="kpi"><div><span>Версия</span><b>{{ d.version }}</b></div><div><span>Лицензия</span><b>{{ d.license }}</b></div><div><span>Записей без файла</span><b style="color:{{ 'var(--warn)' if d.lost else 'inherit' }}">{{ d.lost|length }}</b></div><div><span>Нет старых версий на диске</span><b style="color:{{ 'var(--warn)' if d.missing else 'inherit' }}">{{ d.missing|length }}</b></div>
   <div><span>Файлов на диске проверено</span><b>{{ d.scanned }}</b></div><div><span>Вне базы</span><b>{{ d.orphans|length }}</b></div><div><span>Размер базы</span><b>{{ d.dbsize }}</b></div>
   <div><span>Журнал базы</span><b style="color:{{ 'var(--soon)' if d.journal != 'WAL' else 'inherit' }}">{{ d.journal }}</b></div>
   <div><span>Целостность базы</span><b style="color:{{ 'var(--warn)' if d.integrity != 'целая' else 'inherit' }}">{{ d.integrity }}</b></div>
@@ -9268,7 +9438,8 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
   {% if d.journal != 'WAL' %}<p class="alert soon" style="margin:10px 0 0">Журнал базы не WAL. Так бывает на сетевом диске. Это работает, но базу лучше держать на локальном диске.</p>{% endif %}
   {% if not d.free_ok %}<p class="alert late" style="margin:10px 0 0">На диске данных меньше 1 ГБ. Освободите место: без него снимки и файлы не сохранятся.</p>{% endif %}</div>
 <div class="box"><h2>Файлы, которых нет на диске</h2>
-  {% if d.missing %}<div class="wrap"><table><tr><th>Заказ</th><th>Файл</th><th>Путь</th></tr>
+  {% if d.missing or d.lost %}<div class="wrap"><table><tr><th>Заказ</th><th>Файл</th><th>Путь</th></tr>
+  {% for r in d.lost[:200] %}<tr><td>№{{ r.order_id }} {{ r.order_title or '' }}</td><td>{{ r.name }}</td><td class="path">{{ r.path }}</td></tr>{% endfor %}
   {% for r in d.missing[:200] %}<tr><td>{{ r.order_id or '—' }}</td><td>{{ r.fname or r.name }}</td><td class="path">{{ r.path }}</td></tr>{% endfor %}</table></div>
   <p class="mute">Такие файлы уже не открыть. Верните их из снимка или загрузите заново.</p>
   {% else %}<div class="empty">Все файлы на месте.</div>{% endif %}</div>
@@ -9657,6 +9828,7 @@ tick();setInterval(tick,1000);})();
           <button>Сохранить настройки ссылки</button></form></details>
     </div>
     <script>function copyShareUrl(){var i=document.getElementById('shareUrlInput');i.select();var ok=false;try{if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(i.value);ok=true}}catch(e){}if(!ok){try{ok=document.execCommand('copy')}catch(e){ok=false}}var s=document.getElementById('shareCopied');if(ok){s.style.display='inline';setTimeout(function(){s.style.display='none'},2000)}else{prompt('Скопируйте ссылку:',i.value)}}</script>
+    <form method="post" action="{{ url_for('order_template_save', oid=o.id) }}"><button class="ghost" style="margin-bottom:12px" title="Сохранить описание, задачи и позиции КП как шаблон">📋 В шаблоны</button></form>
     <form method="post" action="{{ url_for('export_order', oid=o.id) }}"><button class="ghost" style="margin-bottom:12px">Экспорт в ZIP</button></form>
     <form method="post" action="{{ url_for('delete_order', oid=o.id) }}" onsubmit="return confirm('Удалить заказ и все его файлы на диске?')"><button class="ghost">Удалить заказ вместе с папкой</button></form>
     <div class="box" style="margin-top:20px"><h2>📦 Архив</h2><p class="mute">{{ arch_note }}</p>
@@ -9672,6 +9844,7 @@ tick();setInterval(tick,1000);})();
     </div>
     {% endif %}
     <div class="box" style="margin-top:16px"><h2>История изменений</h2>
+      {% if mgr %}<p style="margin:0 0 8px"><a href="{{ url_for('audit_page', entity='order', eid=o.id) }}">Весь журнал по заказу →</a></p>{% endif %}
       {% if audit_rows %}<div class="wrap"><table><tr><th>Когда</th><th>Кто</th><th>Действие</th><th>Было → стало</th><th>Примечание</th></tr>
       {% for a in audit_rows %}<tr><td class="mute" style="white-space:nowrap">{{ a.at }}</td><td>{{ a.username or '—' }}</td><td>{{ a.action }}</td><td class="mute">{{ a.old_value or '' }}{% if a.new_value %} → {{ a.new_value }}{% endif %}</td><td class="mute">{{ a.note or '' }}</td></tr>{% endfor %}</table></div>
       {% else %}<div class="empty">Изменений пока нет.</div>{% endif %}

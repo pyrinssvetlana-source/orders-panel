@@ -43,7 +43,7 @@ jobs:
         run: |
           if (-not $env:KEY_PEM) { Write-Host "Секрет ORDERS_PANEL_KEY_PEM не задан - релиз выйдет без подписи"; exit 0 }
           New-Item -ItemType Directory -Force keygen/keys | Out-Null
-          [IO.File]::WriteAllBytes("keygen/keys/private.pem", [Convert]::FromBase64String($env:KEY_PEM))
+          [IO.File]::WriteAllBytes("keygen/keys/update_private.pem", [Convert]::FromBase64String($env:KEY_PEM))
 
       - name: Prepare update package
         shell: pwsh
@@ -61,6 +61,7 @@ jobs:
           files: |
             updates/version.json
             updates/app.py
+            updates/orders_format.py
             updates/OrdersPanel.exe
             updates/OrdersPanelSetup.exe
           generate_release_notes: true

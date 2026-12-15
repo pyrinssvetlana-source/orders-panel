@@ -244,13 +244,22 @@ class SecurityTests(unittest.TestCase):
             self.assertIsNone(appmod.db().execute("SELECT 1 FROM login_log WHERE username='old'").fetchone())
 
     def test_update_check_sees_newer_version(self):
-        import hashlib, json
+        import base64, hashlib, json
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        priv = Ed25519PrivateKey.generate()
+        old_pub = appmod.UPDATE_PUBLIC_KEY_B64
+        appmod.UPDATE_PUBLIC_KEY_B64 = base64.b64encode(priv.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw)).decode("ascii")
         upd = appmod.UPDATE_DIR
         upd.mkdir(parents=True, exist_ok=True)
         exe = upd / "new.exe"
         exe.write_bytes(b"test")
         meta = {"version": "99.0.0", "exe": "new.exe",
                 "exe_sha256": hashlib.sha256(b"test").hexdigest()}
+        raw = json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        meta["sig"] = appmod._b64url(priv.sign(raw))
         (upd / "version.json").write_text(json.dumps(meta), encoding="utf-8")
         try:
             found = appmod.check_for_update()
@@ -261,7 +270,14 @@ class SecurityTests(unittest.TestCase):
             exe.write_bytes(b"tampered")
             with self.assertRaises(ValueError):
                 appmod.check_for_update()
+            # без подписи обновление не принимается
+            unsigned = {k: v for k, v in meta.items() if k != "sig"}
+            (upd / "version.json").write_text(json.dumps(unsigned), encoding="utf-8")
+            exe.write_bytes(b"test")
+            with self.assertRaises(ValueError):
+                appmod.check_for_update()
         finally:
+            appmod.UPDATE_PUBLIC_KEY_B64 = old_pub
             exe.unlink(missing_ok=True)
             (upd / "version.json").unlink(missing_ok=True)
             (upd / "version.txt").unlink(missing_ok=True)

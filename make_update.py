@@ -2,6 +2,8 @@
 Запуск:  python make_update.py "Что нового в этой версии"
 Версия берётся из APP_VERSION в app.py. Если рядом есть dist\\OrdersPanel.exe или
 dist\\OrdersPanelSetup.exe, они тоже попадут в обновление.
+Дополнительные модули (orders_*.py) копируются в обновление и перечисляются в version.json
+в поле files вместе с контрольными суммами.
 """
 import base64, hashlib, json, os, re, shutil, sys
 from pathlib import Path
@@ -24,6 +26,15 @@ m = {"version": ver, "notes": " ".join(sys.argv[1:]), "script": "app.py"}
 shutil.copy(here / "app.py", out / "app.py")
 m["script_sha256"] = sha(out / "app.py")
 
+# Дополнительные модули: orders_*.py рядом с app.py
+extra_names = sorted(p.name for p in here.glob("orders_*.py") if p.is_file())
+if extra_names:
+    m["files"] = {}
+    for name in extra_names:
+        shutil.copy(here / name, out / name)
+        m["files"][name] = sha(out / name)
+        print(f"модуль: {name}")
+
 # берём самую свежую сборку: dist (рабочая копия) или dist_new (сборка, пока рабочая копия запущена)
 for field, name in (("exe", "OrdersPanel.exe"), ("setup", "OrdersPanelSetup.exe")):
     found = [p for p in (here / "dist" / name, here / "dist_new" / name) if p.exists()]
@@ -36,13 +47,13 @@ for field, name in (("exe", "OrdersPanel.exe"), ("setup", "OrdersPanelSetup.exe"
     print(f"{field}: {src}")
 
 # Подпись манифеста Ed25519. Ключ и пароль есть только у вендора.
-# Пароль: переменная окружения ORDERS_PANEL_KEY_PASSWORD.
-priv_path = here / "keygen" / "keys" / "private.pem"
+# Закрытый ключ: keygen/keys/update_private.pem (в CI — из секрета ORDERS_PANEL_KEY_PEM).
+# Пароль (если есть): переменная окружения ORDERS_PANEL_KEY_PASSWORD.
+priv_path = here / "keygen" / "keys" / "update_private.pem"
 priv_pw = os.environ.get("ORDERS_PANEL_KEY_PASSWORD", "")
 if priv_path.is_file():
     try:
         from cryptography.hazmat.primitives import serialization
-        # Ключ может быть без пароля — тогда пароль не передаём.
         priv = serialization.load_pem_private_key(priv_path.read_bytes(),
                                                   password=priv_pw.encode("utf-8") if priv_pw else None)
         raw = json.dumps({k: v for k, v in m.items() if k != "sig"},
@@ -52,14 +63,14 @@ if priv_path.is_file():
     except Exception as e:
         print(f"подпись не добавлена: {e}")
 else:
-    print("подпись не добавлена: нет файла keygen/keys/private.pem")
+    print("подпись не добавлена: нет файла keygen/keys/update_private.pem")
 
 (out / "version.json").write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
 # копия рядом с exe: UPDATE_SOURCE=updates работает без абсолютных путей
 also = here / "dist" / "updates"
 if (here / "dist").is_dir():
     also.mkdir(parents=True, exist_ok=True)
-    for name in ("app.py", "version.json") + tuple(m[k] for k in ("exe", "setup") if m.get(k)):
+    for name in ("app.py", "version.json") + tuple(extra_names) + tuple(m[k] for k in ("exe", "setup") if m.get(k)):
         shutil.copy2(out / name, also / name)
     print(f"копия рядом с программой: {also}")
 print(f"Готово: {out}  (версия {ver}). В config.txt укажите UPDATE_SOURCE=updates.")

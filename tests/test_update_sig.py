@@ -1,7 +1,6 @@
-"""Проверка подписи version.json.
+"""Проверка обязательной подписи version.json.
 
-Подпись не обязательна, но если поле sig есть, неверная подпись
-должна остановить обновление.
+Без подписи или с неверной подписью обновление не принимается.
 """
 import base64
 import json
@@ -20,11 +19,11 @@ class UpdateSignatureTests(unittest.TestCase):
             encoding=serialization.Encoding.Raw,
             format=serialization.PublicFormat.Raw,
         )
-        self.old_pub = appmod.LICENSE_PUBLIC_KEY_B64
-        appmod.LICENSE_PUBLIC_KEY_B64 = base64.b64encode(pub).decode("ascii")
+        self.old_pub = appmod.UPDATE_PUBLIC_KEY_B64
+        appmod.UPDATE_PUBLIC_KEY_B64 = base64.b64encode(pub).decode("ascii")
 
     def tearDown(self):
-        appmod.LICENSE_PUBLIC_KEY_B64 = self.old_pub
+        appmod.UPDATE_PUBLIC_KEY_B64 = self.old_pub
 
     def _sign(self, meta):
         raw = json.dumps(meta, ensure_ascii=False, sort_keys=True,
@@ -43,8 +42,16 @@ class UpdateSignatureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             appmod.verify_update_meta(meta)
 
-    def test_no_signature_is_allowed_for_old_files(self):
-        self.assertIsNone(appmod.verify_update_meta({"version": "3.17.2"}))
+    def test_missing_signature_is_rejected(self):
+        with self.assertRaises(ValueError):
+            appmod.verify_update_meta({"version": "3.17.2"})
+
+    def test_extra_files_manifest(self):
+        meta = {"files": {"orders_format.py": "A" * 64}}
+        self.assertEqual(appmod.update_extra_files(meta), {"orders_format.py": "a" * 64})
+        with self.assertRaises(ValueError):
+            appmod.update_extra_files({"files": {"../evil.py": "x"}})
+        self.assertEqual(appmod.update_extra_files({}), {})
 
 
 if __name__ == "__main__":
