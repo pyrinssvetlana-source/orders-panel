@@ -188,6 +188,18 @@ class LicenseTests(unittest.TestCase):
             st, _ = appmod.license_status()
             self.assertEqual(st, "expired")
 
+    def test_forged_licensed_until_without_valid_key(self):
+        with appmod.app.app_context():
+            appmod.db().execute(
+                "INSERT OR REPLACE INTO license_state(id, trial_started_at, trial_days, licensed_until, license_key, machine_id, last_seen) "
+                "VALUES(1,?,?,?,?,?,?)",
+                ("2000-01-01 00:00:00", 14, "2099-12-31 00:00:00", "OPS2-forged.key",
+                 appmod.machine_id(), appmod.iso_now()))
+            appmod.db().commit()
+            appmod._license_cache_clear()
+            st, info = appmod.license_status()
+            self.assertNotEqual(st, "licensed")
+
     def test_trial_status(self):
         with appmod.app.app_context():
             st, info = appmod.license_status()

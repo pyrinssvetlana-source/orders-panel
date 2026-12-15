@@ -244,19 +244,103 @@ class SecurityTests(unittest.TestCase):
             self.assertIsNone(appmod.db().execute("SELECT 1 FROM login_log WHERE username='old'").fetchone())
 
     def test_update_check_sees_newer_version(self):
+        import hashlib, json
+        upd = appmod.UPDATE_DIR
+        upd.mkdir(parents=True, exist_ok=True)
+        exe = upd / "new.exe"
+        exe.write_bytes(b"test")
+        meta = {"version": "99.0.0", "exe": "new.exe",
+                "exe_sha256": hashlib.sha256(b"test").hexdigest()}
+        (upd / "version.json").write_text(json.dumps(meta), encoding="utf-8")
+        try:
+            found = appmod.check_for_update()
+            self.assertIsNotNone(found)
+            self.assertEqual(found[0], "99.0.0")
+            self.assertEqual(found[1].name, "new.exe")
+            # подменённый exe отклоняется
+            exe.write_bytes(b"tampered")
+            with self.assertRaises(ValueError):
+                appmod.check_for_update()
+        finally:
+            exe.unlink(missing_ok=True)
+            (upd / "version.json").unlink(missing_ok=True)
+            (upd / "version.txt").unlink(missing_ok=True)
+
+    def test_update_without_meta_is_ignored(self):
         upd = appmod.UPDATE_DIR
         upd.mkdir(parents=True, exist_ok=True)
         (upd / "version.txt").write_text("99.0.0\nnew.exe\n", encoding="utf-8")
         exe = upd / "new.exe"
         exe.write_bytes(b"test")
         try:
-            found = appmod.check_for_update()
-            self.assertIsNotNone(found)
-            self.assertEqual(found[0], "99.0.0")
-            self.assertEqual(found[1].name, "new.exe")
+            self.assertIsNone(appmod.check_for_update())
         finally:
             exe.unlink(missing_ok=True)
             (upd / "version.txt").unlink(missing_ok=True)
+
+    def test_worker_search_does_not_leak_foreign_files_and_messages(self):
+        uid = self._add_user("sec_searcher", "executor")
+        oid = None
+        try:
+            with appmod.app.app_context():
+                cur = appmod.db().execute(
+                    "INSERT INTO orders(title,created,created_iso,status,folder,assignee_id) "
+                    "VALUES('чужой заказ',?,?,'Новый','',1)", (appmod.now(), appmod.iso_now()))
+                oid = cur.lastrowid
+                appmod.db().execute(
+                    "INSERT INTO files(order_id,kind,name,size,uploaded) VALUES(?,?,?,?,?)",
+                    (oid, "material", "secret-file-xyz.txt", 1, appmod.now()))
+                appmod.db().execute(
+                    "INSERT INTO messages(order_id,author_type,author_name,text,created) VALUES(?,?,?,?,?)",
+                    (oid, "client", "Клиент", "secret-msg-xyz", appmod.now()))
+                appmod.db().commit()
+            with appmod.app.app_context():
+                appmod.g.user = {"id": uid, "role": "executor", "username": "sec_searcher"}
+                self.assertEqual(appmod.search_rows("secret-msg-xyz"), [])
+                self.assertEqual(appmod.search_rows("secret-file-xyz"), [])
+        finally:
+            self._drop_user(uid)
+            if oid:
+                with appmod.app.app_context():
+                    appmod.db().execute("DELETE FROM messages WHERE order_id=?", (oid,))
+                    appmod.db().execute("DELETE FROM files WHERE order_id=?", (oid,))
+                    appmod.db().execute("DELETE FROM orders WHERE id=?", (oid,))
+                    appmod.db().commit()
+
+    def test_pay_link_expires_and_can_be_renewed(self):
+        from datetime import datetime, timedelta
+        old_at = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d %H:%M:%S")
+        with appmod.app.app_context():
+            cur = appmod.db().execute(
+                "INSERT INTO orders(title,created,created_iso,status,folder,amount,pay_token,pay_token_at) "
+                "VALUES('старая ссылка',?,?,'Новый','',500,'tok-old-xyz',?)",
+                (appmod.now(), appmod.iso_now(), old_at))
+            oid = cur.lastrowid
+            appmod.db().commit()
+        try:
+            self.assertIn("Ссылка устарела", self.client.get("/pay/tok-old-xyz").get_data(as_text=True))
+            self.assertEqual(self.client.get("/pay/tok-old-xyz/qr.png").status_code, 410)
+            r = self.client.post(f"/order/{oid}/pay_new")
+            self.assertEqual(r.status_code, 302)
+            with appmod.app.app_context():
+                new_tok = appmod.db().execute("SELECT pay_token FROM orders WHERE id=?", (oid,)).fetchone()[0]
+            self.assertNotEqual(new_tok, "tok-old-xyz")
+            self.assertEqual(self.client.get("/pay/tok-old-xyz").status_code, 404)
+            self.assertEqual(self.client.get(f"/pay/{new_tok}").status_code, 200)
+        finally:
+            with appmod.app.app_context():
+                appmod.db().execute("DELETE FROM orders WHERE id=?", (oid,))
+                appmod.db().commit()
+
+    def test_new_order_draft_saved_on_error(self):
+        r = self.client.post("/new", data={"title": "  ", "description": "черновик-xyz",
+                                             "deadline": "2030-01-02", "new_client": "Новый клиент"})
+        self.assertEqual(r.status_code, 302)
+        self.assertIn("new=1", r.headers.get("Location", ""))
+        html = self.client.get("/?new=1").get_data(as_text=True)
+        self.assertIn("черновик-xyz", html)
+        self.assertIn("showModal()", html)
+        self.assertIn("Новый клиент", html)
 
 
 if __name__ == "__main__":
