@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.25.0"
+APP_VERSION = "3.26.0"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -1741,10 +1741,31 @@ def inject_section():
         name, parent = (nm["name"] if nm else "Клиент"), ("Клиенты", url_for("clients"))
     elif ep == "quote_page":
         name, parent = f"КП по заказу №{va.get('oid')}", ("Заказы", url_for("index"))
-    elif ep == "settings_license_page": name, parent = "Лицензии", ("Настройки", url_for("settings_page"))
-    elif ep == "update_build_page": name, parent = "Сборка обновления", ("Обновление", url_for("update_page"))
+    elif ep in SETTINGS_SUB:
+        name, parent = SETTINGS_SUB[ep], ("Настройки", url_for("settings_page"))
+    elif ep in UPDATE_SUB:
+        name, parent = UPDATE_SUB[ep], ("Обновление", url_for("update_page"))
+    elif ep in OWNER_SUB:
+        name, parent = OWNER_SUB[ep], ("Владелец", url_for("owner_page"))
     else: name = SECTIONS.get(ep)
     return {"section": name, "section_parent": parent}
+
+SETTINGS_SUB = {"settings_general_page": "Общие настройки", "settings_notifications_page": "Уведомления",
+                "settings_messages": "Шаблоны сообщений", "settings_docs_page": "Реквизиты и шаблоны документов",
+                "settings_intake_page": "Приём заявок", "settings_license_page": "Лицензии"}
+UPDATE_SUB = {"update_build_page": "Сборка обновления"}
+OWNER_SUB = {"owner_keyfile": "Ключи", "owner_keygen": "Ключи", "owner_readonly": "Ключи", "owner_verify": "Ключи"}
+NAV_ALIASES = {
+    "order": "index", "quote_page": "index", "compare_versions": "index",
+    "client": "clients", "settings_general_page": "settings_page",
+    "settings_notifications_page": "settings_page", "settings_messages": "settings_page",
+    "settings_docs_page": "settings_page", "settings_intake_page": "settings_page",
+    "settings_license_page": "settings_page", "owner_keyfile": "owner_page",
+    "owner_keygen": "owner_page", "owner_readonly": "owner_page", "owner_verify": "owner_page",
+    "update_build_page": "update_page", "update_check": "update_page", "update_install": "update_page",
+    "update_local": "update_page", "update_upload": "update_page",
+    "order_archive": "archive_page", "order_restore": "archive_page", "trash_restore": "trash_page",
+}
 
 @app.context_processor
 def inject_portfolio():
@@ -1770,14 +1791,54 @@ def inject_extra():
 
 @app.context_processor
 def inject_tasks():
-    """Счётчик открытых задач для шапки/меню."""
+    """Счётчик срочных и просроченных задач для меню."""
     u = getattr(g, "user", None)
     if not u: return {"tasks_open": 0}
-    if u["role"] == "manager":
-        n = db().execute("SELECT COUNT(*) FROM tasks WHERE status NOT IN ('Выполнена','Отменена')").fetchone()[0]
+    today = date.today().isoformat()
+    base = "status NOT IN ('Выполнена','Отменена') AND due IS NOT NULL AND due<>'' AND due<=?"
+    if can_view_all():
+        n = db().execute(f"SELECT COUNT(*) FROM tasks WHERE {base}", (today,)).fetchone()[0]
     else:
-        n = db().execute("SELECT COUNT(*) FROM tasks WHERE (assignee_id=? OR created_by=?) AND status NOT IN ('Выполнена','Отменена')", (u["id"], u["id"])).fetchone()[0]
+        n = db().execute(f"SELECT COUNT(*) FROM tasks WHERE (assignee_id=? OR created_by=?) AND {base}",
+                         (u["id"], u["id"], today)).fetchone()[0]
     return {"tasks_open": n}
+
+@app.context_processor
+def inject_nav():
+    """Подсветка активного раздела и счётчики для меню."""
+    u = getattr(g, "user", None)
+    if not u:
+        return {"nav_key": "", "nav_overdue": 0, "nav_debt": 0.0, "nav_debt_text": "", "nav_debtors": 0,
+                "nav_backup_warn": False, "nav_backup_at": ""}
+    ep = request.endpoint or ""
+    key = NAV_ALIASES.get(ep, ep)
+    if ep == "clients" and request.args.get("regular"):
+        key = "clients_regular"
+    today = date.today().isoformat()
+    if can_view_all():
+        nav_overdue = db().execute("SELECT COUNT(*) FROM orders WHERE archived=0 AND status<>'Выполнен' "
+                                   "AND deadline IS NOT NULL AND deadline<>'' AND deadline<?", (today,)).fetchone()[0]
+    else:
+        nav_overdue = db().execute("SELECT COUNT(*) FROM orders WHERE archived=0 AND assignee_id=? AND status<>'Выполнен' "
+                                   "AND deadline IS NOT NULL AND deadline<>'' AND deadline<?", (u["id"], today)).fetchone()[0]
+    debt, debtors = 0.0, 0
+    if u["role"] in ("manager", "owner") and has_perm("money"):
+        for r in db().execute("SELECT o.amount, COALESCE(SUM(p.amount),0) paid FROM orders o "
+                              "LEFT JOIN payments p ON p.order_id=o.id WHERE o.archived=0 GROUP BY o.id").fetchall():
+            d = float(r["amount"] or 0) - float(r["paid"] or 0)
+            if d > 0.004:
+                debt += d; debtors += 1
+    bak = last_backup()
+    backup_warn, backup_at = False, ""
+    if bak:
+        backup_at = bak["at"]
+        try: backup_warn = (datetime.now() - datetime.strptime(bak["at"], "%d.%m.%Y %H:%M")).days >= 2
+        except ValueError: pass
+    else:
+        backup_warn = True
+    return {"nav_key": key, "nav_overdue": nav_overdue, "nav_debt": round(debt, 2),
+            "nav_debt_text": money(debt) if debt > 0 else "", "nav_debtors": debtors,
+            "nav_backup_warn": backup_warn, "nav_backup_at": backup_at}
 
 @app.context_processor
 def inject_notifications():
@@ -3920,7 +3981,22 @@ def settings_docs():
 @app.route("/settings")
 @manager_only
 def settings_page():
-    return render("settings", st=load_settings())
+    st = load_settings()
+    info = network_info()
+    bak = last_backup()
+    tg = bool((st.get("TELEGRAM_BOT_TOKEN") or cfg("TELEGRAM_BOT_TOKEN", "")) and
+              (st.get("TELEGRAM_CHAT_ID") or cfg("TELEGRAM_CHAT_ID", "")))
+    mail = bool(st.get("SMTP_HOST") or cfg("SMTP_HOST", ""))
+    docs_ok = bool((st.get("COMPANY_NAME") or cfg("COMPANY_NAME", "")).strip())
+    ss = {
+        "general": {"text": f"Порт {info['port']} · сеть {'включена' if info['lan'] else 'выключена'}", "ok": info["lan"]},
+        "notifications": {"text": "Telegram настроен" if tg else ("Почта настроена" if mail else "Telegram и почта не настроены"), "ok": tg or mail},
+        "messages": {"text": "Шаблоны сохранены" if (st.get("QUOTE_TERMS") or "").strip() else "Стандартные тексты", "ok": True},
+        "docs": {"text": "Реквизиты заполнены" if docs_ok else "Реквизиты не заполнены", "ok": docs_ok},
+        "intake": {"text": "Telegram-бот подключён" if tg else "Вебхук без бота", "ok": tg},
+        "backup": {"text": (f"Последний снимок: {bak['at']}" if bak else "Снимков пока нет"), "ok": bool(bak)},
+    }
+    return render("settings", st=st, ss=ss)
 
 @app.route("/activate", methods=["GET", "POST"])
 def activate():
@@ -5175,8 +5251,35 @@ def tasks_page():
             if q.lower() not in hay: continue
         out.append(t)
     open_n = sum(1 for t in out if t["status"] not in ("Выполнена", "Отменена"))
+    if can_view_all():
+        open_orders = db().execute("SELECT id, title FROM orders WHERE archived=0 ORDER BY id DESC LIMIT 200").fetchall()
+    else:
+        open_orders = db().execute("SELECT id, title FROM orders WHERE archived=0 AND assignee_id=? ORDER BY id DESC LIMIT 200",
+                                   (g.user["id"],)).fetchall()
     return render("tasks", tasks=out, open_n=open_n, status=status, due=due, q=q, assignee=assignee,
-                  users=all_users())
+                  users=all_users(), orders_open=open_orders, new_open=request.args.get("new") == "1")
+
+@app.route("/task/new", methods=["POST"])
+def task_new():
+    """Быстрое создание задачи из раздела «Задачи» (кнопка «Создать»)."""
+    if not getattr(g, "user", None) or g.user["role"] == "viewer": abort(403)
+    form = request.form
+    oid = (form.get("order_id") or "").strip()
+    title = (form.get("title") or "").strip()[:200]
+    if not oid.isdigit() or not title:
+        flash("Укажите заказ и название задачи"); return redirect(url_for("tasks_page") + "?new=1")
+    o = db().execute("SELECT * FROM orders WHERE id=?", (int(oid),)).fetchone() or abort(404)
+    if not can_view_all() and o["assignee_id"] != g.user["id"]: abort(403)
+    aid = int(form["assignee"]) if form.get("assignee", "").isdigit() else (g.user["id"] if g.user["role"] == "executor" else None)
+    due = _clean_date(form.get("due", ""))
+    db().execute("INSERT INTO tasks(order_id,title,description,assignee_id,due,status,priority,created,updated,created_by) "
+                 "VALUES(?,?,?,?,?,'Новая',0,?,?,?)",
+                 (o["id"], title, (form.get("description") or "").strip(), aid, due, iso_now(), iso_now(), g.user["id"]))
+    db().commit()
+    audit("task_add", "order", o["id"], note=title)
+    touch(o["id"])
+    flash(f"Задача «{title}» добавлена к заказу №{o['id']}")
+    return redirect(url_for("tasks_page"))
 
 @app.route("/order/<int:oid>/upload/<kind>", methods=["POST"])
 def upload(oid, kind):
@@ -6586,6 +6689,29 @@ def quick_reply_delete(qid):
     db().execute("DELETE FROM quick_replies WHERE id=?", (qid,)); db().commit()
     return back_to(url_for("index"))
 
+NAV_SEARCH = [
+    ("Заказы", "/", "раздел"), ("Сегодня и просрочки", "/today", "раздел"),
+    ("Доска заказов", "/board", "раздел"), ("Календарь сроков", "/calendar", "раздел"),
+    ("Задачи", "/tasks", "раздел"), ("Архив", "/archive", "раздел"),
+    ("Портфолио", "/portfolio", "раздел"), ("Клиенты", "/clients", "раздел"),
+    ("Постоянные клиенты", "/clients?regular=1", "раздел"), ("Отчёты", "/reports", "раздел"),
+    ("Документы и долги", "/documents", "раздел"), ("Услуги и цены", "/services", "раздел"),
+    ("Загрузка сотрудников", "/workload", "раздел"), ("Шаблоны заказов", "/templates", "раздел"),
+    ("Импорт и выгрузка", "/import", "раздел"), ("Корзина", "/trash", "раздел"),
+    ("Журнал изменений", "/audit", "раздел"), ("Сотрудники", "/users", "раздел"),
+    ("Снимки (резервные копии)", "/backups", "раздел"), ("Вход и 2FA", "/security", "раздел"),
+    ("Диагностика файлов", "/diagnostics", "раздел"), ("Настройки", "/settings", "раздел"),
+    ("Общие настройки", "/settings/general", "настройки"), ("Настройки уведомлений", "/settings/notifications", "настройки"),
+    ("Шаблоны сообщений", "/settings/messages", "настройки"),
+    ("Реквизиты и шаблоны документов", "/settings/docs", "настройки"),
+    ("Приём заявок", "/settings/intake", "настройки"), ("Обновление программы", "/update", "раздел"),
+    ("ИИ-агент", "/agent", "раздел"),
+]
+NAV_SEARCH_MGR_ONLY = {"/clients", "/clients?regular=1", "/reports", "/documents", "/templates",
+                       "/import", "/trash", "/audit", "/users", "/backups", "/security", "/diagnostics",
+                       "/settings", "/settings/general", "/settings/notifications", "/settings/messages",
+                       "/settings/docs", "/settings/intake", "/update"}
+
 @app.route("/api/search")
 def api_search():
     if not getattr(g, "user", None): return {"items": []}
@@ -6593,11 +6719,17 @@ def api_search():
     if len(q) < 2: return {"items": []}
     search_reindex()
     items = search_rows(q, 12)
+    ql = q.lower()
+    nav = []
+    for label, url_, hint in NAV_SEARCH:
+        if url_ in NAV_SEARCH_MGR_ONLY and not is_mgr(): continue
+        if ql in label.lower() or ql in hint.lower() or (len(ql) >= 3 and ql in url_.lower()):
+            nav.append({"label": label, "hint": hint, "url": url_})
     if is_mgr():
         like = f"%{q}%"
         for u in db().execute("SELECT id,full_name FROM users WHERE full_name LIKE ? LIMIT 3", (like,)).fetchall():
             items.append({"label": u["full_name"], "hint": "сотрудник", "url": url_for("users")})
-    return {"items": items[:14]}
+    return {"items": (nav[:6] + items)[:14]}
 
 # --- бэкап: проверка и облачная копия ---
 def verify_backup(p):

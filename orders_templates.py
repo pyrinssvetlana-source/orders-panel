@@ -266,6 +266,36 @@ tbody tr[data-href]:hover{background:rgba(47,168,255,.07)}
 .drawer .d-link{border-radius:12px;margin:2px 10px;padding:11px 14px;width:calc(100% - 20px)}.drawer .d-link:hover{background:rgba(255,255,255,.05)}
 .drawer a.cur{border-left:0;padding-left:14px;background:rgba(47,168,255,.14);color:#8fd6ff;box-shadow:inset 0 0 0 1px rgba(47,168,255,.28),0 0 18px rgba(47,168,255,.14)}
 .d-sep{background:rgba(255,255,255,.07)}
+.drawer{max-height:78vh}
+.d-head{padding:10px 14px 8px}
+.d-search{width:100%;margin-top:8px;padding:7px 10px;font-size:13px;border-radius:8px}
+.d-qhead{font-size:11px;letter-spacing:.05em;text-transform:uppercase;color:var(--mute);padding:6px 20px 2px}
+.d-qrow{display:flex;align-items:center}
+.d-qrow .d-qlink{flex:1;margin-right:0}
+.d-qx{margin:0 10px 0 0;padding:4px 8px;background:transparent;border:1px solid var(--line);border-radius:8px;color:var(--mute);box-shadow:none;font-size:11px;min-height:0}
+.d-group{margin:2px 0}
+.d-group>summary{list-style:none;cursor:pointer;padding:7px 20px 4px;font-size:11px;letter-spacing:.05em;text-transform:uppercase;color:var(--mute);display:flex;align-items:center;gap:6px;user-select:none}
+.d-group>summary::-webkit-details-marker{display:none}
+.d-group>summary::before{content:'▸';font-size:10px;transition:transform .12s}.d-group[open]>summary::before{transform:rotate(90deg)}
+.d-group>summary:hover{color:var(--ink)}
+.d-row{display:flex;align-items:center}
+.d-row>a{flex:1;display:flex;align-items:center;gap:9px;min-width:0}
+.d-ic{width:18px;text-align:center;flex:none;font-size:14px}
+.d-tx{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.d-row>a .badge{flex:none;margin-left:6px;font-size:11px;min-width:0}
+.d-pin{flex:none;margin:0 10px 0 2px;width:26px;height:26px;padding:0;min-height:0;background:transparent;border:0;box-shadow:none;color:var(--mute);font-size:13px;line-height:26px}
+.d-pin:hover,.d-pin.on{color:var(--soon);background:rgba(255,255,255,.05)}
+.g-compact{display:none}
+.drawer.compact .g-full{display:none}.drawer.compact .g-compact{display:inline}
+.d-note{padding:10px 20px;color:var(--mute);font-size:13px}
+.d-notif{display:flex;gap:6px;align-items:center;font-size:13px}.d-nstate{color:var(--accent);font-weight:600}
+.d-compact{display:flex;align-items:center;gap:8px;padding:8px 20px;font-size:13px;color:var(--mute);cursor:pointer}
+.d-compact input{accent-color:var(--accent)}
+.pflink{align-self:center;text-decoration:none;display:inline-flex;align-items:center;gap:6px}
+.hsearch{margin-left:6px}
+.mnav a,.mnav button{position:relative}
+.mnav-b{position:absolute;top:0;right:8px;background:var(--warn);color:#fff;font-size:9px;line-height:14px;min-width:14px;border-radius:7px;padding:0 3px;font-weight:600}
+.setstat{font-size:12px;margin:6px 0 0;color:var(--mute)}.setstat.ok{color:var(--accent)}.setstat.warn{color:var(--soon)}
 .pfpanel,.taskpop,.pop,.fmenu-list{border-radius:16px;border:1px solid rgba(255,255,255,.07);background:linear-gradient(180deg,#30353a,#262a2e);box-shadow:var(--shadow-lg)}
 .pfpanel a:hover,.fmenu-list button:hover,#cmdk-list a:hover{background:rgba(47,168,255,.12)}
 .fmenu-list button{background:transparent;border:0;box-shadow:none;border-radius:8px;color:var(--ink)}
@@ -331,64 +361,140 @@ table.cal td{max-height:96px;overflow:auto}
 @media(max-width:640px){.cal-d{margin-bottom:3px}.cal-add{width:17px;height:17px;font-size:12px}}
 </style></head><body>
 {% if user %}<header>
-<button type="button" class="burger" id="burger" aria-label="Меню" aria-expanded="false" aria-controls="drawer"><span></span><span></span><span></span></button>
+<button type="button" class="burger" id="burger" aria-label="Меню" aria-expanded="false" aria-controls="drawer" title="Меню (M)"><span></span><span></span><span></span></button>
 <script>window.UI_PREFS={{ ui_prefs|tojson }};function uiSave(k,v){try{localStorage.setItem('collapse:'+k,v)}catch(e){}try{var mt=document.querySelector('meta[name="csrf"]');fetch('/ui/prefs',{method:'POST',headers:{"Content-Type":"application/json","X-CSRF-Token":mt?mt.content:''},body:JSON.stringify({items:{[k]:v}})});}catch(e){}}</script>
 <h1><a href="{{ url_for('index') }}" style="color:inherit">Панель заказов</a></h1><span class="mute">v{{ APP_VERSION }}</span>
 {% if section %}<span class="crumb" aria-label="Открытый раздел">{% if section_parent %}<a href="{{ section_parent[1] }}">{{ section_parent[0] }}</a> <span class="mute">›</span> {% endif %}<b aria-current="page">{{ section }}</b></span>{% endif %}
 <span class="me">{{ user.full_name }} · {{ ROLES[user.role] }}</span>
-<a href="{{ url_for('notifications_page') }}" class="ib" title="Уведомления" style="position:relative;margin-left:6px">🔔{% if notif_count %}<span class="badge warn" style="position:absolute;top:-6px;right:-6px;min-width:16px;padding:0 4px;font-size:10px;line-height:16px">{{ notif_count }}</span>{% endif %}</a>
-<div class="pfmenu"><button type="button" class="pfbtn" id="pfbtn" aria-expanded="false" aria-controls="pfpanel">Портфолио{% if pf.missing %} <span class="badge warn">{{ pf.missing }}</span>{% endif %} ▾</button>
-  <div class="pfpanel" id="pfpanel" hidden>
-    <a href="{{ url_for('portfolio_page', tab='missing') }}"><span>Не загружено</span><span class="badge warn">{{ pf.missing }}</span></a>
-    <a href="{{ url_for('portfolio_page', tab='done') }}"><span>Загружено</span><span class="badge ok">{{ pf.done }}</span></a>
-    <a href="{{ url_for('portfolio_page', tab='all') }}"><span>Все заказы</span><span class="badge">{{ pf.total }}</span></a>
-  </div></div></header>
+<a href="#" class="ib hsearch" id="searchbtn" title="Поиск и переход (Ctrl+K)" aria-label="Поиск и переход" onclick="if(window.openCmdk){openCmdk()}else{location.href='{{ url_for('search_page') }}'}return false">🔎</a>
+{% if user.role in ('manager', 'owner') %}
+<div class="pfmenu" id="crtmenu"><button type="button" class="pfbtn" id="crtbtn" aria-expanded="false" aria-controls="crtpanel">＋ Создать ▾</button>
+  <div class="pfpanel" id="crtpanel" hidden>
+    <a href="{{ url_for('index', new=1) }}"><span>📋 Новый заказ</span></a>
+    <a href="{{ url_for('clients') }}#newclient"><span>👤 Новый клиент</span></a>
+    <a href="{{ url_for('tasks_page', new=1) }}"><span>✅ Новая задача</span></a>
+    <a href="{{ url_for('services_page') }}"><span>🏷 Новая услуга</span></a>
+    <a href="{{ url_for('templates_page') }}"><span>📑 Новый шаблон</span></a>
+  </div></div>
+{% elif user.role != 'viewer' %}<a class="pfbtn pflink" href="{{ url_for('tasks_page', new=1) }}" title="Новая задача">＋ Задача</a>{% endif %}
+<a href="{{ url_for('portfolio_page') }}" class="pfbtn pflink" title="Портфолио: не загружено {{ pf.missing }}, загружено {{ pf.done }}">🖼 Портфолио{% if pf.missing %} <span class="badge warn">{{ pf.missing }}</span>{% endif %}</a>
+<a href="{{ url_for('notifications_page') }}" class="ib" title="Уведомления" aria-label="Уведомления{% if notif_count %}: непрочитанных {{ notif_count }}{% endif %}" style="position:relative">🔔{% if notif_count %}<span class="badge warn" style="position:absolute;top:-6px;right:-6px;min-width:16px;padding:0 4px;font-size:10px;line-height:16px">{{ notif_count }}</span>{% endif %}</a>
+</header>
 <div class="scrim" id="scrim"></div>
 <nav class="drawer" id="drawer" aria-label="Главное меню" aria-hidden="true">
-  <div class="d-head"><b>{{ user.full_name }}</b><br><span class="mute">{{ ROLES[user.role] }}</span></div>
-  <a href="{{ url_for('index') }}" class="{{ 'cur' if request.endpoint in ('index', 'order') }}">Заказы</a>
-  <a href="{{ url_for('today_page') }}" class="{{ 'cur' if request.endpoint == 'today_page' }}">Сегодня и просрочки</a>
-  <a href="{{ url_for('board_page') }}" class="{{ 'cur' if request.endpoint == 'board_page' }}">Доска заказов</a>
-  <a href="{{ url_for('calendar_page') }}" class="{{ 'cur' if request.endpoint == 'calendar_page' }}">Календарь</a>
-  <a href="{{ url_for('tasks_page') }}" class="{{ 'cur' if request.endpoint == 'tasks_page' }}">Задачи{% if tasks_open %} <span class="badge warn">{{ tasks_open }}</span>{% endif %}</a>
-  <a href="{{ url_for('notifications_page') }}" class="{{ 'cur' if request.endpoint == 'notifications_page' }}">Уведомления{% if notif_count %} <span class="badge warn">{{ notif_count }}</span>{% endif %}</a>
-  <a href="{{ url_for('portfolio_page') }}" class="{{ 'cur' if request.endpoint == 'portfolio_page' }}">Портфолио{% if pf.missing %} <span class="badge warn">{{ pf.missing }}</span>{% endif %}</a>
-  <a href="{{ url_for('archive_page') }}" class="{{ 'cur' if request.endpoint == 'archive_page' }}">Архив{% if pf.archived %} <span class="badge">{{ pf.archived }}</span>{% endif %}</a>
+{% macro navlink(key, href, label, icon, badge='') %}
+  <div class="d-row" data-key="{{ key }}"><a href="{{ href }}" data-key="{{ key }}" data-label="{{ label }}" data-icon="{{ icon }}" class="{{ 'cur' if nav_key == key }}"{% if nav_key == key %} aria-current="page"{% endif %}><span class="d-ic" aria-hidden="true">{{ icon }}</span><span class="d-tx">{{ label }}</span>{{ badge|safe }}</a><button type="button" class="d-pin" data-pin="{{ key }}" title="Закрепить раздел" aria-label="Закрепить раздел {{ label }}">☆</button></div>
+{% endmacro %}
+  <div class="d-head"><b>{{ user.full_name }}</b> <span class="mute">· {{ ROLES[user.role] }}</span>
+    <input type="search" id="dsearch" class="d-search" placeholder="Поиск по меню…" aria-label="Поиск по меню" autocomplete="off">
+  </div>
+  <div id="dquick" class="d-quick" hidden></div>
+  <div id="dgroups">
+  <details class="d-group" data-group="work" open><summary>Работа</summary>
+    {{ navlink('index', url_for('index'), 'Заказы', '📋') }}
+    {{ navlink('today_page', url_for('today_page'), 'Сегодня и просрочки', '🔥', '<span class="badge warn">' ~ nav_overdue ~ '</span>' if nav_overdue else '') }}
+    {{ navlink('board_page', url_for('board_page'), 'Доска заказов', '🗂') }}
+    {{ navlink('calendar_page', url_for('calendar_page'), 'Календарь сроков', '📅') }}
+    {{ navlink('tasks_page', url_for('tasks_page'), 'Задачи', '✅', '<span class="badge warn">' ~ tasks_open ~ '</span>' if tasks_open else '') }}
+  </details>
   {% if user.role in ('manager', 'owner') %}
-  <a href="{{ url_for('clients') }}" class="{{ 'cur' if request.endpoint in ('clients', 'client') and not request.args.get('regular') }}">Клиенты</a>
-  <a href="{{ url_for('clients', regular=1) }}" class="{{ 'cur' if request.endpoint == 'clients' and request.args.get('regular') }}">★ Постоянные клиенты</a>
-  <div class="d-sep"></div>
-  {% if has_perm('settings') %}<a href="{{ url_for('users') }}" class="{{ 'cur' if request.endpoint == 'users' }}">Сотрудники</a>
-  <a href="{{ url_for('backups_page') }}" class="{{ 'cur' if request.endpoint == 'backups_page' }}">Снимки</a>{% endif %}
-  <a href="{{ url_for('templates_page') }}" class="{{ 'cur' if request.endpoint == 'templates_page' }}">Шаблоны</a>
-  {% if has_perm('money') %}<a href="{{ url_for('reports_page') }}" class="{{ 'cur' if request.endpoint == 'reports_page' }}">Отчёты</a>
-  <a href="{{ url_for('documents_page') }}" class="{{ 'cur' if request.endpoint == 'documents_page' }}">Документы и долги</a>{% endif %}
-  <a href="{{ url_for('workload_page') }}" class="{{ 'cur' if request.endpoint == 'workload_page' }}">Загрузка сотрудников</a>
-  {% if has_perm('export') %}<a href="{{ url_for('import_page') }}" class="{{ 'cur' if request.endpoint == 'import_page' }}">Импорт и выгрузка</a>{% endif %}
-  <a href="{{ url_for('services_page') }}" class="{{ 'cur' if request.endpoint == 'services_page' }}">Услуги и цены</a>
-  <a href="{{ url_for('trash_page') }}" class="{{ 'cur' if request.endpoint == 'trash_page' }}">Корзина</a>
-  <a href="{{ url_for('audit_page') }}" class="{{ 'cur' if request.endpoint == 'audit_page' }}">Журнал</a>
-  {% if has_perm('settings') %}<a href="{{ url_for('security_page') }}" class="{{ 'cur' if request.endpoint == 'security_page' }}">Вход и 2FA</a>
-  <a href="{{ url_for('diagnostics_page') }}" class="{{ 'cur' if request.endpoint == 'diagnostics_page' }}">Диагностика файлов</a>
-  <a href="{{ url_for('settings_page') }}" class="{{ 'cur' if request.endpoint == 'settings_page' }}">Настройки</a>{% endif %}
-  {% if user.role == 'owner' %}<a href="{{ url_for('owner_page') }}" class="{{ 'cur' if request.endpoint == 'owner_page' }}">Владелец: ключи</a>{% endif %}
-  <a href="{{ url_for('agent_page') }}" class="{{ 'cur' if request.endpoint == 'agent_page' }}">ИИ-агент</a>
-  {% if has_perm('settings') %}<a href="{{ url_for('update_page') }}" class="{{ 'cur' if request.endpoint == 'update_page' }}">Обновление</a>{% endif %}
+  <details class="d-group" data-group="clients" open><summary>Клиенты</summary>
+    {{ navlink('clients', url_for('clients'), 'Клиенты', '👥') }}
+    {{ navlink('clients_regular', url_for('clients', regular=1), 'Постоянные клиенты', '★') }}
+  </details>
+  <details class="d-group" data-group="money" open><summary>Деньги и отчёты</summary>
+    {% if has_perm('money') %}
+    {{ navlink('reports_page', url_for('reports_page'), 'Отчёты', '📈') }}
+    {{ navlink('documents_page', url_for('documents_page'), 'Документы и долги', '📄', '<span class="badge warn" title="Должников: ' ~ nav_debtors ~ '">' ~ nav_debt_text ~ '</span>' if nav_debt_text else '') }}
+    {% endif %}
+    {{ navlink('services_page', url_for('services_page'), 'Услуги и цены', '🏷') }}
+  </details>
   {% endif %}
+  <details class="d-group" data-group="content" open><summary>Работа и контент</summary>
+    {% if user.role in ('manager', 'owner') %}
+    {{ navlink('templates_page', url_for('templates_page'), 'Шаблоны', '📑') }}
+    {{ navlink('workload_page', url_for('workload_page'), 'Загрузка сотрудников', '🧮') }}
+    {% if has_perm('export') %}{{ navlink('import_page', url_for('import_page'), 'Импорт и выгрузка', '🔄') }}{% endif %}
+    {% endif %}
+    {{ navlink('portfolio_page', url_for('portfolio_page'), 'Портфолио', '🖼', '<span class="badge warn">' ~ pf.missing ~ '</span>' if pf.missing else '') }}
+    {{ navlink('archive_page', url_for('archive_page'), 'Архив', '📦', '<span class="badge">' ~ pf.archived ~ '</span>' if pf.archived else '') }}
+    {{ navlink('agent_page', url_for('agent_page'), 'ИИ-агент', '🤖') }}
+  </details>
+  {% if user.role in ('manager', 'owner') %}
+  <details class="d-group d-admin" data-group="admin" open><summary><span class="g-full">Администрирование</span><span class="g-compact">Ещё</span></summary>
+    {% if has_perm('settings') %}
+    {{ navlink('users', url_for('users'), 'Сотрудники', '🧑') }}
+    {{ navlink('backups_page', url_for('backups_page'), 'Снимки', '💾', '<span class="badge warn" title="Снимок давно не делался">!</span>' if nav_backup_warn else '') }}
+    {% endif %}
+    {{ navlink('trash_page', url_for('trash_page'), 'Корзина', '🗑') }}
+    {{ navlink('audit_page', url_for('audit_page'), 'Журнал', '📜') }}
+    {% if has_perm('settings') %}
+    {{ navlink('security_page', url_for('security_page'), 'Вход и 2FA', '🔐') }}
+    {{ navlink('diagnostics_page', url_for('diagnostics_page'), 'Диагностика файлов', '🩺') }}
+    {{ navlink('settings_page', url_for('settings_page'), 'Настройки', '⚙') }}
+    {{ navlink('update_page', url_for('update_page'), 'Обновление', '⬆') }}
+    {% endif %}
+    {% if user.role == 'owner' %}{{ navlink('owner_page', url_for('owner_page'), 'Владелец: ключи', '🔑') }}{% endif %}
+  </details>
+  {% endif %}
+  </div>
+  <div id="dnores" class="d-note" hidden>Ничего не найдено</div>
   <div class="d-sep"></div>
-  <a href="#" onclick="if(window.askNotify)window.askNotify();return false">🔔 Уведомления в браузере</a>
+  <button type="button" class="d-link d-notif" id="notifbtn" title="Настроить уведомления в браузере"><span>🔔 Уведомления в браузере:</span> <span id="notifstate" class="d-nstate">проверка…</span></button>
+  <label class="d-compact"><input type="checkbox" id="compactchk"> Компактное меню</label>
   <form method="post" action="{{ url_for('logout') }}"><button class="d-link" type="submit">Выйти</button></form>
   <div class="d-foot mute">📁 {{ root }}<br>Версия {{ APP_VERSION }}</div>
 </nav>
 <script>
-(function(){var b=document.getElementById('burger'),d=document.getElementById('drawer'),s=document.getElementById('scrim');
+(function(){var b=document.getElementById('burger'),d=document.getElementById('drawer'),s=document.getElementById('scrim');if(!b||!d)return;
+function desktop(){return window.innerWidth>860}
 function set(o,focus){d.classList.toggle('open',o);s.classList.toggle('open',o);b.setAttribute('aria-expanded',o);d.setAttribute('aria-hidden',!o);
- if(o && focus!==false){try{d.querySelector('a').focus()}catch(e){}}else if(!o && d.contains(document.activeElement))b.focus();
- try{if(o)sessionStorage.setItem('op_menu','1');else sessionStorage.removeItem('op_menu')}catch(e){}}
+ if(o&&focus!==false){try{(d.querySelector('#dsearch')||d.querySelector('a')).focus()}catch(e){}}else if(!o&&d.contains(document.activeElement))b.focus();
+ try{if(desktop()){if(o)sessionStorage.setItem('op_menu','1');else sessionStorage.removeItem('op_menu')}}catch(e){}}
 b.onclick=function(){set(!d.classList.contains('open'))};s.onclick=function(){set(false)};
-document.addEventListener('keydown',function(e){if(e.key==='Escape')set(false)});
-try{if(sessionStorage.getItem('op_menu')==='1')set(true,false)}catch(e){}})();
-(function(){var b=document.getElementById('pfbtn'),p=document.getElementById('pfpanel');
+function readLS(k,dv){try{var v=JSON.parse(localStorage.getItem(k));return v==null?dv:v}catch(e){return dv}}
+function writeLS(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
+var pins=readLS('menu_pins',[]),recent=readLS('menu_recent',[]);
+var quick=document.getElementById('dquick'),nores=document.getElementById('dnores'),search=document.getElementById('dsearch');
+function linkFor(k){return d.querySelector('#dgroups a[data-key="'+k+'"]')}
+function renderQuick(){if(!quick)return;var html='';
+ function add(title,keys,cls){var items='';keys.forEach(function(k){var a=linkFor(k);if(!a)return;
+  items+='<div class="d-qrow"><a href="'+a.getAttribute('href')+'" class="d-qlink"><span class="d-ic">'+a.dataset.icon+'</span><span class="d-tx">'+a.dataset.label+'</span></a>'+(cls==='pin'?'<button type="button" class="d-qx" data-unpin="'+k+'" title="Открепить" aria-label="Открепить раздел">✕</button>':'')+'</div>'});
+  if(items)html+='<div class="d-qhead">'+title+'</div><div class="'+cls+'">'+items+'</div>'}
+ add('Закреплённые',pins,'pin');add('Недавние',recent.filter(function(k){return pins.indexOf(k)<0}).slice(0,4),'recent');
+ quick.innerHTML=html;quick.hidden=!html||!!(search&&search.value.trim());
+ d.querySelectorAll('.d-pin').forEach(function(btn){var on=pins.indexOf(btn.dataset.pin)>-1;btn.textContent=on?'★':'☆';btn.classList.toggle('on',on);btn.title=on?'Открепить раздел':'Закрепить раздел'})}
+d.addEventListener('click',function(e){
+ var pb=e.target.closest('[data-pin]');if(pb){e.preventDefault();e.stopPropagation();var k=pb.dataset.pin,i=pins.indexOf(k);if(i>-1)pins.splice(i,1);else pins.push(k);writeLS('menu_pins',pins);renderQuick();return}
+ var un=e.target.closest('[data-unpin]');if(un){e.preventDefault();e.stopPropagation();var k2=un.dataset.unpin,i2=pins.indexOf(k2);if(i2>-1)pins.splice(i2,1);writeLS('menu_pins',pins);renderQuick();return}
+ var a=e.target.closest('a[data-key]');if(a){var key=a.dataset.key;if(a.closest('#dgroups')){recent=[key].concat(recent.filter(function(x){return x!==key})).slice(0,6);writeLS('menu_recent',recent);renderQuick()}if(window.innerWidth<=860)set(false)}});
+renderQuick();
+if(search){search.addEventListener('input',function(){var q=search.value.trim().toLowerCase();if(quick)quick.hidden=!!q;var shown=0;
+ d.querySelectorAll('.d-row').forEach(function(row){var a=row.querySelector('a');var ok=!q||(a&&(a.dataset.label.toLowerCase().indexOf(q)>-1));row.hidden=!ok;if(ok&&q)shown++});
+ d.querySelectorAll('details.d-group').forEach(function(g){var any=Array.prototype.some.call(g.querySelectorAll('.d-row'),function(r){return !r.hidden});g.hidden=!!q&&!any;if(q&&any)g.open=true});
+ if(nores)nores.hidden=!(q&&shown===0)});}
+var compact=readLS('menu_compact',false),cchk=document.getElementById('compactchk');
+d.querySelectorAll('details.d-group').forEach(function(g){var k='menu_grp_'+g.dataset.group,saved=readLS(k,null);if(saved!==null)g.open=!!saved;
+g.addEventListener('toggle',function(){if(!search||!search.value.trim())writeLS(k,g.open)})});
+function applyCompact(){d.classList.toggle('compact',!!compact);if(cchk)cchk.checked=!!compact;var ad=d.querySelector('.d-admin');if(ad&&(!search||!search.value.trim()))ad.open=compact?!!ad.querySelector('a.cur'):true}
+if(cchk)cchk.addEventListener('change',function(){compact=cchk.checked;writeLS('menu_compact',compact);applyCompact()});
+applyCompact();
+var nb=document.getElementById('notifbtn'),ns=document.getElementById('notifstate');
+function notifState(){if(!ns)return;if(!('Notification' in window)){ns.textContent='не поддерживаются';return}var p=Notification.permission;ns.textContent=p==='granted'?'включены ✔':(p==='denied'?'запрещены в браузере':'выключены')}
+if(nb){notifState();nb.onclick=function(){if(!('Notification' in window)){alert('Браузер не поддерживает уведомления');return}if(Notification.permission==='granted'){if(window.askNotify)window.askNotify();else alert('Уведомления уже включены');return}if(Notification.permission==='denied'){alert('Браузер запретил уведомления. Разрешите их в настройках сайта.');return}if(window.askNotify)window.askNotify();if(Notification.permission==='default'){Notification.requestPermission().then(notifState,notifState)}else setTimeout(notifState,100)}}
+function focusables(){return Array.prototype.filter.call(d.querySelectorAll('a[href],button:not([disabled]),input,summary'),function(el){return el.offsetParent!==null&&!el.closest('[hidden]')})}
+d.addEventListener('keydown',function(e){if(!d.classList.contains('open'))return;
+ if(e.key==='Escape'){e.preventDefault();set(false);b.focus();return}
+ if(e.key==='Tab'){var f=focusables();if(!f.length)return;var first=f[0],last=f[f.length-1];
+  if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus()}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus()}return}
+ var tt=e.target||{};if(tt.tagName==='INPUT'||tt.tagName==='TEXTAREA'||tt.tagName==='SELECT')return;
+ if(e.key==='ArrowDown'||e.key==='ArrowUp'||e.key==='Home'||e.key==='End'){var f=focusables();if(!f.length)return;var i=f.indexOf(document.activeElement);
+  if(e.key==='Home')i=0;else if(e.key==='End')i=f.length-1;else if(e.key==='ArrowDown')i=(i+1)%f.length;else i=(i<=0?f.length:i)-1;e.preventDefault();f[i].focus()}});
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&d.classList.contains('open'))set(false);
+ if(e.ctrlKey||e.metaKey||e.altKey)return;var t=e.target||{};if(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable)return;
+ if(e.key==='m'||e.key==='ь'){e.preventDefault();set(!d.classList.contains('open'))}});
+try{if(sessionStorage.getItem('op_menu')==='1'&&desktop())set(true,false)}catch(e){}})();
+(function(){var b=document.getElementById('crtbtn'),p=document.getElementById('crtpanel');if(!b||!p)return;
 function tog(o){p.hidden=!o;b.setAttribute('aria-expanded',o)}
 b.onclick=function(e){e.stopPropagation();tog(p.hidden)};
 document.addEventListener('click',function(e){if(!p.hidden&&!p.contains(e.target))tog(false)});
@@ -471,15 +577,47 @@ if(stb)stb.onclick=async function(){var r=await window.pywebview.api.pick_folder
 </div>
 
 {% elif view == 'settings' %}
-<div class="grid">
-  <a class="box" href="{{ url_for('settings_general_page') }}" style="text-decoration:none;color:inherit"><h2>Общие настройки</h2><p class="mute">Имя, папка хранилища, доступ по сети, брандмауэр.</p></a>
-  <a class="box" href="{{ url_for('settings_notifications_page') }}" style="text-decoration:none;color:inherit"><h2>Уведомления</h2><p class="mute">Telegram, почта, оплата, стоимость часа, автоподстановка.</p></a>
-  <a class="box" href="{{ url_for('settings_messages') }}" style="text-decoration:none;color:inherit"><h2>Шаблоны сообщений</h2><p class="mute">Готовые тексты клиенту: согласование, готово, напоминания.</p></a>
-  <a class="box" href="{{ url_for('settings_docs_page') }}" style="text-decoration:none;color:inherit"><h2>Реквизиты</h2><p class="mute">Данные для КП, счетов и документов.</p></a>
-  <a class="box" href="{{ url_for('settings_intake_page') }}" style="text-decoration:none;color:inherit"><h2>Приём заявок</h2><p class="mute">Вебхук, команды Telegram-бота.</p></a>
-  {% if user.id == 1 %}<a class="box" href="{{ url_for('settings_license_page') }}" style="text-decoration:none;color:inherit"><h2>Подписка и лицензии</h2><p class="mute">Срок пробного периода, генерация ключей продления.</p></a>{% endif %}
-  <form class="box" method="post" action="{{ url_for('ui_prefs_reset') }}"><h2>Вид разделов</h2><p class="mute">Свёрнутые и развёрнутые блоки запоминаются для вашего пользователя. Сброс вернёт их к обычному виду.</p><button>Сбросить вид</button></form>
+<div class="box" style="margin-bottom:14px">
+  <label for="setsearch">Поиск по настройкам</label>
+  <input type="search" id="setsearch" placeholder="Например: почта, снимки, реквизиты, меню…" autocomplete="off">
+  <p class="mute" id="setnores" hidden style="margin:6px 0 0">Ничего не найдено.</p>
 </div>
+<div class="grid" id="setgrid">
+  <a class="box setcard" href="{{ url_for('settings_general_page') }}" style="text-decoration:none;color:inherit"><h2>Общие настройки</h2><p class="mute">Имя, папка хранилища, доступ по сети, брандмауэр.</p><p class="setstat {{ 'ok' if ss.general.ok else 'warn' }}">{{ ss.general.text }}</p></a>
+  <a class="box setcard" href="{{ url_for('settings_notifications_page') }}" style="text-decoration:none;color:inherit"><h2>Уведомления</h2><p class="mute">Telegram, почта, оплата, стоимость часа, автоподстановка.</p><p class="setstat {{ 'ok' if ss.notifications.ok else 'warn' }}">{{ ss.notifications.text }}</p></a>
+  <a class="box setcard" href="{{ url_for('settings_messages') }}" style="text-decoration:none;color:inherit"><h2>Шаблоны сообщений</h2><p class="mute">Готовые тексты клиенту: согласование, готово, напоминания.</p><p class="setstat ok">{{ ss.messages.text }}</p></a>
+  <a class="box setcard" href="{{ url_for('settings_docs_page') }}" style="text-decoration:none;color:inherit"><h2>Реквизиты и шаблоны документов</h2><p class="mute">Данные для КП, счетов, договоров и актов.</p><p class="setstat {{ 'ok' if ss.docs.ok else 'warn' }}">{{ ss.docs.text }}</p></a>
+  <a class="box setcard" href="{{ url_for('settings_intake_page') }}" style="text-decoration:none;color:inherit"><h2>Приём заявок</h2><p class="mute">Вебхук, команды Telegram-бота.</p><p class="setstat {{ 'ok' if ss.intake.ok else 'mute' }}">{{ ss.intake.text }}</p></a>
+  <a class="box setcard" href="{{ url_for('backups_page') }}" style="text-decoration:none;color:inherit"><h2>Снимки</h2><p class="mute">Резервные копии базы: создание, проверка, восстановление.</p><p class="setstat {{ 'ok' if ss.backup.ok else 'warn' }}">{{ ss.backup.text }}</p></a>
+  {% if user.id == 1 %}<a class="box setcard" href="{{ url_for('settings_license_page') }}" style="text-decoration:none;color:inherit"><h2>Подписка и лицензии</h2><p class="mute">Срок пробного периода, генерация ключей продления.</p></a>{% endif %}
+  <div class="box setcard" id="menubox"><h2>Меню и навигация</h2><p class="mute">Закреплённые и недавние разделы, компактное меню и быстрые кнопки на телефоне.</p>
+    <label class="chk" style="margin-top:8px"><input type="checkbox" id="setcompact"> Компактное меню: административные пункты в «Ещё»</label>
+    <p class="mute" style="margin:10px 0 4px">Кнопки внизу на телефоне (выберите до 4):</p>
+    <div id="setslots" class="row" style="flex-wrap:wrap;gap:4px 12px"></div>
+    <p class="mute" id="setsaved" style="margin:6px 0 0"></p>
+    <p class="mute" style="margin:6px 0 0"><a href="#" onclick="document.getElementById('burger').click();return false">Открыть меню →</a></p>
+  </div>
+  <form class="box setcard" method="post" action="{{ url_for('ui_prefs_reset') }}"><h2>Вид разделов</h2><p class="mute">Свёрнутые и развёрнутые блоки запоминаются для вашего пользователя. Сброс вернёт их к обычному виду.</p><button>Сбросить вид</button></form>
+</div>
+<script>
+(function(){
+var q=document.getElementById('setsearch'),cards=document.querySelectorAll('#setgrid .setcard'),no=document.getElementById('setnores');
+if(q){q.oninput=function(){var v=q.value.trim().toLowerCase(),n=0;cards.forEach(function(c){var ok=!v||c.textContent.toLowerCase().indexOf(v)>-1;c.hidden=!ok;if(ok&&v)n++});if(no)no.hidden=!(v&&!n)}}
+var d=document.getElementById('drawer');if(!d)return;
+function readLS(k,dv){try{var x=JSON.parse(localStorage.getItem(k));return x==null?dv:x}catch(e){return dv}}
+function writeLS(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
+var chk=document.getElementById('setcompact');if(chk){chk.checked=!!readLS('menu_compact',false);chk.onchange=function(){writeLS('menu_compact',chk.checked);d.classList.toggle('compact',chk.checked);var ad=d.querySelector('.d-admin');if(ad)ad.open=chk.checked?!!ad.querySelector('a.cur'):true;var dc=document.getElementById('compactchk');if(dc)dc.checked=chk.checked}}
+var box=document.getElementById('setslots'),saved=readLS('mnav_slots',['index','today_page','board_page','tasks_page']);
+if(box){var html='';d.querySelectorAll('#dgroups a[data-key]').forEach(function(a){var k=a.dataset.key,ch=saved.indexOf(k)>-1;
+ html+='<label class="chk" style="font-size:13px"><input type="checkbox" value="'+k+'"'+(ch?' checked':'')+'> '+a.dataset.icon+' '+a.dataset.label+'</label>'});
+ box.innerHTML=html;
+ box.addEventListener('change',function(e){var checked=box.querySelectorAll('input:checked');
+  if(checked.length>4){e.target.checked=false;alert('Можно выбрать не больше 4 кнопок');checked=box.querySelectorAll('input:checked')}
+  var keys=Array.prototype.map.call(checked,function(i){return i.value});
+  writeLS('mnav_slots',keys.length?keys:['index','today_page','board_page','tasks_page']);
+  var msg=document.getElementById('setsaved');if(msg)msg.textContent='Сохранено. Обновите страницу, чтобы увидеть кнопки на телефоне.'})}
+})();
+</script>
 
 {% elif view == 'settings_general' %}
 {% if done %}<div class="box"><div class="alert soon">Настройки сохранены. Программа перезапустится через пару секунд.</div></div>{% else %}
@@ -879,7 +1017,7 @@ tick();
     {% if pages > 1 %}<div class="pager"><a class="tab {{ 'off' if page <= 1 }}" href="{{ url_for('clients', regular=1 if reg else None, sleep=sleep or None, q=q or None, page=page - 1) if page > 1 else '#' }}">←</a><span class="mute">Страница {{ page }} из {{ pages }}</span><a class="tab {{ 'off' if page >= pages }}" href="{{ url_for('clients', regular=1 if reg else None, sleep=sleep or None, q=q or None, page=page + 1) if page < pages else '#' }}">→</a><span class="mute">по {{ per }} на странице</span></div>{% endif %}
     {% else %}{{ emptybox('Спящих клиентов нет — все недавно заказывали.' if sleep else ('Постоянных клиентов пока нет. Отметьте клиента в его карточке.' if reg else 'Клиентов пока нет.')) }}{% endif %}
   </div>
-  <form class="box" method="post" action="{{ url_for('client_add') }}" enctype="multipart/form-data"><h2>Новый клиент</h2>
+  <form class="box" id="newclient" method="post" action="{{ url_for('client_add') }}" enctype="multipart/form-data"><h2>Новый клиент</h2>
     <label>Имя / компания</label><input name="name" required><label>Телефон</label><input name="phone">
     <label>E-mail</label><input name="email">
     <label>Telegram (@ник или номер)</label><input name="telegram" placeholder="@username"><label>WhatsApp (номер)</label><input name="whatsapp" placeholder="+90 555 000 00 00"><label>Заметки</label><textarea name="notes" rows="3"></textarea>
@@ -1091,6 +1229,16 @@ tick();
 {% elif view == 'tasks' %}
 <div class="box">
   <h2>Мои задачи <span class="mute">· всего {{ tasks|length }}, открыто {{ open_n }}</span></h2>
+  {% if user.role != 'viewer' %}<details class="newtask-box" {% if new_open %}open{% endif %} style="margin-bottom:12px">
+    <summary class="tl" style="display:inline-block;cursor:pointer">+ Новая задача</summary>
+    <form method="post" action="{{ url_for('task_new') }}" class="row" style="margin-top:8px;align-items:flex-end">
+      <div style="flex:2"><label>Заказ</label><select name="order_id" required><option value="">— выберите заказ —</option>{% for o in orders_open %}<option value="{{ o.id }}">№{{ o.id }} {{ o.title }}</option>{% endfor %}</select></div>
+      <div style="flex:2"><label>Название</label><input name="title" required placeholder="Что сделать"></div>
+      <div><label>Срок</label><input type="date" name="due"></div>
+      <div><label>Исполнитель</label><select name="assignee"><option value="">Не назначен</option>{% for u in users %}<option value="{{ u.id }}">{{ u.full_name }}</option>{% endfor %}</select></div>
+      <button style="margin:0;flex:none">Добавить</button>
+    </form>
+  </details>{% endif %}
   <form method="get" class="filters">
     <select name="status" aria-label="Статус"><option value="">Все статусы</option>
       {% for s in TASK_STATUSES %}<option value="{{ s }}" {{ 'selected' if status == s }}>{{ s }}</option>{% endfor %}</select>
@@ -1926,7 +2074,7 @@ function toggleTheme(){document.body.classList.toggle('dark');localStorage.setIt
 </div>{% endif %}
 {% if user %}<dialog id="cmdk" class="dlg" style="width:min(560px,94vw)">
   <div class="dlg-h"><h2>Поиск и переход</h2><button type="button" class="dlg-x" onclick="this.closest('dialog').close()">✕</button></div>
-  <input id="cmdk-q" placeholder="Заказ, клиент, сотрудник…" autocomplete="off">
+  <input id="cmdk-q" placeholder="Раздел, заказ, клиент, сотрудник…" autocomplete="off">
   <div id="cmdk-list" style="margin-top:8px;max-height:50vh;overflow:auto"></div>
   <p class="mute" style="margin-bottom:0">Ctrl+K — открыть, Enter — перейти, Esc — закрыть</p>
 </dialog>
@@ -1968,12 +2116,25 @@ q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();
 }
 @media print{.mnav,.burger,header{display:none!important}main{padding:0}}
 </style>
-{% if user and view not in ('login', 'setup') %}<nav class="mnav" aria-label="Быстрая навигация">
-  <a href="{{ url_for('index') }}" class="{{ 'cur' if request.endpoint in ('index', 'order') }}"><b>📋</b>Заказы</a>
-  <a href="{{ url_for('today_page') }}" class="{{ 'cur' if request.endpoint == 'today_page' }}"><b>🔥</b>Сроки</a>
-  <a href="{{ url_for('board_page') }}" class="{{ 'cur' if request.endpoint == 'board_page' }}"><b>🗂</b>Доска</a>
-  <a href="{{ url_for('tasks_page') }}" class="{{ 'cur' if request.endpoint == 'tasks_page' }}"><b>✅</b>Задачи</a>
+{% if user and view not in ('login', 'setup') %}<nav class="mnav" id="mnav" aria-label="Быстрая навигация">
+  <a href="{{ url_for('index') }}" class="{{ 'cur' if nav_key == 'index' }}"><b>📋</b>Заказы</a>
+  <a href="{{ url_for('today_page') }}" class="{{ 'cur' if nav_key == 'today_page' }}"><b>🔥</b>Сроки</a>
+  <a href="{{ url_for('board_page') }}" class="{{ 'cur' if nav_key == 'board_page' }}"><b>🗂</b>Доска</a>
+  <a href="{{ url_for('tasks_page') }}" class="{{ 'cur' if nav_key == 'tasks_page' }}"><b>✅</b>Задачи</a>
   <button type="button" onclick="document.getElementById('burger').click()"><b>☰</b>Меню</button>
-</nav>{% endif %}
+</nav>
+<script>
+(function(){var nav=document.getElementById('mnav'),d=document.getElementById('drawer');if(!nav||!d)return;
+var def=['index','today_page','board_page','tasks_page'],slots;
+try{slots=JSON.parse(localStorage.getItem('mnav_slots')||'null')}catch(e){slots=null}
+if(!Array.isArray(slots)||!slots.length)slots=def;
+var short={index:'Заказы',today_page:'Сроки',board_page:'Доска',tasks_page:'Задачи',calendar_page:'Календарь',clients:'Клиенты',clients_regular:'Постоянные',reports_page:'Отчёты',documents_page:'Долги',portfolio_page:'Портфолио',archive_page:'Архив',settings_page:'Настройки',agent_page:'ИИ',workload_page:'Загрузка',services_page:'Услуги',templates_page:'Шаблоны',users:'Сотрудники',backups_page:'Снимки',trash_page:'Корзина',audit_page:'Журнал'};
+var html='';
+slots.slice(0,4).forEach(function(k){var a=d.querySelector('#dgroups a[data-key="'+k+'"]');if(!a)return;
+ var bd=a.querySelector('.badge'),b=bd?'<span class="mnav-b">'+bd.textContent+'</span>':'';
+ html+='<a href="'+a.getAttribute('href')+'" class="'+(a.classList.contains('cur')?'cur':'')+'"><b>'+a.dataset.icon+'</b>'+(short[k]||a.dataset.label)+b+'</a>'});
+html+='<button type="button" onclick="document.getElementById(\'burger\').click()"><b>☰</b>Меню</button>';
+nav.innerHTML=html;})();
+</script>{% endif %}
 <script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(function(){})}</script>
 </body></html>"""
