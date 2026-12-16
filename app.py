@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.26.2"
+APP_VERSION = "3.26.3"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -4551,7 +4551,7 @@ def save_photo(c, f):
 @manager_only
 def clients():
     reg, q = request.args.get("regular") == "1", request.args.get("q", "").strip().lower()
-    try: sleep_days = max(1, int((request.args.get("sleep") or "").strip() or 0))
+    try: sleep_days = max(0, int((request.args.get("sleep") or "").strip() or 0))
     except ValueError: sleep_days = 0
     clean_photos()
     raw_rows = db().execute(
