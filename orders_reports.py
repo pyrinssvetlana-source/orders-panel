@@ -73,12 +73,62 @@ def build_reports_html(db, dfrom, dto, rate, money, order_url, escape):
             "<h2>Дебиторка по срокам</h2><table><tr><th>Возраст долга</th><th>Сумма</th></tr>"
             + "".join(f"<tr><td>{k}</td><td>{money(v)}</td></tr>" for k, v in buckets)
             + "</table>"
-            "<h2>Поступления по месяцам</h2><table><tr><th>Месяц</th><th>Сумма</th></tr>")
-    body += "".join(f"<tr><td>{m['m']}</td><td>{money(m['s'])}</td></tr>" for m in months) or \
-        "<tr><td colspan='2' class='mute'>Поступлений нет</td></tr>"
+            "<h2>Поступления по месяцам</h2><table><tr><th>Месяц</th><th>Сумма</th><th>Динамика</th></tr>")
+    max_month = max((float(m["s"] or 0) for m in months), default=0)
+    body += "".join(
+        f"<tr><td>{m['m']}</td><td>{money(m['s'])}</td>"
+        f"<td style='width:45%'><div class='barrow'><i style='width:{max(2, float(m['s'] or 0) / max_month * 100) if max_month else 0:.0f}%'></i></div></td></tr>"
+        for m in months) or \
+        "<tr><td colspan='3' class='mute'>Поступлений нет</td></tr>"
     body += "</table><h2>Источники заказов за период</h2><table><tr><th>Источник</th><th>Заказов</th></tr>"
     body += "".join(f"<tr><td>{escape(s['nm'])}</td><td>{s['n']}</td></tr>" for s in sources)
-    body += ("</table><h2>Клиенты</h2><p>Повторных клиентов: <b>" + str(repeat_clients) + "</b> из " + str(clients_n) +
+    # воронка по статусам текущих заказов
+    stages = ["Новый", "В работе", "На проверке", "Выполнен"]
+    active = db.execute("SELECT status, COUNT(*) n FROM orders WHERE archived=0 GROUP BY status").fetchall()
+    sc = {r["status"]: r["n"] for r in active}
+    total_ord = sum(sc.values()) or 1
+    body += "</table><h2>Воронка заказов</h2><table><tr><th>Статус</th><th>Заказов</th><th>Доля</th></tr>"
+    for s_name in stages:
+        n = sc.get(s_name, 0)
+        pct = n * 100 / total_ord
+        body += (f"<tr><td>{s_name}</td><td>{n}</td>"
+                 f"<td style='width:50%'><div class='barrow'><i style='width:{max(2, pct) if n else 0:.0f}%'></i><b>{pct:.0f}%</b></div></td></tr>")
+    body += "</table>"
+    # сводка по сотрудникам за период
+    staff = db.execute(
+        "SELECT u.id, u.full_name, "
+        "(SELECT COUNT(*) FROM orders o WHERE o.assignee_id=u.id AND o.archived=0) orders_now, "
+        "(SELECT COUNT(*) FROM orders o WHERE o.assignee_id=u.id AND o.completed_at IS NOT NULL "
+        " AND date(o.completed_at) BETWEEN date(?) AND date(?)) done_period, "
+        "(SELECT COALESCE(SUM(o.amount),0) FROM orders o WHERE o.assignee_id=u.id AND o.completed_at IS NOT NULL "
+        " AND date(o.completed_at) BETWEEN date(?) AND date(?)) revenue_period, "
+        "(SELECT COUNT(*) FROM tasks t WHERE t.assignee_id=u.id AND t.status='Выполнена' "
+        " AND date(COALESCE(t.updated,t.created)) BETWEEN date(?) AND date(?)) tasks_done, "
+        "(SELECT COUNT(*) FROM tasks t JOIN orders o ON o.id=t.order_id WHERE t.assignee_id=u.id "
+        " AND t.status NOT IN ('Выполнена','Отменена') AND o.archived=0) tasks_open, "
+        "(SELECT COALESCE(SUM(t.timer_seconds),0) FROM tasks t WHERE t.assignee_id=u.id) sec, "
+        "(SELECT COUNT(*) FROM orders o WHERE o.assignee_id=u.id AND o.archived=0 "
+        " AND o.deadline IS NOT NULL AND o.deadline<>'' AND o.deadline<? AND o.status<>'Выполнен') overdue_now "
+        "FROM users u WHERE u.role IN ('owner','manager','executor') ORDER BY u.full_name",
+        (dfrom, dto, dfrom, dto, dfrom, dto, dto)).fetchall()
+    body += "<h2>Отчёт по сотрудникам</h2>"
+    if staff:
+        max_sec = max((float(r["sec"] or 0) for r in staff), default=0)
+        body += ("<div class='wrap'><table><tr><th>Сотрудник</th><th>Заказов в работе</th>"
+                 "<th>Выполнено за период</th><th>Сумма выполненных</th><th>Задач выполнено</th>"
+                 "<th>Открытых задач</th><th>Просрочено сейчас</th><th>Время (ч)</th><th>Нагрузка</th></tr>")
+        for r in staff:
+            sec = float(r["sec"] or 0)
+            body += (f"<tr><td>{escape(r['full_name'] or '—')}</td><td>{r['orders_now']}</td>"
+                     f"<td>{r['done_period']}</td><td>{money(r['revenue_period'])}</td>"
+                     f"<td>{r['tasks_done']}</td><td>{r['tasks_open']}</td>"
+                     f"<td style=\"color:{'var(--warn)' if r['overdue_now'] else 'inherit'}\">{r['overdue_now']}</td>"
+                     f"<td>{sec / 3600:.1f}</td>"
+                     f"<td style='width:18%'><div class='barrow'><i style='width:{max(2, sec / max_sec * 100) if max_sec else 0:.0f}%'></i></div></td></tr>")
+        body += "</table></div>"
+    else:
+        body += "<p class='mute'>Сотрудников нет.</p>"
+    body += ("<h2>Клиенты</h2><p>Повторных клиентов: <b>" + str(repeat_clients) + "</b> из " + str(clients_n) +
              f" · средний LTV: <b>{money(total_paid / clients_n if clients_n else 0)}</b></p>")
     body += "<h2>Топ клиентов по оплатам за период</h2><table><tr><th>Клиент</th><th>Оплачено</th></tr>"
     body += "".join(f"<tr><td>{escape(t['nm'])}</td><td>{money(t['s'])}</td></tr>" for t in top)

@@ -203,6 +203,7 @@ body.noscroll{overflow:hidden}
 .taskbox.collapsed{display:none}
 .moneycards{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}.moneycards>div{flex:1;min-width:90px;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px}.moneycards b{display:block;font-size:16px}
 .bulkbar2{display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:10px}.bulkbar2 select{width:auto;padding:5px 8px}.bulkbar2 button{margin:0;padding:5px 12px;font-size:13px}
+.tagchip{display:inline-block;font-size:11px;line-height:1.5;padding:1px 7px;border-radius:9px;background:var(--bg);border:1px solid var(--line);color:var(--mute);text-decoration:none;margin:2px 3px 0 0;white-space:nowrap}.tagchip:hover{color:var(--accent);border-color:var(--accent);text-decoration:none}
 #cmdk-list a{display:block;padding:9px 12px;color:var(--ink);border-radius:6px}#cmdk-list a:hover{background:var(--bg);text-decoration:none}#cmdk-list small{color:var(--mute)}
 .fsec.collapsed .sec-body,.collapsible.collapsed .sec-body{display:none}
 .collapse-btn{background:transparent;border:0;cursor:pointer;font-size:16px;line-height:1;padding:0 6px;color:var(--mute);flex:0 0 auto;min-width:18px;text-align:center}
@@ -556,6 +557,8 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
     <p class="mute">Подстановки: {sum} — сумма, {order} — номер заказа, {no} — номер счёта, {title} — название. Если пусто, клиенту показывается страница «я оплатил» без кнопки провайдера.</p>
     <label class="chk"><input type="checkbox" name="WINDOWS_NOTIFY" {{ 'checked' if st.get('WINDOWS_NOTIFY', '1') != '0' }}> Всплывающие уведомления Windows на этом компьютере</label>
     <label class="chk"><input type="checkbox" name="WEEKLY_SUMMARY" {{ 'checked' if st.get('WEEKLY_SUMMARY', '1') != '0' }}> Еженедельная сводка по понедельникам (новые заказы, оплаты, долги, сроки)</label>
+    <label class="chk"><input type="checkbox" name="DIGEST_ENABLED" {{ 'checked' if st.get('DIGEST_ENABLED') == '1' }}> Ежедневная сводка в Telegram/почту</label>
+    <label>Время ежедневной сводки (ЧЧ:ММ)</label><input name="DIGEST_TIME" value="{{ st.get('DIGEST_TIME','09:00') }}" style="max-width:120px">
     <label class="chk"><input type="checkbox" name="AUTO_NOTIFY" {{ 'checked' if st.get('AUTO_NOTIFY') == '1' }}> Письмо клиенту при смене статуса</label>
     <label>На какие статусы отправлять</label><input name="AUTO_NOTIFY_STATUSES" value="{{ st.get('AUTO_NOTIFY_STATUSES','На проверке,Выполнен') }}">
     <label class="chk"><input type="checkbox" name="AUTO_REMIND_DEBT" {{ 'checked' if st.get('AUTO_REMIND_DEBT') == '1' }}> Напоминать клиенту о долге (не чаще раза в 7 дней)</label>
@@ -595,6 +598,14 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
     <label>Условия оплаты и сроки</label><textarea name="QUOTE_TERMS" rows="3">{{ st.get('QUOTE_TERMS','') }}</textarea>
     <label>Срок сессии, часов</label><input name="SESSION_HOURS" inputmode="numeric" value="{{ st.get('SESSION_HOURS','12') }}" style="max-width:120px">
     <button>Сохранить реквизиты</button></form></div>
+<div class="box"><h2>Шаблоны договоров, актов и счетов</h2>
+  <p class="mute">Текст для печати и PDF. Подстановки: {company}, {requisites}, {client}, {client_phone}, {order}, {title}, {date}, {number}, {deadline}, {amount}, {paid}, {debt}, {items}, {terms}, {sign}. Пустое поле вернёт стандартный текст.</p>
+  <form method="post" action="{{ url_for('settings_docs') }}">
+    <label>Договор</label><textarea name="DOC_TPL_CONTRACT" rows="8">{{ st.get('DOC_TPL_CONTRACT','') }}</textarea>
+    <label>Акт выполненных работ</label><textarea name="DOC_TPL_ACT" rows="6">{{ st.get('DOC_TPL_ACT','') }}</textarea>
+    <label>Счёт на оплату</label><textarea name="DOC_TPL_INVOICE" rows="6">{{ st.get('DOC_TPL_INVOICE','') }}</textarea>
+    <button>Сохранить шаблоны</button>
+    <p class="mute">Пустые поля используют стандартный текст. Документы открываются из карточки заказа: «Договор», «Акт (текст)», «Счёт (текст)».</p></form></div>
 </div>
 {% endif %}
 
@@ -773,7 +784,8 @@ ab.onclick=async function(){var r=await window.pywebview.api.pick_folder();if(r)
 <div class="box">
   <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
     <h2 style="margin:0">Уведомления</h2>
-    <form method="post" action="{{ url_for('notifications_read_all') }}" style="margin-left:auto"><button class="ghost">Прочитать все</button></form>
+    <form method="post" action="{{ url_for('digest_send') }}" style="margin-left:auto"><button class="ghost" title="Отправить сводку в Telegram или на почту">📨 Отправить сводку</button></form>
+    <form method="post" action="{{ url_for('notifications_read_all') }}"><button class="ghost">Прочитать все</button></form>
   </div>
   <form method="get" class="filters" style="margin-bottom:10px">
     <select name="filter" aria-label="Фильтр"><option value="all" {{ 'selected' if filt=='all' }}>Все</option><option value="unread" {{ 'selected' if filt=='unread' }}>Непрочитанные</option><option value="read" {{ 'selected' if filt=='read' }}>Прочитанные</option></select>
@@ -863,7 +875,7 @@ tick();
     {% for r in rows %}<tr><td>{{ cphoto(r) }}</td>
       <td><a href="{{ url_for('client', cid=r.id) }}"><b>{{ r.name }}</b></a>{% if r.regular %} <span class="st star">★</span>{% endif %}</td>
       <td class="mute">{{ r.phone or '' }}<br>{{ r.email or '' }}{% if r.telegram %}<br>TG: {{ r.telegram }}{% endif %}{% if r.whatsapp %}<br>WA: {{ r.whatsapp }}{% endif %}</td><td>{{ r.n }}</td>
-      <td class="mute">{{ r.last_date|ru_date if r.last_date else '—' }}{% if r.idle_days is not none %} · {{ r.idle_days }} дн.{% endif %}</td></tr>{% endfor %}</table>
+      <td class="mute">{{ r.last_date|ru_date if r.last_date else '—' }}{% if r.idle_days is not none %} · {{ r.idle_days }} дн.{% endif %}{% if r.next_contact %}<br>📞 {{ r.next_contact|ru_date }}{% endif %}</td></tr>{% endfor %}</table>
     {% if pages > 1 %}<div class="pager"><a class="tab {{ 'off' if page <= 1 }}" href="{{ url_for('clients', regular=1 if reg else None, sleep=sleep or None, q=q or None, page=page - 1) if page > 1 else '#' }}">←</a><span class="mute">Страница {{ page }} из {{ pages }}</span><a class="tab {{ 'off' if page >= pages }}" href="{{ url_for('clients', regular=1 if reg else None, sleep=sleep or None, q=q or None, page=page + 1) if page < pages else '#' }}">→</a><span class="mute">по {{ per }} на странице</span></div>{% endif %}
     {% else %}{{ emptybox('Спящих клиентов нет — все недавно заказывали.' if sleep else ('Постоянных клиентов пока нет. Отметьте клиента в его карточке.' if reg else 'Клиентов пока нет.')) }}{% endif %}
   </div>
@@ -877,6 +889,7 @@ tick();
 
 {% elif view == 'client' %}
 <p><a href="{{ url_for('clients') }}">← Клиенты</a></p>
+{% if follow_due %}<div class="alert soon">📞 Пора связаться с клиентом: следующий контакт был {{ c.next_contact|ru_date }}.</div>{% endif %}
 <div class="kpi" style="margin-bottom:16px">
   <div><span>Заказов</span><b>{{ stats.count }}</b></div>
   <div><span>Сумма</span><b>{{ stats.amount|money }}</b></div>
@@ -886,6 +899,8 @@ tick();
   <div><span>Последний заказ</span><b style="font-size:13px">{{ stats.last or '—' }}</b></div>
   <div><span>LTV (оплачено)</span><b>{{ ltv|money }}</b></div>
   <div><span>Клиент</span><b style="font-size:13px">{{ 'повторный' if repeat else 'первый заказ' }}</b></div>
+  <div><span>Дней с последнего заказа</span><b>{{ stats.days }}</b></div>
+  <div><span>Следующий контакт</span><b style="font-size:13px;color:{{ 'var(--warn)' if follow_due else 'inherit' }}">{{ c.next_contact|ru_date if c.next_contact else '—' }}</b></div>
 </div>
 <div class="grid">
   <div class="box wrap"><h2>Заказы клиента</h2>
@@ -898,7 +913,11 @@ tick();
       <label>{{ 'Заменить фото' if c.photo else 'Фото клиента' }}</label><input type="file" name="photo" accept="image/*">
       <label>Имя / компания</label><input name="name" value="{{ c.name }}" required><label>Телефон</label><input name="phone" value="{{ c.phone or '' }}">
       <label>E-mail</label><input name="email" value="{{ c.email or '' }}">
-      <label>Telegram (@ник или номер)</label><input name="telegram" value="{{ c.telegram or '' }}"><label>WhatsApp (номер)</label><input name="whatsapp" value="{{ c.whatsapp or '' }}"><label>Заметки</label><textarea name="notes" rows="4">{{ c.notes or '' }}</textarea>
+      <label>Telegram (@ник или номер)</label><input name="telegram" value="{{ c.telegram or '' }}"><label>WhatsApp (номер)</label><input name="whatsapp" value="{{ c.whatsapp or '' }}">
+      <label>Адрес</label><input name="address" value="{{ c.address or '' }}">
+      <div class="row"><div><label>День рождения</label><input type="date" name="birthday" value="{{ c.birthday or '' }}"></div>
+        <div><label>Следующий контакт</label><input type="date" name="next_contact" value="{{ c.next_contact or '' }}"></div></div>
+      <label>Заметки</label><textarea name="notes" rows="4">{{ c.notes or '' }}</textarea>
       <label class="chk"><input type="checkbox" name="regular" {{ 'checked' if c.regular }}> ★ Постоянный клиент</label>
       <button>Сохранить</button><p class="mute">Добавлен {{ c.created }}</p></form>
     <div class="box" style="margin-top:16px"><h2>Личный кабинет клиента</h2>
@@ -941,6 +960,7 @@ tick();
     <form method="get" class="filters">
       {% if status %}<input type="hidden" name="status" value="{{ status }}">{% endif %}
       <input type="search" name="q" value="{{ q }}" placeholder="Поиск: №, название, описание, клиент, телефон">
+      <input name="tag" value="{{ tag }}" placeholder="Тег" aria-label="Тег" style="max-width:130px">
       {% if user.role in ('manager', 'owner') %}<select name="exec" aria-label="Исполнитель"><option value="">Все исполнители</option>
         <option value="none" {{ 'selected' if ex == 'none' }}>Без исполнителя</option>
         {% for e in execs %}<option value="{{ e.id }}" {{ 'selected' if ex == e.id|string }}>{{ e.full_name }}</option>{% endfor %}</select>
@@ -964,13 +984,13 @@ tick();
         <option value="status" {{ 'selected' if sort == 'status' }}>По статусу</option></select>
       <label class="chk grp"><input type="checkbox" name="group" value="1" {{ 'checked' if group }}> По клиенту</label>
       <button>Найти</button>
-      {% if q or ex or due or client or hasf or sort != 'new' or group %}<a href="{{ url_for('index', status=status or None) }}">Сбросить</a>{% endif %}
+      {% if q or ex or due or client or hasf or tag or sort != 'new' or group %}<a href="{{ url_for('index', status=status or None) }}">Сбросить</a>{% endif %}
     </form>
     <div class="savedf">
       {% for f in filters %}<span class="chip"><a href="{{ url_for('index') }}?{{ f.query }}" title="{{ f.query }}">{{ f.name }}</a><form method="post" action="{{ url_for('filter_delete', fid=f.id) }}"><button class="x" title="Удалить фильтр">✕</button></form></span>{% endfor %}
-      {% if q or ex or due or client or hasf or status %}<form method="post" action="{{ url_for('filter_save') }}" class="savef"><input type="hidden" name="query" value="{{ saved_query }}"><input name="name" placeholder="Название фильтра" required><button class="ghost" style="color:var(--ink)">★ Сохранить фильтр</button></form>{% endif %}
+      {% if q or ex or due or client or hasf or tag or status %}<form method="post" action="{{ url_for('filter_save') }}" class="savef"><input type="hidden" name="query" value="{{ saved_query }}"><input name="name" placeholder="Название фильтра" required><button class="ghost" style="color:var(--ink)">★ Сохранить фильтр</button></form>{% endif %}
     </div>
-    {% if q or ex or due or client or hasf %}<p class="mute">Найдено: {{ orders|length }} из {{ total }}</p>{% endif %}
+    {% if q or ex or due or client or hasf or tag %}<p class="mute">Найдено: {{ orders|length }} из {{ total }}</p>{% endif %}
     {% if orders and user.role in ('manager', 'owner') %}<form id="bulkorders" method="post" action="{{ url_for('orders_bulk') }}" class="bulkbar2">
       <b>Выбранные:</b>
       <select name="status" aria-label="Новый статус"><option value="">Статус…</option>{% for s in statuses %}<option>{{ s }}</option>{% endfor %}</select>
@@ -980,13 +1000,14 @@ tick();
       <input type="date" name="new_deadline" aria-label="Новый срок заказа">
       <button name="action" value="deadline">Указать срок</button>
       <button name="action" value="archive" class="ghost" style="color:var(--warn)" onclick="return confirm('Отправить выбранные заказы в архив?')">В архив</button>
+      <button type="button" onclick="var ids=[].map.call(document.querySelectorAll('.osel:checked'),function(c){return c.value}).join(',');if(!ids){alert('Выберите заказы');return;}window.open('/orders/print?ids='+encodeURIComponent(ids),'_blank')">🖨 Печать</button>
     </form>{% endif %}
     {% if orders %}<table><tr>{% if user.role in ('manager', 'owner') %}<th><input type="checkbox" aria-label="Выбрать все" onclick="document.querySelectorAll('.osel').forEach(function(c){c.checked=this.checked},this)"></th>{% endif %}<th>№</th><th>Заказ</th><th>Исполнитель</th><th>Срок</th><th>Статус</th><th>Файлы<br><span class="mute">мат./гот./исх.</span></th><th>Задачи</th><th>Портфолио</th></tr>
     {% set ns = namespace(prev=None) %}
     {% for o in orders %}{% set _cname = (cmap.get(o.client_id).name if cmap.get(o.client_id) else (o.client or 'Клиент не указан')) %}{% if group and _cname != ns.prev %}<tr class="client-group"><td colspan="9"><b>{{ _cname }}</b> <span class="mute">· {{ client_counts.get(_cname.lower(), 0) }} заказ(ов)</span></td></tr>{% set ns.prev = _cname %}{% endif %}{% set d = due_info(o) %}<tr data-href="{{ url_for('order', oid=o.id) }}">
       {% if user.role in ('manager', 'owner') %}<td><input type="checkbox" class="osel" form="bulkorders" name="ids" value="{{ o.id }}" aria-label="Выбрать заказ №{{ o.id }}" onclick="event.stopPropagation()"></td>{% endif %}
       <td>{{ o.id }}</td>
-      <td><div class="who">{{ avatar(cmap.get(o.client_id)) }}<div><a href="{{ url_for('order', oid=o.id) }}"><b>{{ o.title }}</b></a><br><span class="mute">{{ '★ ' if regs.get(o.client_id) }}{% if cmap.get(o.client_id) and not o.archived %}<a href="{{ url_for('client', cid=o.client_id) }}" title="Карточка клиента">{{ o.client }}</a>{% if cmap[o.client_id].phone %} · {{ cmap[o.client_id].phone }}{% endif %}{% else %}{{ o.client or 'Клиент не указан' }}{% endif %}</span></div></div></td>
+      <td><div class="who">{{ avatar(cmap.get(o.client_id)) }}<div><a href="{{ url_for('order', oid=o.id) }}"><b>{{ o.title }}</b></a>{% if o.tags %}<div>{% for t in o.tags.split(',') %}{% if t %}<a class="tagchip" href="{{ url_for('index', tag=t) }}">#{{ t }}</a>{% endif %}{% endfor %}</div>{% endif %}<br><span class="mute">{{ '★ ' if regs.get(o.client_id) }}{% if cmap.get(o.client_id) and not o.archived %}<a href="{{ url_for('client', cid=o.client_id) }}" title="Карточка клиента">{{ o.client }}</a>{% if cmap[o.client_id].phone %} · {{ cmap[o.client_id].phone }}{% endif %}{% else %}{{ o.client or 'Клиент не указан' }}{% endif %}</span></div></div></td>
       <td>{{ names.get(o.assignee_id) or '—' }}</td>
       <td>{{ o.deadline|ru_date }}{% if d %}<span class="due {{ d[0] }}">{{ d[1] }}</span>{% endif %}</td>
       <td><span class="st st-{{ o.status }}">{{ o.status }}</span>
@@ -1184,6 +1205,10 @@ tick();
 {% for o in awaiting %}<tr><td>{{ o.id }}</td><td><a href="{{ url_for('order', oid=o.id) }}#msg"><b>{{ o.title }}</b></a></td>
   <td class="mute">{{ o.client or '—' }}</td><td class="mute">{{ o.last_at[:16] }}</td><td>{{ o.n }}</td></tr>{% endfor %}</table>
 {% else %}<div class="empty">Все ответили или сообщений не было.</div>{% endif %}</div>
+<div class="box"><h2>Пора связаться с клиентами</h2>
+{% if followups %}<table><tr><th>Клиент</th><th>Телефон</th><th>Контакт</th></tr>
+{% for c in followups %}<tr><td><a href="{{ url_for('client', cid=c.id) }}"><b>{{ c.name }}</b></a></td><td class="mute">{{ c.phone or '—' }}</td><td class="mute">{{ c.next_contact|ru_date }}</td></tr>{% endfor %}</table>
+{% else %}<div class="empty">Напоминаний о контакте нет.</div>{% endif %}</div>
 {% elif view == 'board' %}
 <p class="mute" style="margin-top:0">Перетащите карточку в другой столбец — статус заказа изменится.</p>
 <div class="board">
@@ -1333,6 +1358,7 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
     <p style="margin:0"><a href="{{ url_for('index') }}">← Все заказы</a></p>
     {% if d and d[0] == 'late' %}<span class="hpill late" title="Срок заказа">⚠ {{ d[1]|capitalize }}</span>{% endif %}
     {% if not portfolio and not o.archived %}<a class="hpill soon" href="#portfolio" title="Портфолио не добавлено">📷 Портфолио не добавлено</a>{% endif %}
+    {% if o.tags %}{% for t in o.tags.split(',') %}{% if t %}<a class="tagchip" href="{{ url_for('index', tag=t) }}">#{{ t }}</a>{% endif %}{% endfor %}{% endif %}
   </div>
   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end">
   <div class="taskwrap" id="msgwrap">
@@ -1648,7 +1674,10 @@ tick();setInterval(tick,1000);})();
         <td><form method="post" action="{{ url_for('payment_delete', pid=p.id) }}"><button class="ghost">✕</button></form></td></tr>{% endfor %}</table>{% endif %}
       <p style="margin-bottom:0"><a class="tl" href="{{ url_for('quote_page', oid=o.id) }}" style="display:inline-block;margin-top:10px;padding:5px 10px;border:1px solid var(--line);border-radius:5px">🖨 {{ o.quote_kind or 'КП' }} {{ o.quote_no or '' }}</a> <span class="st">{{ o.quote_status or 'Черновик' }}</span>
         <a class="tl" href="{{ url_for('quote_doc', oid=o.id) }}" style="margin-left:6px">Документ</a> · <a href="{{ url_for('quote_pdf', oid=o.id) }}">PDF</a>
-        · <a href="{{ url_for('act_pdf', oid=o.id) }}">Акт</a></p>
+        · <a href="{{ url_for('act_pdf', oid=o.id) }}">Акт PDF</a>
+        · <a href="{{ url_for('doc_tpl_page', oid=o.id, kind='contract') }}">Договор</a>
+        · <a href="{{ url_for('doc_tpl_page', oid=o.id, kind='act') }}">Акт (текст)</a>
+        · <a href="{{ url_for('doc_tpl_page', oid=o.id, kind='invoice') }}">Счёт (текст)</a></p>
       {% if pay_url %}<p class="mute" style="margin:4px 0 0">Ссылка на оплату: <input readonly value="{{ pay_url }}" onclick="this.select()" style="font-size:12px"></p>
       <p style="margin:8px 0 0"><img src="{{ url_for('pay_qr', token=pay_token) }}" alt="QR-код для оплаты" width="140" height="140" style="border:1px solid var(--line);border-radius:8px;background:#fff;padding:4px"></p>
       {% else %}<p class="mute" style="margin:4px 0 0"><a href="{{ url_for('pay_page', token=pay_token) }}" target="_blank">Страница оплаты для клиента</a> · шаблон ссылки задаётся в Настройках</p>{% endif %}
@@ -1674,6 +1703,7 @@ tick();setInterval(tick,1000);})();
       <label>Исполнитель</label><select name="assignee"><option value="">Не назначен</option>{% for e in execs %}<option value="{{ e.id }}" {{ 'selected' if e.id == o.assignee_id }}>{{ e.full_name }}</option>{% endfor %}</select>
       <label>Источник</label><select name="source"><option value="">Не указан</option>{% for s in ORDER_SOURCES %}<option {{ 'selected' if o.source == s }}>{{ s }}</option>{% endfor %}</select>
       <label>Срок сдачи</label><input type="date" name="deadline" value="{{ o.deadline or '' }}">
+      <label>Теги (через запятую)</label><input name="tags" value="{{ o.tags or '' }}" placeholder="срочно, визитки, повторный">
       <label>Статус</label><select name="status">{% for s in statuses %}<option {{ 'selected' if s == o.status }}>{{ s }}</option>{% endfor %}</select>
       <label>Описание и требования</label><textarea name="description" rows="6">{{ o.description or '' }}</textarea>
       <label>Повтор каждые, дней (0 — не повторять; копия создаётся после сдачи)</label><input name="repeat_days" inputmode="numeric" value="{{ o.repeat_days or 0 }}" style="max-width:120px">
@@ -1721,6 +1751,24 @@ tick();setInterval(tick,1000);})();
       {% else %}<p class="mute">Заказ принят менеджером.</p>{% endif %}
     </div>
     {% endif %}
+    <div class="box" id="sec-checklist"><h2>✅ Чек-лист готовности</h2>
+      {% if checklist %}
+      {% set cd = checklist|selectattr('done')|list|length %}
+      <p class="mute">Готово: <b>{{ cd }} из {{ checklist|length }}</b>{% if cd == checklist|length %} — заказ готов к сдаче{% endif %}</p>
+      <div style="height:8px;background:var(--line);border-radius:99px;overflow:hidden;margin:6px 0 10px"><i style="display:block;height:100%;width:{{ (cd * 100 / checklist|length)|round|int }}%;background:var(--accent)"></i></div>
+      <table><tr><th style="width:44px"></th><th>Пункт</th><th>Отмечено</th>{% if mgr and not o.archived %}<th></th>{% endif %}</tr>
+      {% for c in checklist %}<tr>
+        <td>{% if user.role in ('manager', 'owner') or (user.role == 'executor' and o.assignee_id == user.id) %}<form method="post" action="{{ url_for('checklist_toggle', iid=c.id) }}" style="margin:0"><button class="ghost" title="{{ 'Снять отметку' if c.done else 'Отметить' }}" style="padding:2px 8px;margin:0">{{ '✅' if c.done else '⬜' }}</button></form>{% else %}{{ '✅' if c.done else '⬜' }}{% endif %}</td>
+        <td{% if c.done %} style="text-decoration:line-through;opacity:.65"{% endif %}>{{ c.title }}</td>
+        <td class="mute">{{ (c.done_at or '')[:16] }}</td>
+        {% if mgr and not o.archived %}<td><form method="post" action="{{ url_for('checklist_delete', iid=c.id) }}" style="margin:0"><button class="ghost" title="Удалить пункт">✕</button></form></td>{% endif %}
+      </tr>{% endfor %}</table>
+      {% if mgr and not o.archived %}<form method="post" action="{{ url_for('checklist_add', oid=o.id) }}" class="row" style="margin-top:8px"><input name="title" placeholder="Свой пункт чек-листа" required><button style="margin:0;flex:none">+</button></form>{% endif %}
+      {% elif mgr and not o.archived %}
+      <p class="mute">Стандартные пункты: ТЗ, материалы, проверка, согласование, оплата, передача файлов.</p>
+      <form method="post" action="{{ url_for('checklist_init', oid=o.id) }}"><button>Добавить чек-лист готовности</button></form>
+      {% else %}<p class="mute">Чек-лист не заполнен.</p>{% endif %}
+    </div>
     <div class="box" style="margin-top:16px"><h2>История изменений</h2>
       {% if mgr %}<p style="margin:0 0 8px"><a href="{{ url_for('audit_page', entity='order', eid=o.id) }}">Весь журнал по заказу →</a></p>{% endif %}
       {% if audit_rows %}<div class="wrap"><table><tr><th>Когда</th><th>Кто</th><th>Действие</th><th>Было → стало</th><th>Примечание</th></tr>

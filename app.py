@@ -31,6 +31,7 @@ from orders_format import human, fmt_time, fmt_date, parse_money
 import orders_backup
 import orders_archive
 import orders_reports
+import orders_features
 from orders_templates import PAGE, TEMPLATES_HTML, AUDIT_HTML, BACKUPS_HTML, SIMPLE_CSS
 from orders_archive import (archive_settings, log_archive, move_dir, archive_order, restore_order,
                             archive_candidates, run_auto_archive, archive_banner, archive_note)
@@ -133,9 +134,9 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.24.5"
+APP_VERSION = "3.25.0"
 APP_STARTED = datetime.now()
-SCHEMA_VERSION = 8                                     # версия схемы БД (см. MIGRATIONS)
+SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
     2: "3.10: документы, деньги, безопасность",
@@ -145,6 +146,7 @@ MIGRATIONS = {
     6: "3.17.2: журнал действий владельца",
     7: "3.17.3: режим только чтения, архив диагностики",
     8: "3.23: шаблоны заказов с задачами и позициями, аудит изменений",
+    9: "3.25: чек-лист готовности, теги, версии КП, CRM-карточка, сводка, шаблоны документов",
 }
 SOON_ARCHIVE_DAYS = 7                                # за сколько дней показывать «Скоро в архив»
 
@@ -945,6 +947,16 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, token TEXT UNIQUE,
             amount REAL, created TEXT, reported TEXT, note TEXT, who TEXT);
         CREATE INDEX IF NOT EXISTS idx_pay_links_order ON pay_links(order_id);
+        CREATE TABLE IF NOT EXISTS order_checklist(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL,
+            title TEXT NOT NULL, done INTEGER DEFAULT 0, sort INTEGER DEFAULT 0,
+            created TEXT, done_at TEXT);
+        CREATE INDEX IF NOT EXISTS idx_checklist_order ON order_checklist(order_id);
+        CREATE TABLE IF NOT EXISTS quote_revisions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL,
+            at TEXT, who TEXT, kind TEXT, discount REAL DEFAULT 0,
+            items_json TEXT, base REAL DEFAULT 0, total REAL DEFAULT 0, note TEXT);
+        CREATE INDEX IF NOT EXISTS idx_qrev_order ON quote_revisions(order_id);
         """)
         try:
             c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS orders_fts USING fts5(title, body, tokenize='unicode61')")
@@ -953,13 +965,15 @@ def init_db():
         cols = [r[1] for r in c.execute("PRAGMA table_info(orders)")]
         if "assignee_id" not in cols:                      # обновление со старой версии
             c.execute("ALTER TABLE orders ADD COLUMN assignee_id INTEGER")
-        for col in ("telegram", "whatsapp"):               # новые контакты клиента
+        for col in ("telegram", "whatsapp", "address", "birthday", "next_contact"):   # контакты и CRM
             if col not in [r[1] for r in c.execute("PRAGMA table_info(clients)")]:
                 c.execute(f"ALTER TABLE clients ADD COLUMN {col} TEXT")
         if "client_id" not in cols:
             c.execute("ALTER TABLE orders ADD COLUMN client_id INTEGER")
         if "share_token" not in cols:
             c.execute("ALTER TABLE orders ADD COLUMN share_token TEXT")
+        if "tags" not in cols:
+            c.execute("ALTER TABLE orders ADD COLUMN tags TEXT DEFAULT ''")
         fcols = [r[1] for r in c.execute("PRAGMA table_info(files)")]
         if "approval" not in fcols:
             c.execute("ALTER TABLE files ADD COLUMN approval TEXT DEFAULT 'pending'")
@@ -3891,7 +3905,9 @@ def storage_source():
 def settings_docs():
     st = load_settings()
     for k in ("COMPANY_NAME", "COMPANY_INN", "COMPANY_ADDRESS", "COMPANY_PHONE", "COMPANY_EMAIL",
-              "COMPANY_BANK", "COMPANY_SIGN", "QUOTE_TERMS", "SESSION_HOURS"):
+              "COMPANY_BANK", "COMPANY_SIGN", "QUOTE_TERMS", "SESSION_HOURS",
+              "DOC_TPL_CONTRACT", "DOC_TPL_ACT", "DOC_TPL_INVOICE"):
+        if k not in request.form: continue
         v = (request.form.get(k) or "").strip()
         if v: st[k] = v
         else: st.pop(k, None)
@@ -4320,7 +4336,7 @@ def settings_notify():
     for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_FROM", "SMTP_TO", "BACKUP_CLOUD_DIR", "HOURLY_RATE",
               "COMPANY_NAME", "COMPANY_INN", "COMPANY_ADDRESS", "COMPANY_PHONE", "COMPANY_EMAIL", "COMPANY_BANK", "COMPANY_SIGN", "QUOTE_TERMS", "SESSION_HOURS",
               "PAY_LINK_TEMPLATE", "AUTO_NOTIFY_STATUSES", "IMAP_HOST", "IMAP_PORT", "IMAP_USER",
-              "IMAP_FOLDER", "IMAP_INTERVAL", "REPLY_REMIND_DAYS"):
+              "IMAP_FOLDER", "IMAP_INTERVAL", "REPLY_REMIND_DAYS", "DIGEST_TIME"):
         v = (request.form.get(k) or "").strip()
         if v: st[k] = v
         else: st.pop(k, None)
@@ -4328,6 +4344,7 @@ def settings_notify():
     st["AUTO_REMIND_DEBT"] = "1" if request.form.get("AUTO_REMIND_DEBT") else "0"
     st["WINDOWS_NOTIFY"] = "1" if request.form.get("WINDOWS_NOTIFY") else "0"
     st["WEEKLY_SUMMARY"] = "1" if request.form.get("WEEKLY_SUMMARY") else "0"
+    st["DIGEST_ENABLED"] = "1" if request.form.get("DIGEST_ENABLED") else "0"
     st.setdefault("AUTO_NOTIFY_STATUSES", "На проверке,Выполнен")
     st["IMAP_SSL"] = "1" if request.form.get("IMAP_SSL") else "0"
     pw = (request.form.get("SMTP_PASS") or "").strip()
@@ -4400,9 +4417,10 @@ def get_client(cid):
 def all_clients():
     return sorted(db().execute("SELECT * FROM clients").fetchall(), key=lambda r: r["name"].lower())
 
-def create_client(name, phone="", email="", notes="", regular=0, telegram="", whatsapp=""):
-    cur = db().execute("INSERT INTO clients(name,phone,email,notes,regular,telegram,whatsapp,created) VALUES(?,?,?,?,?,?,?,?)",
-                       (name, phone, email, notes, regular, telegram, whatsapp, now()))
+def create_client(name, phone="", email="", notes="", regular=0, telegram="", whatsapp="",
+                  address="", birthday="", next_contact=""):
+    cur = db().execute("INSERT INTO clients(name,phone,email,notes,regular,telegram,whatsapp,address,birthday,next_contact,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       (name, phone, email, notes, regular, telegram, whatsapp, address, birthday, next_contact, now()))
     db().commit(); return get_client(cur.lastrowid)
 
 def client_dir(c):
@@ -4515,7 +4533,9 @@ def client_add():
         return redirect(url_for("clients", dupe=dupe["id"], name=name, phone=f.get("phone", "")))
     c = create_client(name, f.get("phone", "").strip(), f.get("email", "").strip(),
                       f.get("notes", "").strip(), 1 if f.get("regular") else 0,
-                      f.get("telegram", "").strip(), f.get("whatsapp", "").strip())
+                      f.get("telegram", "").strip(), f.get("whatsapp", "").strip(),
+                      f.get("address", "").strip(), _clean_date(f.get("birthday", "")),
+                      _clean_date(f.get("next_contact", "")))
     save_photo(c, request.files.get("photo")); flash(f"Клиент «{name}» добавлен")
     return redirect(url_for("client", cid=c["id"]))
 
@@ -4563,6 +4583,7 @@ def client(cid):
     merge_targets = [x for x in all_clients() if x["id"] != cid]
     return render("client", c=c, orders=orders, portal_url=portal_url, stats=stats,
                   timeline=events[:60], ltv=paid, repeat=len(orders) >= 2, merge_targets=merge_targets,
+                  follow_due=bool((c["next_contact"] or "").strip() and c["next_contact"] <= date.today().isoformat()),
                   rec_from=date.today().replace(month=1, day=1).isoformat())
 
 @app.route("/client/<int:cid>/edit", methods=["POST"])
@@ -4571,9 +4592,10 @@ def client_edit(cid):
     c = get_client(cid); f = request.form; name = f.get("name", "").strip() or c["name"]
     dupe = find_client_dupe(f.get("phone", ""), f.get("email", ""), exclude=cid)
     if dupe: flash(f"Внимание: телефон или e-mail совпадает с клиентом «{dupe['name']}» (№{dupe['id']})")
-    db().execute("UPDATE clients SET name=?,phone=?,email=?,notes=?,regular=?,telegram=?,whatsapp=? WHERE id=?",
+    db().execute("UPDATE clients SET name=?,phone=?,email=?,notes=?,regular=?,telegram=?,whatsapp=?,address=?,birthday=?,next_contact=? WHERE id=?",
         (name, f.get("phone", "").strip(), f.get("email", "").strip(), f.get("notes", "").strip(),
-         1 if f.get("regular") else 0, f.get("telegram", "").strip(), f.get("whatsapp", "").strip(), cid))
+         1 if f.get("regular") else 0, f.get("telegram", "").strip(), f.get("whatsapp", "").strip(),
+         f.get("address", "").strip(), _clean_date(f.get("birthday", "")), _clean_date(f.get("next_contact", "")), cid))
     db().execute("UPDATE orders SET client=? WHERE client_id=?", (name, cid)); db().commit()
     if f.get("remove_photo") and c["photo"]:
         (client_dir(c) / c["photo"]).unlink(missing_ok=True)
@@ -4713,6 +4735,7 @@ def index():
         if sort not in ("new", "old", "deadline", "status"): sort = "new"
         group = bool(saved_view.get("group"))
     client = request.args.get("client", "")
+    tag = (request.args.get("tag") or "").strip().lower()[:orders_features.TAG_MAX_LEN]
     hasf = request.args.get("has", "")
     dpre = (request.args.get("d") or "").strip()        # дата из календаря для нового заказа
     try: dpre = date.fromisoformat(dpre).isoformat()
@@ -4751,6 +4774,7 @@ def index():
         if ex == "none" and o["assignee_id"]: return False
         if ex not in ("", "none") and str(o["assignee_id"] or "") != ex: return False
         if not due_match(o): return False
+        if tag and tag not in orders_features.tag_list(o["tags"]): return False
         if q:
             c = cmap.get(o["client_id"])
             hay = " ".join(str(v or "") for v in (o["id"], o["title"], o["description"],
@@ -4775,7 +4799,7 @@ def index():
     def _client_name(o):
         c = cmap.get(o["client_id"])
         return ((c["name"] if c else (o["client"] or "")) or "").lower()
-    simple = not (q or due or hasf or group)
+    simple = not (q or due or hasf or group or tag)
     if simple:
         # Частый случай: сортировка и страница целиком в SQL
         order_sql = {
@@ -4821,7 +4845,7 @@ def index():
     return render("index", remote_upd=remote_upd, orders=orders, counts=counts, total=total, alerts=alerts, nfiles=nfiles, draft=draft,
                   late_n=sum(1 for _, d in alerts if d[0] == "late"), names=names, statuses=STATUSES,
                   my_statuses=STATUSES if is_mgr() else (EXECUTOR_STATUSES if g.user["role"] == "executor" else []),
-                  status=status, q=q, ex=ex, due=due, sort=sort, group=group, client=client, hasf=hasf, client_counts=client_counts, execs=executors() if is_mgr() else [],
+                  status=status, q=q, ex=ex, due=due, sort=sort, group=group, client=client, tag=tag, hasf=hasf, client_counts=client_counts, execs=executors() if is_mgr() else [],
                   regs={r["id"]: r["regular"] for r in db().execute("SELECT id, regular FROM clients")},
                   cmap=cmap, cls=all_clients() if is_mgr() else [],
                   last_orders=({r['client_id']: r for r in db().execute("SELECT o.* FROM orders o JOIN (SELECT client_id, MAX(id) AS mid FROM orders WHERE client_id IS NOT NULL GROUP BY client_id) t ON t.mid=o.id")} if is_mgr() else {}),
@@ -4865,6 +4889,7 @@ def new():
     except OSError as e:
         flash(f"Не удалось создать папку заказа: {e}"); return redirect(url_for("order", oid=oid))
     o = get_order(oid)
+    checklist_add_defaults(oid)
     save_uploads(o, "material", request.files.getlist("files"))
     search_index_order(o)
     flash(f"Заказ №{oid} создан, папка: {folder}")
@@ -4908,7 +4933,7 @@ def order(oid):
     pt = ensure_pay_token(o)
     pt_row = db().execute("SELECT pay_token_at FROM orders WHERE id=?", (oid,)).fetchone()
     pay_until = pay_token_until(pt_row if pt_row else {})
-    return render("order", o=o, statuses=STATUSES, execs=executors(), users=all_users(), cls=all_clients(), base=order_base(o), targets=[(k, KIND_LABELS[k]) for k in KINDS if can_upload_kind(o, k)],
+    return render("order", o=o, statuses=STATUSES, execs=executors(), users=all_users(), cls=all_clients(), base=order_base(o), checklist=checklist_rows(oid), targets=[(k, KIND_LABELS[k]) for k in KINDS if can_upload_kind(o, k)],
                   target_kinds=[k for k in KINDS if can_upload_kind(o, k)], local=is_local(), arch_note=archive_note(o) if is_mgr() and not o["archived"] else "",
                   cl=get_client(o["client_id"]) if o["client_id"] else None, assignee=ex["full_name"] if ex else None,
                   materials=[x for x in files if x["kind"] == "material"],
@@ -4940,10 +4965,11 @@ def edit(oid):
     try: repeat_days = max(0, int(f.get("repeat_days") or 0))
     except ValueError: repeat_days = 0
     new_status = f.get("status", "Новый")
-    db().execute("UPDATE orders SET title=?,client=?,client_id=?,description=?,deadline=?,status=?,assignee_id=?,source=?,repeat_days=?,completed_at=CASE WHEN ?='Выполнен' THEN COALESCE(completed_at,?) ELSE NULL END WHERE id=?",
+    new_tags = parse_tags(f.get("tags")) if "tags" in f else (o["tags"] or "")
+    db().execute("UPDATE orders SET title=?,client=?,client_id=?,description=?,deadline=?,status=?,assignee_id=?,source=?,repeat_days=?,tags=?,completed_at=CASE WHEN ?='Выполнен' THEN COALESCE(completed_at,?) ELSE NULL END WHERE id=?",
         (f["title"].strip() or "Без названия", cname, cid, f.get("description", ""),
          f.get("deadline", ""), new_status, aid,
-         (f.get("source") or "").strip() if f.get("source") in ORDER_SOURCES else "", repeat_days,
+         (f.get("source") or "").strip() if f.get("source") in ORDER_SOURCES else "", repeat_days, new_tags,
          new_status, iso_now(), oid))
     touch(oid)
     new_o = get_order(oid)
@@ -4964,6 +4990,8 @@ def edit(oid):
         audit("edit", "order", oid, old_cl, new_cl, note="клиент")
     if (new_o["description"] or "") != (o["description"] or ""):
         audit("edit", "order", oid, (o["description"] or "")[:200], (new_o["description"] or "")[:200], note="описание")
+    if new_tags != (o["tags"] or ""):
+        audit("edit", "order", oid, o["tags"] or "—", new_tags or "—", note="теги")
     if new_status != o["status"]:
         audit("status", "order", oid, o["status"], new_status)
         auto_notify_order(new_o, o["status"], new_status)
@@ -4981,6 +5009,10 @@ def set_status(oid):
     db().execute("UPDATE orders SET status=?,updated_at=?,completed_at=CASE WHEN ?='Выполнен' THEN ? ELSE NULL END WHERE id=?",
                  (s, iso_now(), s, iso_now(), oid)); db().commit()
     audit("status", "order", oid, o["status"], s)
+    if s == "Выполнен":
+        _done, _total = checklist_progress(checklist_rows(oid))
+        if _total and _done < _total:
+            flash(f"Внимание: отмечено {_done} из {_total} пунктов чек-листа готовности")
     auto_notify_order(get_order(oid), o["status"], s)
     return redirect(dest)
 
@@ -5655,6 +5687,12 @@ def reminder_loop():
                     if kv_get(wk, "") != "1":
                         push(weekly_summary_text())
                         kv_set(wk, "1")
+                if str(cfg("DIGEST_ENABLED", "0")).strip() == "1":
+                    dtm = (cfg("DIGEST_TIME", "09:00") or "09:00").strip()
+                    dk = "digest_sent:" + date.today().isoformat()
+                    if datetime.now().strftime("%H:%M") >= dtm and kv_get(dk, "") != "1":
+                        _ok, _errs = send_digest()
+                        if _ok: kv_set(dk, "1")
                 key = "reminded:" + date.today().isoformat()
                 if kv_get(key, "") != "1":
                     lines = []
@@ -5838,6 +5876,22 @@ def quote_page(oid):
              f"<button>Записать сумму {money(total)} в заказ</button></form>"
              f"<a class='tab' href='{url_for('order', oid=oid)}#msg'>Отправить клиенту</a>"
              "</div></div>")
+    revs = db().execute("SELECT * FROM quote_revisions WHERE order_id=? ORDER BY id DESC LIMIT 50", (oid,)).fetchall()
+    body += ("<div class='grid one'><div class='box' id='revisions'><h2>Версии КП</h2>"
+             "<p class='mute'>Сохраните снимок перед изменениями — потом можно сравнить позиции и сумму.</p>"
+             f"<form method='post' action='{url_for('quote_revision_save', oid=oid)}' class='row'>"
+             "<input name='note' placeholder='Комментарий к версии (необязательно)'><button style='flex:none'>Сохранить версию</button></form>")
+    if revs:
+        body += "<div class='wrap'><table><tr><th>№</th><th>Когда</th><th>Кто</th><th>Тип</th><th>Итого</th><th>Примечание</th><th></th></tr>"
+        for r in revs:
+            body += (f"<tr><td>{r['id']}</td><td class='mute'>{_html.escape((r['at'] or '')[:16])}</td>"
+                     f"<td class='mute'>{_html.escape(r['who'] or '')}</td><td>{_html.escape(r['kind'] or 'КП')}</td>"
+                     f"<td>{money(r['total'] or 0)}</td><td class='mute'>{_html.escape(r['note'] or '')}</td>"
+                     f"<td><a href='{url_for('quote_revision_view', oid=oid, rid=r['id'])}'>Сравнить с текущим</a></td></tr>")
+        body += "</table></div>"
+    else:
+        body += "<p class='empty'>Сохранённых версий пока нет.</p>"
+    body += "</div></div>"
     return render("quote", oid=oid, quote_html=body)
 
 @app.route("/order/<int:oid>/quote/add", methods=["POST"])
@@ -5959,6 +6013,284 @@ def _cal_scope(mgr, ex):
                          "WHERE " + " AND ".join(twhere), targs).fetchall()
     return rows, [t for t in tasks if not t["order_archived"]]
 
+# ---------- 3.25: чек-лист, теги, версии КП, сводка, массовая печать, шаблоны документов ----------
+def _clean_date(v):
+    v = (v or "").strip()[:10]
+    if not v: return ""
+    try: return date.fromisoformat(v).isoformat()
+    except ValueError: return ""
+
+def checklist_rows(oid):
+    return db().execute("SELECT * FROM order_checklist WHERE order_id=? ORDER BY sort, id", (oid,)).fetchall()
+
+def checklist_add_defaults(oid):
+    """Добавляет стандартные пункты чек-листа, если их ещё нет. Возвращает число добавленных."""
+    have = {r["title"] for r in checklist_rows(oid)}
+    n = 0
+    for i, title in enumerate(orders_features.CHECKLIST_DEFAULT):
+        if title in have: continue
+        db().execute("INSERT INTO order_checklist(order_id,title,sort,created) VALUES(?,?,?,?)",
+                     (oid, title, i, iso_now()))
+        n += 1
+    if n: db().commit()
+    return n
+
+def checklist_progress(rows):
+    return sum(1 for r in rows if r["done"]), len(rows)
+
+def parse_tags(raw):
+    return orders_features.parse_tags(raw)
+
+def followup_clients():
+    """Клиенты, с которыми пора связаться: дата следующего контакта наступила."""
+    return db().execute("SELECT * FROM clients WHERE next_contact IS NOT NULL AND next_contact<>'' "
+                        "AND next_contact<=? ORDER BY next_contact", (date.today().isoformat(),)).fetchall()
+
+def quote_snapshot(oid, note=""):
+    """Сохраняет снимок текущих позиций и суммы КП."""
+    o = get_order(oid)
+    items, base, total, disc = quote_totals(o)
+    data = [{"name": i["name"], "qty": float(i["qty"] or 0), "price": float(i["price"] or 0)} for i in items]
+    cur = db().execute(
+        "INSERT INTO quote_revisions(order_id,at,who,kind,discount,items_json,base,total,note) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (oid, iso_now(), actor(), o["quote_kind"] or "КП", disc,
+         json.dumps(data, ensure_ascii=False), base, total, note))
+    db().commit()
+    return cur.lastrowid
+
+def digest_text():
+    """Текст ежедневной сводки: сроки, задачи, долг, контакты с клиентами."""
+    today = date.today()
+    lines = [f"📋 Сводка панели заказов на {today.strftime('%d.%m.%Y')}"]
+    late, soon = [], []
+    for o in db().execute("SELECT * FROM orders WHERE archived=0 AND status<>'Выполнен'").fetchall():
+        if not o["deadline"]: continue
+        try: d = (date.fromisoformat(o["deadline"]) - today).days
+        except ValueError: continue
+        if d < 0: late.append((o, d))
+        elif d <= SOON_DAYS: soon.append((o, d))
+    if late:
+        lines.append(f"⏰ Просрочено заказов: {len(late)}")
+        for o, _d in sorted(late, key=lambda x: x[1])[:10]:
+            lines.append(f"• №{o['id']} «{o['title']}» — срок {fmt_date(o['deadline'])}")
+    else:
+        lines.append("✅ Просроченных заказов нет")
+    if soon:
+        lines.append(f"📅 Срок скоро: {len(soon)}")
+        for o, d in sorted(soon, key=lambda x: x[1])[:10]:
+            lines.append(f"• №{o['id']} «{o['title']}» — через {d} дн.")
+    tlate = db().execute(
+        "SELECT t.title, t.due, t.order_id FROM tasks t JOIN orders o ON o.id=t.order_id "
+        "WHERE t.status NOT IN ('Выполнена','Отменена') AND o.archived=0 "
+        "AND t.due IS NOT NULL AND t.due<>'' AND t.due<?", (today.isoformat(),)).fetchall()
+    if tlate:
+        lines.append(f"☑ Просрочено задач: {len(tlate)}")
+        for t in tlate[:10]:
+            lines.append(f"• «{t['title']}» (заказ №{t['order_id']}) — {fmt_date(t['due'])}")
+    debt_rows = db().execute(
+        "SELECT o.amount, COALESCE(SUM(p.amount),0) paid FROM orders o "
+        "LEFT JOIN payments p ON p.order_id=o.id WHERE o.archived=0 GROUP BY o.id").fetchall()
+    debt = sum(max(0.0, float(r["amount"] or 0) - float(r["paid"] or 0)) for r in debt_rows)
+    if debt > 0: lines.append(f"💰 Общий долг: {money(debt)}")
+    fu = followup_clients()
+    if fu:
+        lines.append(f"📞 Пора связаться с клиентами: {len(fu)}")
+        for c in fu[:10]:
+            lines.append(f"• {c['name']} — {fmt_date(c['next_contact'])}")
+    return "\n".join(lines)
+
+def send_digest():
+    return notify_external(digest_text())
+
+def _can_touch_order(o):
+    u = getattr(g, "user", None)
+    if not u: return False
+    if u["role"] in ("manager", "owner"): return True
+    return u["role"] == "executor" and o["assignee_id"] == u["id"]
+
+@app.route("/order/<int:oid>/checklist/init", methods=["POST"])
+@manager_only
+def checklist_init(oid):
+    get_order(oid)
+    n = checklist_add_defaults(oid)
+    flash("Чек-лист готовности добавлен" if n else "Стандартные пункты уже есть")
+    return redirect(url_for("order", oid=oid) + "#sec-checklist")
+
+@app.route("/order/<int:oid>/checklist/add", methods=["POST"])
+@manager_only
+def checklist_add(oid):
+    get_order(oid)
+    title = (request.form.get("title") or "").strip()[:200]
+    if not title:
+        flash("Укажите пункт чек-листа"); return redirect(url_for("order", oid=oid) + "#sec-checklist")
+    nsort = db().execute("SELECT COALESCE(MAX(sort),0)+1 FROM order_checklist WHERE order_id=?", (oid,)).fetchone()[0]
+    db().execute("INSERT INTO order_checklist(order_id,title,sort,created) VALUES(?,?,?,?)",
+                 (oid, title, nsort, iso_now())); db().commit()
+    return redirect(url_for("order", oid=oid) + "#sec-checklist")
+
+@app.route("/check/<int:iid>/toggle", methods=["POST"])
+def checklist_toggle(iid):
+    r = db().execute("SELECT * FROM order_checklist WHERE id=?", (iid,)).fetchone() or abort(404)
+    o = get_order(r["order_id"])
+    if not _can_touch_order(o): abort(403)
+    done = 0 if r["done"] else 1
+    db().execute("UPDATE order_checklist SET done=?, done_at=? WHERE id=?",
+                 (done, iso_now() if done else None, iid)); db().commit()
+    if done: audit("checklist", "order", o["id"], note=f"Готово: {r['title']}")
+    return redirect(url_for("order", oid=o["id"]) + "#sec-checklist")
+
+@app.route("/check/<int:iid>/delete", methods=["POST"])
+@manager_only
+def checklist_delete(iid):
+    r = db().execute("SELECT * FROM order_checklist WHERE id=?", (iid,)).fetchone() or abort(404)
+    db().execute("DELETE FROM order_checklist WHERE id=?", (iid,)); db().commit()
+    return redirect(url_for("order", oid=r["order_id"]) + "#sec-checklist")
+
+@app.route("/order/<int:oid>/quote/revision", methods=["POST"])
+@manager_only
+def quote_revision_save(oid):
+    get_order(oid)
+    note = (request.form.get("note") or "").strip()[:200]
+    quote_snapshot(oid, note or "Сохранено вручную")
+    flash("Версия КП сохранена")
+    return redirect(url_for("quote_page", oid=oid) + "#revisions")
+
+@app.route("/order/<int:oid>/quote/revision/<int:rid>")
+@manager_only
+def quote_revision_view(oid, rid):
+    o = get_order(oid)
+    rev = db().execute("SELECT * FROM quote_revisions WHERE id=? AND order_id=?", (rid, oid)).fetchone() or abort(404)
+    try: old_items = json.loads(rev["items_json"] or "[]")
+    except ValueError: old_items = []
+    items, base, total, disc = quote_totals(o)
+    cur_items = [{"name": i["name"], "qty": float(i["qty"] or 0), "price": float(i["price"] or 0)} for i in items]
+    cmp_rows = orders_features.quote_compare(old_items, cur_items)
+    e = _html.escape
+    old_base, old_total = float(rev["base"] or 0), float(rev["total"] or 0)
+    body = (f"<div class='tabs'><a class='tab' href='{url_for('quote_page', oid=oid)}'>← К текущему КП</a></div>"
+            f"<div class='box'><h2>Версия №{rev['id']} от {e((rev['at'] or '')[:16])}</h2>"
+            f"<p class='mute'>{e(rev['note'] or '')} · {e(rev['kind'] or 'КП')} · скидка {float(rev['discount'] or 0):g}%</p>"
+            f"<div class='kpi'><div><span>Сумма тогда</span><b>{money(old_base)}</b></div>"
+            f"<div><span>Итого тогда</span><b>{money(old_total)}</b></div>"
+            f"<div><span>Сумма сейчас</span><b>{money(base)}</b></div>"
+            f"<div><span>Итого сейчас</span><b>{money(total)}</b></div>"
+            f"<div><span>Разница</span><b style='color:{'var(--accent)' if total - old_total >= 0 else 'var(--warn)'}'>{money(total - old_total)}</b></div></div>")
+    labels = {"added": "добавлено", "removed": "удалено", "changed": "изменено", "same": "без изменений"}
+    if cmp_rows:
+        body += "<div class='wrap'><table><tr><th>Позиция</th><th>Статус</th><th>Было (кол-во × цена)</th><th>Стало (кол-во × цена)</th></tr>"
+        for r in cmp_rows:
+            old_s = "—" if r["old_qty"] is None else f"{r['old_qty']:g} × {money(r['old_price'])}"
+            new_s = "—" if r["new_qty"] is None else f"{r['new_qty']:g} × {money(r['new_price'])}"
+            body += (f"<tr><td>{e(r['name'])}</td><td>{labels.get(r['status'], r['status'])}</td>"
+                     f"<td>{old_s}</td><td>{new_s}</td></tr>")
+        body += "</table></div>"
+    else:
+        body += "<p class='empty'>Позиций нет ни в версии, ни сейчас.</p>"
+    body += "</div>"
+    return render("quote", oid=oid, quote_html=body)
+
+@app.route("/notifications/digest/send", methods=["POST"])
+@manager_only
+def digest_send():
+    ok, errors = send_digest()
+    if ok: flash("Сводка отправлена" + (f". Ошибки других каналов: {'; '.join(errors)}" if errors else ""))
+    elif errors: flash("Сводка не отправлена: " + "; ".join(errors))
+    else: flash("Каналы не настроены: заполните Telegram или почту в настройках")
+    return redirect(request.referrer or url_for("notifications_page"))
+
+@app.route("/orders/print")
+@manager_only
+def orders_print():
+    ids = [int(x) for x in (request.args.get("ids") or "").split(",") if x.strip().isdigit()][:100]
+    if not ids:
+        flash("Не выбрано ни одного заказа"); return redirect(url_for("index"))
+    marks = ",".join("?" for _ in ids)
+    rows = db().execute(
+        f"SELECT o.*, c.name cname, c.phone cphone, c.email cemail FROM orders o "
+        f"LEFT JOIN clients c ON c.id=o.client_id WHERE o.id IN ({marks}) "
+        "ORDER BY o.deadline IS NULL, o.deadline, o.id", ids).fetchall()
+    names = {u["id"]: u["full_name"] for u in db().execute("SELECT id, full_name FROM users")}
+    e = _html.escape
+    parts = [f"<div class='actions no-print'><button onclick='window.print()'>🖨 Печать / PDF</button> "
+             f"<a href='{url_for('index')}' style='margin-left:10px'>← К заказам</a></div>"]
+    for o in rows:
+        paid = order_paid(o["id"])
+        debt = float(o["amount"] or 0) - paid
+        tasks = tasks_for(o["id"])
+        cl_name = o["cname"] or o["client"] or "Клиент не указан"
+        checks = checklist_rows(o["id"])
+        cdone, ctotal = checklist_progress(checks)
+        parts.append("<div class='pr-card'>"
+            f"<h2>Заказ №{o['id']} — {e(o['title'] or '')}</h2>"
+            f"<p><b>Клиент:</b> {e(cl_name)}"
+            + (f" · {e(o['cphone'])}" if o["cphone"] else "") + (f" · {e(o['cemail'])}" if o["cemail"] else "")
+            + f"<br><b>Статус:</b> {e(o['status'] or '')} · <b>Срок:</b> {e(fmt_date(o['deadline']))}"
+            f" · <b>Исполнитель:</b> {e(names.get(o['assignee_id']) or '—')}"
+            f"<br><b>Сумма:</b> {money(o['amount'] or 0)} · <b>Оплачено:</b> {money(paid)} · <b>Остаток:</b> {money(debt)}</p>")
+        if o["description"]:
+            parts.append(f"<p style='white-space:pre-wrap'><b>Описание:</b> {e(o['description'])}</p>")
+        if tasks:
+            parts.append("<p><b>Задачи:</b></p><ul>" + "".join(
+                f"<li>{e(t['title'])} — {e(t['status'] or '')}"
+                + (f" (до {e(fmt_date(t['due']))})" if t["due"] else "") + "</li>" for t in tasks) + "</ul>")
+        if checks:
+            parts.append(f"<p><b>Готовность:</b> {cdone}/{ctotal}</p>")
+        parts.append("</div>")
+    if not rows:
+        parts.append("<p>Заказы не найдены.</p>")
+    css = ("body{max-width:none;margin:20px auto;max-width:900px;background:#fff}"
+           ".pr-card{border:1px solid #bbb;border-radius:8px;padding:14px 16px;margin:0 0 14px;break-inside:avoid}"
+           ".pr-card h2{margin:0 0 6px;font-size:18px}.actions{margin-bottom:14px}"
+           "@media print{body>p:first-of-type,h1,.no-print{display:none}body{margin:0;max-width:none}"
+           ".pr-card{border:1px solid #999}}")
+    return simple_page(f"Печать заказов ({len(rows)})", "".join(parts), css)
+
+@app.route("/order/<int:oid>/doc/<kind>")
+@manager_only
+def doc_tpl_page(oid, kind):
+    if kind not in orders_features.DOC_TPL_DEFAULTS: abort(404)
+    o = get_order(oid)
+    st = load_settings()
+    tpl = st.get("DOC_TPL_" + kind.upper()) or orders_features.DOC_TPL_DEFAULTS[kind]
+    info = company_info()
+    cl = get_client(o["client_id"]) if o["client_id"] else None
+    items, base, total, disc = quote_totals(o)
+    amt = total if items else float(o["amount"] or 0)
+    paid = order_paid(oid)
+    if kind == "invoice":
+        number = quote_number(o)
+    else:
+        number = o["act_no"] or o["quote_no"] or str(o["id"])
+    reqs = " · ".join(x for x in (
+        ("ИНН " + info["inn"]) if info["inn"] else "", info["addr"], info["phone"], info["email"], info["bank"]) if x)
+    values = {
+        "company": info["name"] or "Исполнитель",
+        "requisites": reqs or "—",
+        "client": cl["name"] if cl else (o["client"] or "—"),
+        "client_phone": (cl["phone"] if cl and cl["phone"] else ""),
+        "client_email": (cl["email"] if cl and cl["email"] else ""),
+        "order": o["id"], "title": o["title"] or "",
+        "date": date.today().strftime("%d.%m.%Y"),
+        "number": number,
+        "deadline": fmt_date(o["deadline"]) if o["deadline"] else "по согласованию",
+        "amount": money(amt), "paid": money(paid), "debt": money(max(0.0, amt - paid)),
+        "items": orders_features.render_items_text(items),
+        "terms": info["terms"] or "по согласованию",
+        "sign": info["sign"] or info["name"] or "________________",
+    }
+    text = orders_features.render_doc_template(tpl, values)
+    body = (f"<div class='actions no-print'><button onclick='window.print()'>🖨 Печать / PDF</button> "
+            f"<a href='{url_for('order', oid=oid)}' style='margin-left:10px'>← К заказу</a></div>"
+            f"<div class='doc-paper'><pre>{_html.escape(text)}</pre></div>")
+    css = ("body{background:#fff;max-width:none;margin:0}"
+           ".actions{max-width:800px;margin:16px auto 12px}"
+           ".doc-paper{background:#fff;color:#111;padding:24px;max-width:800px;margin:0 auto;border:1px solid #ddd}"
+           "pre{white-space:pre-wrap;font:14px/1.55 'Times New Roman',serif;margin:0}"
+           "@media print{body>p:first-of-type,h1,.no-print{display:none}"
+           "body{background:#fff}.doc-paper{border:0;margin:0;max-width:none;padding:0}}")
+    return simple_page(f"{orders_features.DOC_TPL_LABELS[kind]} по заказу №{oid}", body, css)
+
 @app.route("/calendar")
 def calendar_page():
     mgr = can_view_all()
@@ -6011,6 +6343,32 @@ def calendar_page():
                  if date(first.year, first.month, d) < today and it["status"] != "Выполнен")
     body += (f"<p class='calstats'>Сроков: {n_ord} · задач: {sum(len(v) for v in tby_day.values())}"
              f" · просрочено: {n_late}</p>")
+    agenda = []
+    for o in rows:
+        if o["status"] == "Выполнен" or not o["deadline"]: continue
+        try: d = date.fromisoformat(o["deadline"])
+        except ValueError: continue
+        if d <= today + timedelta(days=7): agenda.append((d, "order", o))
+    for t in tasks:
+        if not t["due"]: continue
+        try: d = date.fromisoformat(t["due"])
+        except ValueError: continue
+        if d <= today + timedelta(days=7): agenda.append((d, "task", t))
+    agenda.sort(key=lambda x: x[0])
+    if agenda:
+        body += "<div class='calwrap'><h2>Просрочено и на 7 дней вперёд</h2><table><tr><th>Срок</th><th>Что</th><th>Статус</th></tr>"
+        for d, typ, it in agenda[:40]:
+            late = d < today
+            cls = "due late" if late else "due soon"
+            if typ == "order":
+                body += (f"<tr><td class='{cls}' style='white-space:nowrap'>{d.strftime('%d.%m.%Y')}</td>"
+                         f"<td><a href='{url_for('order', oid=it['id'])}'>№{it['id']} {_html.escape(it['title'])}</a></td>"
+                         f"<td class='mute'>{_html.escape(it['status'] or '')}</td></tr>")
+            else:
+                body += (f"<tr><td class='{cls}' style='white-space:nowrap'>{d.strftime('%d.%m.%Y')}</td>"
+                         f"<td><a href='{url_for('order', oid=it['order_id'])}#sec-tasks'>☑ {_html.escape(it['title'])} (заказ №{it['order_id']})</a></td>"
+                         f"<td class='mute'>{_html.escape(it['status'] or '')}</td></tr>")
+        body += "</table></div>"
     body += ("<div class='calwrap'><table class='cal'><tr>" + "".join(f"<th>{d}</th>" for d in ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")) + "</tr><tr>")
     for i, cell in enumerate(cells):
         if i and i % 7 == 0: body += "</tr><tr>"
@@ -6483,6 +6841,8 @@ def quote_settings(oid):
                  (kind, disc, status, sent, oid)); db().commit()
     if request.form.get("make_number"): quote_number(get_order(oid))
     audit("quote", "order", oid, note=f"{kind}, скидка {disc:g}%, {status}")
+    if status == "Отправлено" and (o["quote_status"] or "Черновик") != "Отправлено":
+        quote_snapshot(oid, "Отправлено клиенту")
     flash("Документ сохранён"); return redirect(url_for("quote_page", oid=oid))
 
 # --- почта и сообщения клиенту ---
@@ -6914,6 +7274,7 @@ def today_page():
     except (TypeError, ValueError): rdays = 2
     return render("today", orders=orders, tasks=tasks, today=date.today().isoformat(),
                   soon=(date.today() + timedelta(days=7)).isoformat(), awaiting=awaiting_replies(), reply_days=rdays,
+                  followups=followup_clients() if is_mgr() else [],
                   names={u["id"]: u["full_name"] for u in db().execute("SELECT id, full_name FROM users")})
 
 @app.route("/board")
