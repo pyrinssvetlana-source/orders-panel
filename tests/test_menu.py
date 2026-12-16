@@ -70,6 +70,15 @@ class MenuTests(unittest.TestCase):
         self.assertIn('id="dsearch"', html)
         self.assertIn('id="searchbtn"', html)
         self.assertIn('class="d-pin"', html)
+        # рисованные SVG-иконки вместо эмодзи
+        self.assertIn('class="ic-sprite"', html)
+        self.assertGreaterEqual(html.count('<symbol id="i-'), 26)
+        self.assertIn('<use href="#i-index"></use>', html)
+        self.assertIn('<use href="#i-settings"></use>', html)
+        self.assertNotIn('>📋<', html)
+        self.assertNotIn('>⚙<', html)
+        self.assertIn('.ic{width:22px;height:22px', html)
+        self.assertIn('.d-ic .ic{width:21px;height:21px}', html)
 
     def test_2_search_api_finds_sections_and_settings(self):
         items = self.client.get("/api/search?q=Отчёты").get_json()["items"]
