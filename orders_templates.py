@@ -45,7 +45,7 @@ PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="csrf" content="{{ csrf_token() }}"><title>{{ (section ~ ' — ') if section }}Панель заказов</title>
 <link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#232629">
 <link rel="icon" href="/icon-192.png" sizes="192x192" type="image/png">
-<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default"><meta name="apple-mobile-web-app-title" content="Заказы">
 <link rel="apple-touch-icon" href="/icon-192.png">
 <style>
 :root{--bg:#f4f6f8;--panel:#ffffff;--ink:#0f172a;--mute:#64748b;--line:#e2e8f0;--accent:#0f766e;--accent-2:#14b8a6;--accent-ink:#ffffff;--warn:#dc2626;--warn-bg:#fee2e2;--soon:#b45309;--soon-bg:#fef3c7;--radius:12px;--radius-sm:8px;--shadow:0 1px 2px rgba(15,23,42,.06),0 4px 12px rgba(15,23,42,.04);--shadow-lg:0 8px 24px rgba(15,23,42,.10);--ring:0 0 0 3px rgba(15,118,110,.25)}
@@ -449,6 +449,7 @@ table.cal td{max-height:96px;overflow:auto}
 <symbol id="i-security" viewBox="0 0 24 24"><path d="M12 3l7 2.6v5.6c0 4.4-2.9 7.7-7 9.8-4.1-2.1-7-5.4-7-9.8V5.6z"/><path d="M9 12l2.2 2.2 4-4.2"/></symbol>
 <symbol id="i-diagnostics" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="M15.5 15.5L20.5 20.5"/><path d="M7.8 10.8h1.7l1.1-2.5 1.9 4.8 1.2-2.3h1.8"/></symbol>
 <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></symbol>
+<symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M10.5 5h3"/><circle cx="12" cy="18.3" r=".9"/></symbol>
 <symbol id="i-update" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 16V8M8.8 11.2L12 8l3.2 3.2"/></symbol>
 <symbol id="i-owner" viewBox="0 0 24 24"><circle cx="8" cy="15" r="3.6"/><path d="M10.6 12.4L19 4M16 7l3 3"/></symbol>
 <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6.5 10a5.5 5.5 0 0 1 11 0c0 4 1.5 5.5 2.2 6.3H4.3c.7-.8 2.2-2.3 2.2-6.3z"/><path d="M9.8 19.2a2.4 2.4 0 0 0 4.4 0"/></symbol>
@@ -529,6 +530,7 @@ table.cal td{max-height:96px;overflow:auto}
     {{ navlink('security_page', url_for('security_page'), 'Вход и 2FA', 'security') }}
     {{ navlink('diagnostics_page', url_for('diagnostics_page'), 'Диагностика файлов', 'diagnostics') }}
     {{ navlink('settings_page', url_for('settings_page'), 'Настройки', 'settings') }}
+    {{ navlink('settings_phone_page', url_for('settings_phone_page'), 'Приложение на телефон', 'phone') }}
     {{ navlink('update_page', url_for('update_page'), 'Обновление', 'update') }}
     {% endif %}
     {% if user.role == 'owner' %}{{ navlink('owner_page', url_for('owner_page'), 'Владелец: ключи', 'owner') }}{% endif %}
@@ -737,6 +739,7 @@ if(box){var html='';d.querySelectorAll('#dgroups a[data-key]').forEach(function(
     <label class="chk"><input type="radio" name="mode" value="use"> Использовать как есть (в папке уже лежат данные программы; если там пусто, программа начнёт с нуля)</label>
     <button>Сохранить и перезапустить</button></form></div>
 <div class="box"><h2>Доступ с других устройств (Wi-Fi, локальная сеть)</h2>
+  <p class="mute">Установить панель на телефон как приложение и посмотреть QR-коды: <a href="{{ url_for('settings_phone_page') }}">Приложение на телефон</a>.</p>
   <p>Сейчас: {% if net.lan %}<b style="color:var(--accent)">включён</b>{% else %}<b>выключен</b> <span class="mute">(программа открывается только на этом компьютере)</span>{% endif %}
     {% if net.env %}<span class="mute"> · адрес или порт заданы переменной окружения</span>{% endif %}</p>
   {% if net.lan %}<p class="mute">Откройте в браузере телефона, планшета или ноутбука, подключённого к тому же Wi-Fi, один из адресов:</p>
@@ -763,6 +766,70 @@ window.addEventListener('pywebviewready',show);show();
 b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)document.getElementById('path').value=r};
 </script>
 {% endif %}
+
+{% elif view == 'settings_phone' %}
+<div class="grid"><div>
+<div class="box"><h2>Приложение на телефон (Android и iPhone)</h2>
+  <p class="mute">Панель заказов устанавливается на телефон как приложение. Оно открывает ту же программу и ту же базу: заказы, клиенты, задачи и файлы всегда совпадают с компьютером. Установить приложение можно только с адреса <b>https://…</b>.</p>
+  {% if tun.on %}
+  <div class="alert soon">HTTPS-туннель включён. Пока он работает, панель доступна из интернета по адресу ниже. Защита — вход по логину и паролю. Выключайте туннель, когда он не нужен.</div>
+  <p style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:12px 0">
+    <img src="{{ url_for('settings_phone_qr', u=tun.url) }}" alt="QR-код для установки приложения" width="180" height="180" style="background:#fff;padding:8px;border-radius:10px;flex:none">
+    <span><b>Адрес для телефона</b><br><code style="font-size:15px;word-break:break-all">{{ tun.url }}</code><br>
+    <span class="mute">Отсканируйте QR-код камерой телефона или откройте адрес в браузере.</span></span></p>
+  {% if tun.source == 'program' %}
+  <form method="post" action="{{ url_for('settings_phone_tunnel') }}" style="margin-bottom:6px"><input type="hidden" name="action" value="stop"><button>Выключить HTTPS-туннель</button></form>
+  {% else %}
+  <p class="mute">Туннель запущен в отдельном окне (start_https.bat). Закройте то окно, чтобы выключить доступ из интернета.</p>
+  {% endif %}
+  {% else %}
+  <div class="alert">{{ tun.note or 'HTTPS-туннель выключен. Без него установить приложение на телефон нельзя.' }}</div>
+  {% if local and ssh_ok %}
+  <form method="post" action="{{ url_for('settings_phone_tunnel') }}" style="margin-bottom:6px"><input type="hidden" name="action" value="start"><button>Включить доступ из интернета (HTTPS)</button></form>
+  <p class="mute">Программа сама поднимет бесплатный туннель localhost.run через ssh. Пока он включён, панель доступна из интернета; после работы его можно выключить этой же кнопкой.</p>
+  {% elif local %}
+  <p class="mute">Не найден ssh.exe. Включите в Windows компонент «Клиент OpenSSH» или запускайте <code>start_https.bat</code>.</p>
+  {% else %}
+  <p class="mute">Включать и выключать HTTPS-туннель можно только в окне программы на компьютере.</p>
+  {% endif %}
+  {% endif %}
+  <p class="mute" style="margin-top:10px">Бесплатный туннель при каждом включении может давать новый адрес. Если адрес сменился, откройте новый адрес на телефоне и установите приложение заново: старый ярлык откроет нерабочий адрес.</p>
+</div>
+<div class="box"><h2>Как установить</h2>
+  <ol style="padding-left:20px;margin:0;line-height:1.7">
+    <li>Включите HTTPS-туннель и отсканируйте QR-код камерой телефона (или откройте адрес в браузере телефона).</li>
+    <li>Войдите в панель своим логином и паролем.</li>
+    <li><b>Android (Chrome):</b> меню «⋮» → «Установить приложение» (или «Добавить на главный экран»).<br><b>iPhone (Safari):</b> кнопка «Поделиться» → «На экран “Домой”» → «Добавить».</li>
+    <li>На главном экране появится значок «Заказы». Открывайте панель через него.</li>
+  </ol>
+  <p class="mute" style="margin-top:10px">Приложение работает, пока включены компьютер и программа. Если компьютер выключен, телефон покажет страницу «Нет сети».</p>
+</div>
+</div><div>
+<div class="box"><h2>Дома по Wi-Fi</h2>
+  {% set lan_links = links|selectattr('kind', 'equalto', 'lan')|list %}
+  {% if net.lan and lan_links %}
+    {% for l in lan_links %}
+    <div style="display:flex;gap:12px;align-items:center;margin:10px 0;flex-wrap:wrap">
+      <img src="{{ url_for('settings_phone_qr', u=l.url) }}" alt="QR-код" width="120" height="120" style="background:#fff;padding:6px;border-radius:8px;flex:none">
+      <span><code style="font-size:14px;word-break:break-all">{{ l.url }}</code>{% if l.note %}<br><span class="mute">{{ l.note }}</span>{% endif %}</span>
+    </div>
+    {% endfor %}
+    <p class="mute">Дома панель открывается в браузере телефона по этому адресу, если телефон и компьютер в одной сети Wi-Fi. Значок приложения по адресу http:// не установить — для установки нужен HTTPS-туннель выше.</p>
+  {% elif not net.lan %}
+    <p class="mute">Доступ по Wi-Fi выключен: программа открывается только на этом компьютере. Включите его в <a href="{{ url_for('settings_general_page') }}">Общих настройках</a>.</p>
+  {% else %}
+    <p class="mute">Доступ по Wi-Fi включён, но сетевые адреса компьютера не найдены. Подключите компьютер к сети Wi-Fi.</p>
+  {% endif %}
+</div>
+<div class="box"><h2>Если с телефона не открывается</h2>
+  <ul class="mute" style="margin:0;padding-left:20px;line-height:1.6">
+    <li>Проверьте, что на компьютере запущены программа и HTTPS-туннель.</li>
+    <li>Для Wi-Fi: телефон и компьютер в одной сети (не в гостевой), без «изоляции клиентов» на роутере.</li>
+    <li>VPN на телефоне может мешать открытию домашнего Wi-Fi адреса.</li>
+    <li>Для Wi-Fi сеть в Windows должна быть «Частной», а порт открыт в брандмауэре (кнопка есть в <a href="{{ url_for('settings_general_page') }}">Общих настройках</a>).</li>
+  </ul>
+</div>
+</div></div>
 
 {% elif view == 'settings_notifications' %}
 {% if done %}<div class="box"><div class="alert soon">Настройки сохранены. Программа перезапустится через пару секунд.</div></div>{% else %}

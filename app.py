@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.26.3"
+APP_VERSION = "3.27.0"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -1752,7 +1752,8 @@ def inject_section():
 
 SETTINGS_SUB = {"settings_general_page": "Общие настройки", "settings_notifications_page": "Уведомления",
                 "settings_messages": "Шаблоны сообщений", "settings_docs_page": "Реквизиты и шаблоны документов",
-                "settings_intake_page": "Приём заявок", "settings_license_page": "Лицензии"}
+                "settings_intake_page": "Приём заявок", "settings_license_page": "Лицензии",
+                "settings_phone_page": "Приложение на телефон"}
 UPDATE_SUB = {"update_build_page": "Сборка обновления"}
 OWNER_SUB = {"owner_keyfile": "Ключи", "owner_keygen": "Ключи", "owner_readonly": "Ключи", "owner_verify": "Ключи"}
 NAV_ALIASES = {
@@ -1918,10 +1919,16 @@ def _pwa_icon(size):
 def pwa_manifest():
     from flask import jsonify
     return jsonify({
-        "name": "Панель заказов", "short_name": "Заказы", "start_url": "/",
-        "display": "standalone", "background_color": "#232629", "theme_color": "#2fa8ff",
+        "id": "/", "name": "Панель заказов", "short_name": "Заказы",
+        "description": "Заказы, клиенты, задачи и файлы студии", "lang": "ru",
+        "start_url": "/", "scope": "/",
+        "display": "standalone", "display_override": ["standalone"],
+        "background_color": "#232629", "theme_color": "#2fa8ff",
         "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
                   {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}],
+        "shortcuts": [{"name": "Заказы", "url": "/"},
+                      {"name": "Задачи", "url": "/tasks"},
+                      {"name": "Новый заказ", "url": "/?new=1"}],
     })
 
 @app.route("/icon-<int:size>.png")
@@ -2405,6 +2412,8 @@ def clean_env():
 def do_restart(plain=False):
     """plain=True - просто перезапуск (смена настроек), иначе - после замены .exe через update.bat."""
     try:
+        try: stop_tunnel()
+        except Exception: pass
         if FROZEN:
             if PENDING_SETUP:   # тихое обновление через установщик
                 cmd = ["cmd", "/c", str(SETUP_BAT)]
@@ -4403,6 +4412,190 @@ def settings_firewall():
         subprocess.Popen(["powershell", "-NoProfile", "-Command", firewall_ps(RUN_PORT or int(cfg("PORT", "5000")))], creationflags=NOWIN)
         flash("Подтвердите запрос Windows (запуск от имени администратора). После этого проверьте доступ с телефона.")
     except OSError as e: flash(f"Не удалось запустить настройку брандмауэра: {e}")
+    return back
+
+# ---------- приложение на телефон: QR-коды и HTTPS-туннель ----------
+TUNNEL_FILE = DATA_ROOT / "tunnel.json"
+_TUNNEL = {"proc": None, "url": "", "error": ""}
+_TUNNEL_LOCK = threading.Lock()
+LHR_URL_RE = re.compile(r"https://[a-z0-9][a-z0-9.-]*\.lhr\.life")
+
+def find_ssh():
+    """Путь к ssh.exe (в Windows 10/11 это компонент «Клиент OpenSSH»)."""
+    found = shutil.which("ssh")
+    if found: return found
+    p = Path(r"C:\Windows\System32\OpenSSH\ssh.exe")
+    return str(p) if p.exists() else None
+
+def tunnel_file_clear():
+    try: TUNNEL_FILE.unlink(missing_ok=True)
+    except OSError: pass
+
+def tunnel_file_read():
+    try:
+        d = json.loads(TUNNEL_FILE.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and str(d.get("url") or "").startswith("https://"):
+            return d
+    except (OSError, ValueError):
+        pass
+    return None
+
+def tunnel_file_write(url):
+    try:
+        TUNNEL_FILE.write_text(json.dumps({"url": url, "at": iso_now()}, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+def tunnel_url_ok(url):
+    """Адрес туннеля отвечает? Проверяем манифест приложения (короткое ожидание)."""
+    try:
+        import urllib.request
+        with urllib.request.urlopen(url.rstrip("/") + "/manifest.webmanifest", timeout=2) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+def tunnel_status():
+    """Состояние HTTPS-туннеля: встроенного (из программы) или внешнего (start_https.bat)."""
+    with _TUNNEL_LOCK:
+        proc, url, err = _TUNNEL["proc"], _TUNNEL["url"], _TUNNEL["error"]
+        alive = proc is not None and proc.poll() is None
+    if alive and url:
+        return {"on": True, "url": url, "source": "program", "note": ""}
+    if alive and not url:
+        return {"on": False, "url": "", "source": "program",
+                "note": err or "Туннель запускается. Подождите несколько секунд и обновите страницу."}
+    if proc is not None and not alive:
+        with _TUNNEL_LOCK:
+            if _TUNNEL["proc"] is proc: _TUNNEL["proc"] = None
+    d = tunnel_file_read()
+    if d:
+        url = d["url"]
+        if tunnel_url_ok(url):
+            return {"on": True, "url": url, "source": "helper", "note": ""}
+        tunnel_file_clear()                       # файл остался от закрытого окна
+    return {"on": False, "url": "", "source": "", "note": ""}
+
+def tunnel_stop():
+    """Останавливает встроенный HTTPS-туннель и убирает его адрес."""
+    with _TUNNEL_LOCK:
+        proc = _TUNNEL["proc"]
+        _TUNNEL.update(proc=None, url="", error="")
+    if proc is None: return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try: proc.wait(timeout=4)
+            except Exception: proc.kill()
+    except Exception:
+        pass
+    try:
+        if proc.stdout: proc.stdout.close()
+    except Exception:
+        pass
+    tunnel_file_clear()
+
+def tunnel_start():
+    """Включает HTTPS-туннель localhost.run через ssh. Возвращает (ok, текст)."""
+    ssh = find_ssh()
+    if not ssh:
+        return False, "Не найден ssh.exe. Включите в Windows компонент «Клиент OpenSSH» или запускайте start_https.bat."
+    port = RUN_PORT or int(cfg("PORT", "5000"))
+    tunnel_stop()
+    cmd = [ssh, "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15",
+           "-o", "ServerAliveInterval=20", "-o", "ExitOnForwardFailure=yes",
+           "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                errors="replace", bufsize=1, creationflags=NOWIN)
+    except OSError as e:
+        return False, f"Не удалось запустить ssh: {e}"
+    ev = threading.Event()
+    with _TUNNEL_LOCK:
+        _TUNNEL.update(proc=proc, url="", error="")
+    def reader():
+        found = ""
+        try:
+            for line in proc.stdout:
+                if found: continue
+                m = LHR_URL_RE.search(line or "")
+                if not m: continue
+                found = m.group(0)
+                with _TUNNEL_LOCK:
+                    if _TUNNEL["proc"] is proc: _TUNNEL["url"] = found
+                tunnel_file_write(found)
+                ev.set()
+        except Exception:
+            pass
+        finally:
+            own = False
+            with _TUNNEL_LOCK:
+                if _TUNNEL["proc"] is proc:
+                    _TUNNEL.update(proc=None, url="", error="Туннель закрылся. Включите его снова.")
+                    own = True
+            if own: tunnel_file_clear()
+            ev.set()
+    threading.Thread(target=reader, daemon=True, name="phone-tunnel").start()
+    ev.wait(timeout=20)
+    st = tunnel_status()
+    if st.get("on"):
+        return True, "HTTPS-туннель включён. Пока он работает, панель доступна из интернета — выключайте его, когда закончите."
+    if proc.poll() is None:
+        return True, "Туннель запускается. Подождите несколько секунд и обновите страницу."
+    return False, "Не удалось включить туннель: нет связи с localhost.run. Проверьте интернет или запустите start_https.bat."
+
+def phone_links():
+    """Адреса для телефона: HTTPS-туннель (установка приложения) и Wi-Fi (открыть в браузере)."""
+    net, tun = network_info(), tunnel_status()
+    out = []
+    if tun.get("on") and tun.get("url"):
+        out.append({"kind": "tunnel", "title": "Через интернет (HTTPS)", "url": tun["url"],
+                    "note": "Работает из любой сети и с мобильным интернетом. По этому адресу устанавливается приложение."})
+    if net.get("lan"):
+        for a in net["addrs"]:
+            out.append({"kind": "lan", "title": "Дома по Wi-Fi", "url": a["url"],
+                        "note": a["note"] or "Телефон и компьютер в одной сети Wi-Fi. Можно открыть в браузере; значок приложения по этому адресу не ставится."})
+    return out, net, tun
+
+def request_is_computer():
+    """Запрос пришёл с самого компьютера (окно программы), а не через туннель или Wi-Fi."""
+    host = (request.host or "").split(":")[0].lower()
+    return is_local() and host in ("127.0.0.1", "localhost")
+
+@app.route("/settings/phone")
+@manager_only
+def settings_phone_page():
+    links, net, tun = phone_links()
+    return render("settings_phone", links=links, net=net, tun=tun,
+                  ssh_ok=bool(find_ssh()), local=request_is_computer())
+
+@app.route("/settings/phone/qr.png")
+@manager_only
+def settings_phone_qr():
+    u = (request.args.get("u") or "").strip()
+    links, _, _ = phone_links()
+    if u not in {x["url"] for x in links}: abort(404)
+    data = qr_png(u)
+    if not data: abort(503)
+    resp = send_file(io.BytesIO(data), mimetype="image/png")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+@app.route("/settings/phone/tunnel", methods=["POST"])
+@manager_only
+def settings_phone_tunnel():
+    back = redirect(url_for("settings_phone_page"))
+    action = (request.form.get("action") or "").strip()
+    if action == "stop":
+        tunnel_stop()
+        flash("HTTPS-туннель выключен")
+        return back
+    if not request_is_computer():
+        flash("Включать и выключать HTTPS-туннель можно только в окне программы на компьютере")
+        return back
+    ok, msg = tunnel_start()
+    flash(msg)
     return back
 
 @app.route("/settings/notify", methods=["POST"])
@@ -8653,6 +8846,8 @@ def main():
     except Exception: pass
     webview.create_window(WINDOW_TITLE, url, width=1280, height=820, min_size=(900, 600), js_api=JsApi())
     webview.start()                                       # вернётся, когда окно закроют
+    try: stop_tunnel()
+    except Exception: pass
     try: srv.shutdown()
     except Exception: pass
     if FROZEN:                                            # сразу завершаем процесс: без зависших потоков окна,

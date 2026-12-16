@@ -13,16 +13,20 @@
 Запуск: start_https.bat (или python https_tunnel.py [порт] [--cloudflare]).
 Пока это окно открыто — адрес работает; закрыли окно — адрес перестал работать.
 """
+import atexit
 import json
+import os
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
+APP_DATA = Path(os.environ.get("APPDATA") or (Path.home() / ".config")) / "OrdersPanel"
 TOOLS = BASE / "tools"
 EXE = TOOLS / "cloudflared.exe"
 CF_URL_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com")
@@ -36,6 +40,38 @@ def say(text=""):
         print(text, flush=True)
     except UnicodeEncodeError:
         print(text.encode("ascii", "replace").decode("ascii"), flush=True)
+
+
+def data_root():
+    """Та же папка данных, что у программы: %APPDATA%/OrdersPanel или папка программы."""
+    try:
+        if (BASE / "installed.flag").is_file() or not os.access(str(BASE), os.W_OK):
+            return APP_DATA
+    except OSError:
+        pass
+    return BASE
+
+
+def tunnel_file():
+    return data_root() / "tunnel.json"
+
+
+def save_tunnel(url):
+    """Запоминает адрес: страница «Приложение на телефон» покажет его и QR-код."""
+    try:
+        d = data_root()
+        d.mkdir(parents=True, exist_ok=True)
+        tunnel_file().write_text(json.dumps({"url": url, "at": time.strftime("%Y-%m-%d %H:%M:%S")},
+                                            ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clear_tunnel():
+    try:
+        tunnel_file().unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def config_port():
@@ -133,6 +169,7 @@ def check_url(url):
 
 
 def print_url(url, provider, port):
+    save_tunnel(url)
     say()
     say("=" * 62)
     say(f"HTTPS-адрес (действует, пока открыто это окно):")
@@ -250,6 +287,8 @@ def run_localhost_run(port):
 
 
 def main():
+    atexit.register(clear_tunnel)
+    clear_tunnel()
     args = [a for a in sys.argv[1:] if a != "--cloudflare"]
     cloudflare = "--cloudflare" in sys.argv[1:]
     explicit = next((int(a) for a in args if a.isdigit()), None)
