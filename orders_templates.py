@@ -175,6 +175,9 @@ input[type=checkbox],input[type=radio]{width:auto}.chk{display:flex;gap:8px;alig
 .fi-vid{background:#efb3cd}.fi-aud{background:#a8dcd6}.fi-text{background:#c6d0d8}.fi-img{background:#d8d8d8}.fi-other{background:#dcdcdc}
 .dropform{margin-top:12px}.drop{border:2px dashed var(--line);border-radius:8px;padding:12px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 .drop input[type=file]{width:auto;flex:1;min-width:160px}.drop button{margin:0}
+.drop .cam-btn{display:none;align-items:center;gap:6px;padding:8px 14px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--ink);cursor:pointer;font:inherit;white-space:nowrap}
+.drop .cam-btn input{display:none}
+@media (hover:none) and (pointer:coarse){.drop .cam-btn{display:inline-flex}}
 .fsec.dragging{outline:2px dashed var(--accent);outline-offset:2px}.fsec.dragging .drop{border-color:var(--accent);background:var(--bg)}
 .prog{flex-basis:100%;display:flex;align-items:center;gap:10px}.prog i{display:block;height:6px;width:0;background:var(--accent);border-radius:3px}.prog span{font-size:12px}
 .viewer{position:fixed;inset:0;z-index:100;background:rgba(10,14,12,.93);display:flex;flex-direction:column;color:#eee}
@@ -1532,7 +1535,7 @@ tick();setInterval(tick,1000);})();
       </div>
       {% else %}<div class="empty">{{ hint }}</div>{% endif %}
       {% if may_upload and not o.archived %}<form class="dropform" method="post" action="{{ url_for('upload', oid=o.id, kind=kind) }}" enctype="multipart/form-data">
-        <div class="drop"><span>⬆ Перетащите файлы в этот раздел или выберите:</span><input type="file" name="files" multiple><input type="file" name="files" accept="image/*" capture="environment" aria-label="Снять фото на телефон" style="max-width:210px"><button>Загрузить</button>
+        <div class="drop"><span>⬆ Перетащите файлы в этот раздел или выберите:</span><input type="file" name="files" multiple><label class="cam-btn" title="Снять фото"><input type="file" name="files" accept="image/*" capture="environment" aria-label="Снять фото"><span>📷 Снять фото</span></label><button>Загрузить</button>
           <div class="prog" hidden><i></i><span></span></div></div></form>{% endif %}
       </div>
     </div>{% endmacro %}
@@ -1776,12 +1779,13 @@ $$('.fsec').forEach(function(sec){
     if(t.classList.contains('fsel')){t.closest('.fitem').classList.toggle('picked',t.checked);upd()}
     else if(t.classList.contains('fall')){$$('.fsel',sec).forEach(function(c){if(c.closest('.fitem').style.display!=='none'){c.checked=t.checked;c.closest('.fitem').classList.toggle('picked',c.checked)}});upd()}});
   var form=$('.dropform',sec);
-  if(form){var inp=$('input[type=file]',form),prog=$('.prog',form);
+  if(form){var prog=$('.prog',form);
+    function allFiles(){var out=[];$$('input[type=file]',form).forEach(function(i){for(var k=0;k<i.files.length;k++)out.push(i.files[k])});return out}
     function send(files){if(!files||!files.length)return;var fd=new FormData();fd.append('_csrf','{{ csrf_token() }}');for(var i=0;i<files.length;i++)fd.append('files',files[i]);
       var x=new XMLHttpRequest();x.open('POST',form.action);x.setRequestHeader('X-Requested-With','XMLHttpRequest');prog.hidden=false;
       x.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded*100/e.total);$('i',prog).style.width=p+'%';$('span',prog).textContent=p+'%'}};
       x.onload=function(){location.hash='sec-'+sec.dataset.kind;location.reload()};x.onerror=function(){alert('Ошибка загрузки файлов');prog.hidden=true};x.send(fd)}
-    form.addEventListener('submit',function(e){e.preventDefault();send(inp.files)});
+    form.addEventListener('submit',function(e){e.preventDefault();send(allFiles())});
     function hasFiles(e){return e.dataTransfer&&Array.prototype.indexOf.call(e.dataTransfer.types,'Files')>-1}
     ['dragenter','dragover'].forEach(function(n){sec.addEventListener(n,function(e){if(hasFiles(e)){e.preventDefault();sec.classList.add('dragging')}})});
     sec.addEventListener('dragleave',function(e){if(!sec.contains(e.relatedTarget))sec.classList.remove('dragging')});
