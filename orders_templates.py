@@ -330,6 +330,36 @@ tbody tr[data-href]:hover{background:rgba(47,168,255,.07)}
 .chk .ic{width:18px;height:18px;display:inline-block;vertical-align:-4px}
 .mnav .ic{width:24px;height:24px;stroke-width:1.9}
 .mnav-b{position:absolute;top:2px;left:calc(50% + 8px);right:auto}
+.order-sum{padding:16px 20px;margin-bottom:12px}
+[hidden]{display:none!important}
+.osum-head{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}
+.order-sum h1{font-size:20px;line-height:1.3;margin:0 0 4px;letter-spacing:-.01em}
+.osum-sub{font-size:13px;color:var(--mute);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.osum-actions{display:flex;gap:8px;flex-wrap:wrap}.osum-actions .pfbtn{margin:0}
+.osum-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px 18px;margin-top:14px}
+.osum-item{min-width:0;display:flex;flex-direction:column;gap:5px}
+.osum-item>span{font-size:11.5px;color:var(--mute);text-transform:uppercase;letter-spacing:.05em}
+.osum-item b{font-size:15px;font-weight:600}.osum-item small{font-size:12px;color:var(--mute);font-weight:400}
+.osum-q select{width:100%;padding:7px 10px;font-size:13.5px;border-radius:10px}
+.osum-date{display:flex;gap:6px;align-items:center}
+.osum-date input[type=date]{width:100%;padding:6px 9px;font-size:13px;border-radius:10px}
+@media(max-width:860px){.order-sum{padding:14px}.order-sum h1{font-size:18px}.osum-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px}}
+@media(max-width:480px){.osum-grid{grid-template-columns:1fr}}
+.fsec.is-empty{padding:12px 14px;margin-bottom:10px}
+.fsec.is-empty .fhead{margin-bottom:6px;gap:8px}
+.fsec.is-empty .fhead h2{font-size:15px;margin:0}
+.fsec.is-empty .fhead .mute{font-size:12px}
+.fsec.is-empty .sec-body{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.fsec.is-empty.collapsed .sec-body{display:none}
+.fsec.is-empty .empty{flex:1 1 150px;margin:0;padding:0;font-size:12px;line-height:1.4}
+.fsec.is-empty .dropform{flex:2 1 330px;margin:0}
+.fsec.is-empty .drop{padding:7px 9px;gap:8px;border-width:1px;border-radius:11px}
+.fsec.is-empty .drop>span:first-child{font-size:12px;flex:1 1 auto}
+.fsec.is-empty .drop input[type=file]{flex:1 1 150px;max-width:220px;padding:5px 8px;font-size:12px;min-width:0}
+.fsec.is-empty .drop button{flex:none}
+.dlg-wide{width:min(560px,94vw)}
+.dlg-wide .dlg-row{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
+@media(max-width:520px){.dlg-wide .dlg-row{grid-template-columns:1fr}}
 .pfpanel,.taskpop,.pop,.fmenu-list{border-radius:16px;border:1px solid rgba(255,255,255,.07);background:linear-gradient(180deg,#30353a,#262a2e);box-shadow:var(--shadow-lg)}
 .pfpanel a:hover,.fmenu-list button:hover,#cmdk-list a:hover{background:rgba(47,168,255,.12)}
 .fmenu-list button{background:transparent;border:0;box-shadow:none;border-radius:8px;color:var(--ink)}
@@ -1570,6 +1600,47 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
 
 {% else %}
 {% set d = due_info(o) %}{% set mgr = user.role in ('manager', 'owner') %}
+<div class="box order-sum" id="order-summary">
+  <div class="osum-head">
+    <div>
+      <h1>Заказ №{{ o.id }}: {{ o.title }}</h1>
+      <div class="osum-sub">
+        {% if cl %}{% if mgr %}<a href="{{ url_for('client', cid=cl.id) }}">{{ cl.name }}</a>{% else %}{{ cl.name }}{% endif %}{% if cl.phone and mgr %} · {{ cl.phone }}{% endif %}{% else %}{{ o.client or 'Клиент не указан' }}{% endif %}
+        {% if o.source %}<span>· Источник: {{ o.source }}</span>{% endif %}
+      </div>
+    </div>
+    <div class="osum-actions">
+      {% if mgr and not o.archived %}<button type="button" class="pfbtn" id="editOrderBtn" onclick="document.getElementById('editorder').showModal()">✎ Редактировать</button>{% endif %}
+    </div>
+  </div>
+  <div class="osum-grid">
+    <div class="osum-item"><span>Статус</span>
+      {% if not o.archived and user.role != 'viewer' %}
+      <form method="post" action="{{ url_for('order_quick', oid=o.id) }}" class="osum-q"><input type="hidden" name="field" value="status">
+        <select name="value" aria-label="Статус заказа" onchange="this.form.submit()">
+          {% if o.status not in quick_statuses %}<option selected disabled>{{ o.status }}</option>{% endif %}
+          {% for s in quick_statuses %}<option {{ 'selected' if s == o.status }}>{{ s }}</option>{% endfor %}
+        </select></form>
+      {% else %}<b><span class="st st-{{ o.status }}">{{ o.status }}</span></b>{% endif %}
+    </div>
+    <div class="osum-item"><span>Исполнитель</span>
+      {% if mgr and not o.archived %}
+      <form method="post" action="{{ url_for('order_quick', oid=o.id) }}" class="osum-q"><input type="hidden" name="field" value="assignee">
+        <select name="value" aria-label="Исполнитель" onchange="this.form.submit()"><option value="">Не назначен</option>
+          {% for e in execs %}<option value="{{ e.id }}" {{ 'selected' if e.id == o.assignee_id }}>{{ e.full_name }}</option>{% endfor %}</select></form>
+      {% else %}<b>{{ assignee or '—' }}</b>{% endif %}
+    </div>
+    <div class="osum-item"><span>Срок сдачи</span>
+      {% if mgr and not o.archived %}
+      <form method="post" action="{{ url_for('order_quick', oid=o.id) }}" class="osum-date"><input type="hidden" name="field" value="deadline">
+        <input type="date" name="value" value="{{ o.deadline or '' }}" aria-label="Срок сдачи" onchange="this.form.submit()"><noscript><button>ОК</button></noscript></form>
+      {% else %}<b>{{ o.deadline|ru_date }}{% if d %} <span class="due {{ d[0] }}">{{ d[1] }}</span>{% endif %}</b>{% endif %}
+    </div>
+    <div class="osum-item"><span>Сумма</span>
+      <b>{{ o.amount|money }}{% if mgr %}<br><small>оплачено {{ paid|money }} · остаток {{ (o.amount - paid)|money }}</small>{% endif %}</b>
+    </div>
+  </div>
+</div>
 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;flex-wrap:wrap">
   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
     <p style="margin:0"><a href="{{ url_for('index') }}">← Все заказы</a></p>
@@ -1726,12 +1797,12 @@ tick();setInterval(tick,1000);})();
   <div>
     {% macro files(list, kind, title, hint, may_upload, may_delete, mode='list') %}
     {% set ns = namespace(t=0) %}{% for f in list %}{% set ns.t = ns.t + (f.size or 0) %}{% endfor %}
-    <div class="box fsec collapsible" id="sec-{{ kind }}" data-kind="{{ kind }}" data-mode="{{ mode }}">
+    <div class="box fsec collapsible{% if not list %} is-empty{% endif %}" id="sec-{{ kind }}" data-kind="{{ kind }}" data-mode="{{ mode }}">
       <div class="fhead"><button type="button" class="collapse-btn" aria-expanded="true" aria-controls="sec-{{ kind }}" title="Свернуть/развернуть">▾</button><h2>{{ title }}</h2><span class="mute">Файлов: {{ list|length }} · {{ ns.t|human }}</span>
         <div class="ftools">
           {% if list|length > 1 %}<input class="fsearch" type="search" placeholder="Поиск" aria-label="Поиск по файлам">
           <select class="fsort" aria-label="Сортировка"><option value="new">Новые сверху</option><option value="old">Старые сверху</option><option value="name">По имени</option><option value="size">По размеру</option></select>{% endif %}
-          <span class="fmode"><button type="button" data-m="list" title="Список" aria-label="Список">☰</button><button type="button" data-m="cards" title="Карточки" aria-label="Карточки">▦</button></span>
+          {% if list %}<span class="fmode"><button type="button" data-m="list" title="Список" aria-label="Список">☰</button><button type="button" data-m="cards" title="Карточки" aria-label="Карточки">▦</button></span>{% endif %}
           {% if list %}<a class="tl" href="{{ url_for('section_zip', oid=o.id, kind=kind) }}" title="Скачать все файлы раздела одним архивом">⬇ ZIP</a>{% endif %}
           {% if list and o.archived and user.role in ('manager', 'owner') %}<form method="post" action="{{ url_for('section_pack', oid=o.id, kind=kind) }}" style="display:inline" onsubmit="return confirm('Сжать все файлы раздела в один ZIP в этой же папке? Исходные файлы будут удалены.')"><button class="tl" title="Сжать все файлы раздела в один ZIP в этой же папке и удалить исходники">🗜 Сжать всё</button></form>{% endif %}
           {% if local %}<form method="post" action="{{ url_for('section_folder', oid=o.id, kind=kind) }}" style="display:inline"><button class="tl" title="Открыть папку раздела на компьютере">📂 Папка</button></form>{% endif %}
@@ -1778,7 +1849,7 @@ tick();setInterval(tick,1000);})();
       </div>
       {% else %}<div class="empty">{{ hint }}</div>{% endif %}
       {% if may_upload and not o.archived %}<form class="dropform" method="post" action="{{ url_for('upload', oid=o.id, kind=kind) }}" enctype="multipart/form-data">
-        <div class="drop"><span>⬆ Перетащите файлы в этот раздел или выберите:</span><input type="file" name="files" multiple><label class="cam-btn" title="Снять фото"><input type="file" name="files" accept="image/*" capture="environment" aria-label="Снять фото"><span>📷 Снять фото</span></label><button>Загрузить</button>
+        <div class="drop"><span>⬆ {{ 'Перетащите файлы в этот раздел или выберите:' if list else 'Добавить файлы:' }}</span><input type="file" name="files" multiple><label class="cam-btn" title="Снять фото"><input type="file" name="files" accept="image/*" capture="environment" aria-label="Снять фото"><span>📷 Снять фото</span></label><button>Загрузить</button>
           <div class="prog" hidden><i></i><span></span></div></div></form>{% endif %}
       </div>
     </div>{% endmacro %}
@@ -1914,17 +1985,22 @@ tick();setInterval(tick,1000);})();
       <form method="post" action="{{ url_for('open_folder', oid=o.id) }}"><button class="ghost" style="margin-top:8px">Открыть папку архива</button></form>
       <form method="post" action="{{ url_for('delete_order', oid=o.id) }}" onsubmit="return confirm('Удалить заказ и его файлы навсегда?')"><button class="ghost" style="margin-top:8px">Удалить навсегда</button></form>{% endif %}</div>{% endif %}
     {% if mgr and not o.archived %}
-    <form class="box" method="post" action="{{ url_for('edit', oid=o.id) }}"><h2>Заказ №{{ o.id }}</h2>
-      <label>Название</label><input name="title" value="{{ o.title }}" required>
-      <label>Клиент</label><select name="client_id"><option value="">Не выбран</option>{% for c in cls %}<option value="{{ c.id }}" {{ 'selected' if c.id == o.client_id }}>{{ '★ ' if c.regular }}{{ c.name }}</option>{% endfor %}</select>
-      <label>Исполнитель</label><select name="assignee"><option value="">Не назначен</option>{% for e in execs %}<option value="{{ e.id }}" {{ 'selected' if e.id == o.assignee_id }}>{{ e.full_name }}</option>{% endfor %}</select>
-      <label>Источник</label><select name="source"><option value="">Не указан</option>{% for s in ORDER_SOURCES %}<option {{ 'selected' if o.source == s }}>{{ s }}</option>{% endfor %}</select>
-      <label>Срок сдачи</label><input type="date" name="deadline" value="{{ o.deadline or '' }}">
-      <label>Теги (через запятую)</label><input name="tags" value="{{ o.tags or '' }}" placeholder="срочно, визитки, повторный">
-      <label>Статус</label><select name="status">{% for s in statuses %}<option {{ 'selected' if s == o.status }}>{{ s }}</option>{% endfor %}</select>
-      <label>Описание и требования</label><textarea name="description" rows="6">{{ o.description or '' }}</textarea>
-      <label>Повтор каждые, дней (0 — не повторять; копия создаётся после сдачи)</label><input name="repeat_days" inputmode="numeric" value="{{ o.repeat_days or 0 }}" style="max-width:120px">
-      <button>Сохранить</button><p class="mute">Создан {{ o.created }}</p><p class="path">{{ base }}</p></form>
+    <dialog id="editorder" class="dlg dlg-wide" aria-label="Редактировать заказ">
+      <form id="editorderform" method="post" action="{{ url_for('edit', oid=o.id) }}">
+        <div class="dlg-h"><h2>Заказ №{{ o.id }}</h2><button type="button" class="dlg-x" onclick="this.closest('dialog').close()" aria-label="Закрыть">✕</button></div>
+        <label>Название</label><input name="title" value="{{ o.title }}" required>
+        <div class="dlg-row"><div><label>Клиент</label><select name="client_id"><option value="">Не выбран</option>{% for c in cls %}<option value="{{ c.id }}" {{ 'selected' if c.id == o.client_id }}>{{ '★ ' if c.regular }}{{ c.name }}</option>{% endfor %}</select></div>
+          <div><label>Исполнитель</label><select name="assignee"><option value="">Не назначен</option>{% for e in execs %}<option value="{{ e.id }}" {{ 'selected' if e.id == o.assignee_id }}>{{ e.full_name }}</option>{% endfor %}</select></div></div>
+        <div class="dlg-row"><div><label>Источник</label><select name="source"><option value="">Не указан</option>{% for s in ORDER_SOURCES %}<option {{ 'selected' if o.source == s }}>{{ s }}</option>{% endfor %}</select></div>
+          <div><label>Срок сдачи</label><input type="date" name="deadline" value="{{ o.deadline or '' }}"></div></div>
+        <div class="dlg-row"><div><label>Статус</label><select name="status">{% for s in statuses %}<option {{ 'selected' if s == o.status }}>{{ s }}</option>{% endfor %}</select></div>
+          <div><label>Повтор каждые, дней (0 — не повторять)</label><input name="repeat_days" inputmode="numeric" value="{{ o.repeat_days or 0 }}"></div></div>
+        <label>Теги (через запятую)</label><input name="tags" value="{{ o.tags or '' }}" placeholder="срочно, визитки, повторный">
+        <label>Описание и требования</label><textarea name="description" rows="5">{{ o.description or '' }}</textarea>
+        <button>Сохранить</button>
+        <p class="mute" style="margin:10px 0 0">Создан {{ o.created }}</p><p class="path" style="margin:4px 0 0">{{ base }}</p>
+      </form>
+    </dialog>
     <form method="post" action="{{ url_for('order_repeat', oid=o.id) }}" class="row" style="margin-bottom:12px">
       <input name="days" inputmode="numeric" value="{{ o.repeat_days or 7 }}" aria-label="Срок копии, дней" style="max-width:120px">
       <button class="ghost" style="color:var(--ink);margin:0">Создать копию заказа (задачи и КП переносятся)</button></form>

@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.26.1"
+APP_VERSION = "3.26.2"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -5009,7 +5009,8 @@ def order(oid):
     pt = ensure_pay_token(o)
     pt_row = db().execute("SELECT pay_token_at FROM orders WHERE id=?", (oid,)).fetchone()
     pay_until = pay_token_until(pt_row if pt_row else {})
-    return render("order", o=o, statuses=STATUSES, execs=executors(), users=all_users(), cls=all_clients(), base=order_base(o), checklist=checklist_rows(oid), targets=[(k, KIND_LABELS[k]) for k in KINDS if can_upload_kind(o, k)],
+    quick_statuses = STATUSES if is_mgr() else [s for s in EXECUTOR_STATUSES if o["status"] != "Выполнен"]
+    return render("order", o=o, statuses=STATUSES, quick_statuses=quick_statuses, execs=executors(), users=all_users(), cls=all_clients(), base=order_base(o), checklist=checklist_rows(oid), targets=[(k, KIND_LABELS[k]) for k in KINDS if can_upload_kind(o, k)],
                   target_kinds=[k for k in KINDS if can_upload_kind(o, k)], local=is_local(), arch_note=archive_note(o) if is_mgr() and not o["archived"] else "",
                   cl=get_client(o["client_id"]) if o["client_id"] else None, assignee=ex["full_name"] if ex else None,
                   materials=[x for x in files if x["kind"] == "material"],
@@ -5091,6 +5092,43 @@ def set_status(oid):
             flash(f"Внимание: отмечено {_done} из {_total} пунктов чек-листа готовности")
     auto_notify_order(get_order(oid), o["status"], s)
     return redirect(dest)
+
+@app.route("/order/<int:oid>/quick", methods=["POST"])
+def order_quick(oid):
+    """Быстрое изменение статуса, срока или исполнителя в карточке заказа."""
+    o = get_order(oid)
+    if o["archived"]: flash("Заказ в архиве. Сначала восстановите его."); return redirect(url_for("order", oid=oid))
+    field = request.form.get("field", "")
+    value = (request.form.get("value") or "").strip()
+    if field == "status":
+        allowed = STATUSES if is_mgr() else EXECUTOR_STATUSES
+        if value not in allowed or (o["status"] == "Выполнен" and not is_mgr()): abort(403)
+        if value != o["status"]:
+            db().execute("UPDATE orders SET status=?,updated_at=?,completed_at=CASE WHEN ?='Выполнен' THEN ? ELSE NULL END WHERE id=?",
+                         (value, iso_now(), value, iso_now(), oid)); db().commit()
+            audit("status", "order", oid, o["status"], value)
+            auto_notify_order(get_order(oid), o["status"], value)
+            flash(f"Статус: {value}")
+    elif field == "assignee":
+        if not is_mgr(): abort(403)
+        aid = int(value) if value.isdigit() else None
+        if aid and not db().execute("SELECT 1 FROM users WHERE id=?", (aid,)).fetchone(): abort(404)
+        if aid != (o["assignee_id"] or None):
+            old = db().execute("SELECT full_name FROM users WHERE id=?", (o["assignee_id"],)).fetchone() if o["assignee_id"] else None
+            new = db().execute("SELECT full_name FROM users WHERE id=?", (aid,)).fetchone() if aid else None
+            db().execute("UPDATE orders SET assignee_id=?,updated_at=? WHERE id=?", (aid, iso_now(), oid)); db().commit()
+            audit("edit", "order", oid, old["full_name"] if old else "—", new["full_name"] if new else "—", note="исполнитель")
+            touch(oid); flash("Исполнитель: " + (new["full_name"] if new else "не назначен"))
+    elif field == "deadline":
+        if not is_mgr(): abort(403)
+        new_dl = _clean_date(value)
+        if new_dl != (o["deadline"] or ""):
+            db().execute("UPDATE orders SET deadline=?,updated_at=? WHERE id=?", (new_dl, iso_now(), oid)); db().commit()
+            audit("edit", "order", oid, o["deadline"] or "—", new_dl or "—", note="срок")
+            touch(oid); flash("Срок: " + (new_dl or "не указан"))
+    else:
+        abort(400)
+    return redirect(url_for("order", oid=oid) + "#order-summary")
 
 @app.route("/order/<int:oid>/task/add", methods=["POST"])
 def task_add(oid):
