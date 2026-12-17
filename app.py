@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.27.1"
+APP_VERSION = "3.28.0"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -1944,12 +1944,12 @@ def pwa_offline():
 @app.route("/sw.js")
 def pwa_sw():
     from flask import Response
-    js = """const CACHE='orders-v4';
+    js = """const CACHE='orders-v5';
 self.addEventListener('install',function(e){e.waitUntil(caches.open(CACHE).then(function(c){return c.addAll(['/offline','/manifest.webmanifest','/icon-192.png','/icon-512.png']);}));self.skipWaiting();});
 self.addEventListener('activate',function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==CACHE;}).map(function(k){return caches.delete(k);}));}));self.clients.claim();});
 function retry(u,t){return fetch(u).catch(function(){return new Promise(function(ok){setTimeout(ok,t);}).then(function(){return fetch(u);});});}
 self.addEventListener('fetch',function(e){var r=e.request;if(r.method!=='GET')return;
-if(r.mode==='navigate'){e.respondWith(retry(r,1200).catch(function(){return retry(r,2500);}).catch(function(){return caches.match('/offline');}));return;}  // страницы не кэшируем: иначе после обновления видна старая версия и старый токен формы
+if(r.mode==='navigate'){e.respondWith(retry(r,1200).catch(function(){return retry(r,2500);}).then(function(res){if(res&&res.ok&&r.url.indexOf(self.location.origin)===0){var c=res.clone();caches.open(CACHE).then(function(ca){ca.put(r,c);});}return res;}).catch(function(){return caches.match(r).then(function(hit){return hit||caches.match('/offline');});}));return;}  // онлайн всегда свежая страница; без сети показываем последнюю открытую
 e.respondWith(fetch(r).then(function(res){if(res.ok&&r.url.indexOf(self.location.origin)===0){var c=res.clone();caches.open(CACHE).then(function(ca){ca.put(r,c);});}return res;}).catch(function(){return caches.match(r);}));});
 """
     return Response(js, mimetype="application/javascript")
@@ -4161,6 +4161,14 @@ def backups_make():
     flash("Снимок создан: " + (p.name if p else "ошибка"))
     return redirect(url_for("backups_page"))
 
+@app.route("/backups/download/<path:name>")
+@manager_only
+def backups_download(name):
+    if "/" in name or "\\" in name or not name.endswith(".zip"): abort(404)
+    p = BACKUP_DIR / name
+    if not p.is_file() or p.parent != BACKUP_DIR: abort(404)
+    return send_file(p, as_attachment=True)
+
 @app.route("/backups/restore", methods=["POST"])
 @manager_only
 def backups_restore():
@@ -4418,6 +4426,8 @@ def settings_firewall():
 # ---------- приложение на телефон: QR-коды и HTTPS-туннель ----------
 TUNNEL_FILE = DATA_ROOT / "tunnel.json"
 TUNNEL_AUTO_FILE = DATA_ROOT / "tunnel_auto.txt"
+TUNNEL_NAMED_FILE = DATA_ROOT / "tunnel_named.json"
+TUNNEL_LAST_OK_FILE = DATA_ROOT / "tunnel_last_ok.txt"
 _TUNNEL = {"proc": None, "url": "", "error": "", "kind": "", "want": False,
            "downloading": False, "watch": False}
 _TUNNEL_LOCK = threading.Lock()
@@ -4463,6 +4473,45 @@ def tunnel_file_write(url):
         TUNNEL_FILE.write_text(json.dumps({"url": url, "at": iso_now()}, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
+
+def tunnel_named_cfg():
+    """Настройки постоянного адреса: токен именованного туннеля Cloudflare и его адрес."""
+    try:
+        d = json.loads(TUNNEL_NAMED_FILE.read_text(encoding="utf-8"))
+        if isinstance(d, dict):
+            return {"token": str(d.get("token") or "").strip(), "host": str(d.get("host") or "").strip()}
+    except (OSError, ValueError):
+        pass
+    return {"token": "", "host": ""}
+
+def tunnel_named_save(token, host):
+    token = (token or "").strip()
+    host = (host or "").strip().lower()
+    if "://" in host: host = host.split("://", 1)[1]
+    host = host.split("/", 1)[0]
+    if host.startswith("www."): host = host[4:]
+    try:
+        if not token and not host:
+            TUNNEL_NAMED_FILE.unlink(missing_ok=True)
+        else:
+            TUNNEL_NAMED_FILE.write_text(json.dumps({"token": token, "host": host}, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return token, host
+
+def tunnel_last_ok_write(url):
+    try:
+        TUNNEL_LAST_OK_FILE.write_text(json.dumps({"url": url, "at": iso_now()}, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+def tunnel_last_ok_read():
+    try:
+        d = json.loads(TUNNEL_LAST_OK_FILE.read_text(encoding="utf-8"))
+        at, url = d.get("at", ""), d.get("url", "")
+        return f"{fmt_dt(at)}" + (f" ({url})" if url else "")
+    except (OSError, ValueError, AttributeError):
+        return ""
 
 def tunnel_url_ok(url, timeout=6):
     """Адрес туннеля отвечает? Проверяем манифест приложения (короткое ожидание)."""
@@ -4592,7 +4641,18 @@ def _tunnel_launch():
     """Запускает туннель: Cloudflare (надёжнее, сам держит связь), иначе localhost.run через ssh."""
     port = RUN_PORT or int(cfg("PORT", "5000"))
     exe = cloudflared_exe()
-    if exe:
+    named = tunnel_named_cfg()
+    fixed_url = ""
+    if named.get("token"):
+        if not exe:
+            _tunnel_download_start()
+            with _TUNNEL_LOCK: _TUNNEL["error"] = "Скачиваю компонент туннеля для постоянного адреса…"
+            return False
+        _kill_orphan_cloudflared()
+        cmd = [str(exe), "tunnel", "--no-autoupdate", "run", "--token", named["token"]]
+        kind = "cfnamed"
+        if named.get("host"): fixed_url = "https://" + named["host"]
+    elif exe:
         _kill_orphan_cloudflared()
         cmd = [str(exe), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
         kind = "cf"
@@ -4613,10 +4673,13 @@ def _tunnel_launch():
         with _TUNNEL_LOCK: _TUNNEL["error"] = f"Не удалось запустить туннель: {e}"
         return False
     with _TUNNEL_LOCK:
-        _TUNNEL.update(proc=proc, url="", kind=kind, error="Подключаю туннель…")
+        _TUNNEL.update(proc=proc, url=fixed_url, kind=kind, error="" if fixed_url else "Подключаю туннель…")
+    if fixed_url:
+        tunnel_last_ok_write(fixed_url)
+        tunnel_file_write(fixed_url)
     rx = CF_URL_RE if kind == "cf" else LHR_URL_RE
     def reader():
-        found = ""
+        found = fixed_url
         try:
             for line in proc.stdout:
                 if found: continue
@@ -4628,6 +4691,7 @@ def _tunnel_launch():
                         _TUNNEL["url"] = found
                         _TUNNEL["error"] = ""
                 tunnel_file_write(found)
+                tunnel_last_ok_write(found)
         except Exception:
             pass
         finally:
@@ -4655,7 +4719,8 @@ def _tunnel_watch():
             if not want:
                 return
             if proc is None or proc.poll() is not None:
-                if not cloudflared_exe() and not find_ssh():
+                need_cf = bool(tunnel_named_cfg().get("token"))
+                if not cloudflared_exe() and (need_cf or not find_ssh()):
                     if not downloading: _tunnel_download_start()
                     continue
                 if time.time() - last_launch >= 3:
@@ -4704,6 +4769,49 @@ def tunnel_autostart():
     except Exception:
         pass
 
+def _resolve_bg(host, timeout=4):
+    ans = {"ok": False, "ip": ""}
+    def work():
+        try:
+            import socket
+            inf = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            ans["ok"] = True; ans["ip"] = inf[0][4][0]
+        except Exception:
+            pass
+    t = threading.Thread(target=work, daemon=True, name="phone-dns-check")
+    t.start(); t.join(timeout)
+    return ans
+
+def tunnel_diag():
+    """Проверка связи для страницы «Приложение на телефон»: интернет, DNS, туннель, адрес."""
+    res = []
+    ok = False
+    try:
+        import socket
+        with socket.create_connection(("api.github.com", 443), timeout=4): ok = True
+    except Exception:
+        pass
+    res.append({"name": "Интернет", "ok": ok,
+                "text": "Соединение с интернетом есть" if ok else "Нет соединения с интернетом (мешает VPN или брандмауэр)"})
+    named = tunnel_named_cfg()
+    host = named.get("host") or "trycloudflare.com"
+    dns = _resolve_bg(host, 4)
+    res.append({"name": "DNS", "ok": dns["ok"],
+                "text": (f"Адрес {host} найден: {dns['ip']}" if dns["ok"] else f"Не удалось найти {host}. Проверьте VPN или DNS")})
+    exe = cloudflared_exe()
+    res.append({"name": "Компонент Cloudflare", "ok": bool(exe),
+                "text": (f"Найден: {exe}" if exe else "Не скачан. Он скачается сам при включении туннеля")})
+    st = tunnel_status()
+    alive = bool(st.get("on") or st.get("busy"))
+    res.append({"name": "Туннель", "ok": alive,
+                "text": ("Включён: " + st["url"]) if st.get("on") else (st.get("note") or "Выключен")})
+    if st.get("on") and st.get("url"):
+        url_ok = _tunnel_url_ok_bg(st["url"], 5)
+        if url_ok: tunnel_last_ok_write(st["url"])
+        res.append({"name": "Адрес из интернета", "ok": url_ok,
+                    "text": "Адрес отвечает" if url_ok else "Адрес не отвечает. Подождите минуту или перезапустите туннель"})
+    return res
+
 def phone_links():
     """Адреса для телефона: HTTPS-туннель (установка приложения) и Wi-Fi (открыть в браузере)."""
     net, tun = network_info(), tunnel_status()
@@ -4727,7 +4835,45 @@ def request_is_computer():
 def settings_phone_page():
     links, net, tun = phone_links()
     return render("settings_phone", links=links, net=net, tun=tun,
-                  ssh_ok=bool(find_ssh()), local=request_is_computer())
+                  ssh_ok=bool(find_ssh()), local=request_is_computer(),
+                  named=tunnel_named_cfg(), last_ok=tunnel_last_ok_read(), diag=[])
+
+@app.route("/settings/phone/diag", methods=["POST"])
+@manager_only
+def settings_phone_diag():
+    links, net, tun = phone_links()
+    diag = tunnel_diag()
+    return render("settings_phone", links=links, net=net, tun=tun,
+                  ssh_ok=bool(find_ssh()), local=request_is_computer(),
+                  named=tunnel_named_cfg(), last_ok=tunnel_last_ok_read(), diag=diag)
+
+@app.route("/settings/phone/named", methods=["POST"])
+@manager_only
+def settings_phone_named():
+    back = redirect(url_for("settings_phone_page"))
+    if not request_is_computer():
+        flash("Постоянный адрес можно настроить только в окне программы на компьютере")
+        return back
+    if request.form.get("clear"):
+        tunnel_named_save("", "")
+        flash("Постоянный адрес отключён. Используется бесплатный адрес Cloudflare")
+    else:
+        token = (request.form.get("token") or "").strip()
+        host = (request.form.get("host") or "").strip()
+        old = tunnel_named_cfg()
+        if token and not host:
+            flash("Укажите адрес сайта, который подключён к туннелю (например, orders.example.ru)")
+            return back
+        if not token: token = old.get("token", "")
+        if not token:
+            flash("Укажите токен туннеля Cloudflare")
+            return back
+        token, host = tunnel_named_save(token, host)
+        flash(f"Постоянный адрес сохранён: https://{host}")
+        if _TUNNEL.get("want"):
+            tunnel_stop(keep_auto=True)
+            tunnel_start()
+    return back
 
 @app.route("/settings/phone/qr.png")
 @manager_only
@@ -5481,6 +5627,48 @@ def order_quick(oid):
     else:
         abort(400)
     return redirect(url_for("order", oid=oid) + "#order-summary")
+
+@app.route("/order/<int:oid>/rollback/<int:aid>", methods=["POST"])
+@manager_only
+def order_rollback(oid, aid):
+    """Возвращает прежнее значение поля заказа из журнала изменений."""
+    o = get_order(oid)
+    a = db().execute("SELECT * FROM audit WHERE id=? AND entity='order' AND entity_id=? AND action IN ('status','edit')",
+                     (aid, oid)).fetchone()
+    if not a: abort(404)
+    old = a["old_value"] or ""
+    if o["archived"]:
+        flash("Заказ в архиве. Сначала восстановите его."); return redirect(url_for("order", oid=oid))
+    if a["action"] == "status":
+        if old not in STATUSES: abort(400)
+        if old != o["status"]:
+            db().execute("UPDATE orders SET status=?,updated_at=?,completed_at=CASE WHEN ?='Выполнен' THEN COALESCE(completed_at,?) ELSE NULL END WHERE id=?",
+                         (old, iso_now(), old, iso_now(), oid)); db().commit()
+            audit("status", "order", oid, o["status"], old, note=f"откат изменения #{aid}")
+            flash(f"Статус возвращён: {old}")
+    elif a["note"] == "название":
+        val = old or "Без названия"
+        db().execute("UPDATE orders SET title=?,updated_at=? WHERE id=?", (val, iso_now(), oid)); db().commit()
+        audit("edit", "order", oid, o["title"], val, note=f"откат изменения #{aid}")
+        flash("Название возвращено")
+    elif a["note"] == "срок":
+        val = "" if old in ("—", "") else old
+        db().execute("UPDATE orders SET deadline=?,updated_at=? WHERE id=?", (val, iso_now(), oid)); db().commit()
+        audit("edit", "order", oid, o["deadline"] or "—", val or "—", note=f"откат изменения #{aid}")
+        flash("Срок возвращён")
+    elif a["note"] == "исполнитель":
+        uid = None
+        if old and old != "—":
+            r = db().execute("SELECT id FROM users WHERE full_name=? ORDER BY id LIMIT 1", (old,)).fetchone()
+            uid = r["id"] if r else None
+        db().execute("UPDATE orders SET assignee_id=?,updated_at=? WHERE id=?", (uid, iso_now(), oid)); db().commit()
+        audit("edit", "order", oid, "—", old or "—", note=f"откат изменения #{aid}")
+        flash("Исполнитель возвращён")
+    else:
+        flash("Это изменение нельзя вернуть автоматически")
+        return redirect(url_for("order", oid=oid) + "#history")
+    search_index_order(get_order(oid))
+    return redirect(url_for("order", oid=oid) + "#history")
 
 @app.route("/order/<int:oid>/task/add", methods=["POST"])
 def task_add(oid):
@@ -8789,9 +8977,9 @@ def api_notif():
     try: sync_notifications(g.user)
     except Exception: pass
     n = db().execute("SELECT COUNT(*) FROM notifications WHERE user_id=? AND read=0", (g.user["id"],)).fetchone()[0]
-    last = db().execute("SELECT title FROM notifications WHERE user_id=? AND read=0 ORDER BY id DESC LIMIT 1",
+    last = db().execute("SELECT title, link FROM notifications WHERE user_id=? AND read=0 ORDER BY id DESC LIMIT 1",
                         (g.user["id"],)).fetchone()
-    return {"n": n, "title": last["title"] if last else ""}
+    return {"n": n, "title": last["title"] if last else "", "link": last["link"] if last else ""}
 
 # ---------- оформление ----------
 

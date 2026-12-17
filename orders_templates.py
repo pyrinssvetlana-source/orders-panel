@@ -193,6 +193,8 @@ input[type=checkbox],input[type=radio]{width:auto}.chk{display:flex;gap:8px;alig
 body.noscroll{overflow:hidden}
 @media(max-width:700px){ #v-body{padding:6px 0}.v-nav{width:36px}.fitem .fmeta{max-width:44vw}}
 .taskwrap{position:relative;display:inline-block}
+.mquick{display:none}
+@media(max-width:760px){.mquick{display:flex;gap:8px;position:sticky;bottom:8px;z-index:30;background:#2b3035;padding:8px;border:1px solid var(--line);border-radius:14px;margin:10px 0;flex-wrap:wrap;box-shadow:0 4px 18px rgba(0,0,0,.35)}.mquick form{display:inline;margin:0;flex:1 1 auto}.mquick button,.mquick a{width:100%;text-align:center;margin:0;padding:9px 10px;font-size:13px;border-radius:10px;text-decoration:none;background:linear-gradient(180deg,#373c42,#282c30);color:var(--ink);border:1px solid rgba(255,255,255,.07);font-weight:600}}
 .taskbtn{margin:0;padding:6px 12px;background:transparent;color:var(--ink);border:1px solid var(--line);border-radius:6px;font-weight:600;cursor:pointer;display:flex;gap:6px;align-items:center}
 .taskbtn:hover{background:var(--bg)}
 .taskpop{display:none;position:absolute;right:0;top:calc(100% + 6px);min-width:360px;max-width:560px;max-height:85vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 28px rgba(0,0,0,.25);z-index:30;padding:12px 14px;font-size:13px;line-height:1.5}
@@ -773,6 +775,7 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
   <p class="mute">Панель заказов устанавливается на телефон как приложение. Оно открывает ту же программу и ту же базу: заказы, клиенты, задачи и файлы всегда совпадают с компьютером. Установить приложение можно только с адреса <b>https://…</b>.</p>
   {% if tun.on %}
   {% if tun.note %}<div class="alert">{{ tun.note }}</div>{% endif %}
+  {% if last_ok %}<p class="mute" style="margin:0 0 6px">Последняя успешная связь: {{ last_ok }}</p>{% endif %}
   <div class="alert soon">HTTPS-туннель включён. Пока он работает, панель доступна из интернета по адресу ниже. Защита — вход по логину и паролю. Выключайте туннель, когда он не нужен.</div>
   <p style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:12px 0">
     <img src="{{ url_for('settings_phone_qr', u=tun.url) }}" alt="QR-код для установки приложения" width="180" height="180" style="background:#fff;padding:8px;border-radius:10px;flex:none">
@@ -809,6 +812,24 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
   <p class="mute" style="margin-top:10px">Приложение работает, пока включены компьютер и программа. Если компьютер выключен, телефон покажет страницу «Нет сети».</p>
 </div>
 </div><div>
+<div class="box"><h2>Проверка связи и постоянный адрес</h2>
+  <form method="post" action="{{ url_for('settings_phone_diag') }}" style="margin-bottom:8px"><button>Проверить соединение</button></form>
+  {% if diag %}<table><tr><th>Проверка</th><th>Итог</th><th>Что делать</th></tr>
+  {% for d in diag %}<tr><td>{{ d.name }}</td><td>{{ '✔' if d.ok else '✖' }}</td><td class="mute">{{ d.text }}</td></tr>{% endfor %}</table>{% endif %}
+  {% if last_ok %}<p class="mute" style="margin:6px 0 0">Последняя успешная связь: {{ last_ok }}</p>{% endif %}
+  <details style="margin-top:10px"{% if named.token and not tun.on %} open{% endif %}><summary style="cursor:pointer">Постоянный адрес (необязательно, нужен свой домен Cloudflare)</summary>
+  <p class="mute">Если у вас есть домен на Cloudflare, создайте там именованный туннель на этот компьютер, направьте его на адрес http://127.0.0.1:{{ net.port }} и скопируйте сюда токен и адрес сайта. Тогда адрес не будет меняться после перезапуска программы, а приложение на телефоне установится один раз.</p>
+  {% if local %}
+  <form method="post" action="{{ url_for('settings_phone_named') }}">
+    <label>Токен туннеля Cloudflare</label><input name="token" value="{{ named.token }}" placeholder="eyJhIjoi...">
+    <label>Постоянный адрес сайта</label><input name="host" value="{{ named.host }}" placeholder="orders.example.ru">
+    <p class="mute" style="margin:4px 0 4px">Сейчас: {{ ('https://' ~ named.host) if named.host else 'не задан' }}</p>
+    <button>Сохранить постоянный адрес</button>
+    {% if named.token or named.host %}<button name="clear" value="1" class="ghost" style="color:var(--ink);margin-top:6px" onclick="return confirm('Отключить постоянный адрес?')">Отключить постоянный адрес</button>{% endif %}
+  </form>
+  {% else %}<p class="mute">Настраивается только в окне программы на компьютере.</p>{% endif %}
+  </details>
+</div>
 <div class="box"><h2>Дома по Wi-Fi</h2>
   {% set lan_links = links|selectattr('kind', 'equalto', 'lan')|list %}
   {% if net.lan and lan_links %}
@@ -1050,7 +1071,7 @@ ab.onclick=async function(){var r=await window.pywebview.api.pick_folder();if(r)
   <p class="mute">Перед каждым обновлением программы снимок создаётся автоматически.</p>
   {% if items %}<table><tr><th>Файл</th><th>Размер</th><th>Дата</th><th></th></tr>
   {% for it in items %}<tr><td>{{ it.name }}</td><td>{{ it.size }}</td><td>{{ it.mtime }}</td>
-    <td><form method="post" action="{{ url_for('backups_restore') }}" style="display:inline"><input type="hidden" name="name" value="{{ it.name }}"><button class="ghost">Восстановить</button></form></td></tr>{% endfor %}</table>
+    <td><a class="tab" href="{{ url_for('backups_download', name=it.name) }}" title="Скачать снимок на компьютер">⬇ Скачать</a> <form method="post" action="{{ url_for('backups_restore') }}" style="display:inline"><input type="hidden" name="name" value="{{ it.name }}"><button class="ghost">Восстановить</button></form></td></tr>{% endfor %}</table>
   {% else %}<div class="empty">Снимков пока нет.</div>{% endif %}
 </div>
 
@@ -1191,7 +1212,7 @@ tick();
     <label>Имя / компания</label><input name="name" required><label>Телефон</label><input name="phone">
     <label>E-mail</label><input name="email">
     <label>Telegram (@ник или номер)</label><input name="telegram" placeholder="@username"><label>WhatsApp (номер)</label><input name="whatsapp" placeholder="+90 555 000 00 00"><label>Заметки</label><textarea name="notes" rows="3"></textarea>
-    <label>Фото клиента</label><input type="file" name="photo" accept="image/*">
+    <label>Фото клиента</label><input type="file" name="photo" accept="image/*" capture="environment">
     <label class="chk"><input type="checkbox" name="regular"> Постоянный клиент</label><button>Добавить</button></form>
 </div>
 
@@ -1218,7 +1239,7 @@ tick();
   <div>
     <form class="box" method="post" action="{{ url_for('client_edit', cid=c.id) }}" enctype="multipart/form-data"><h2>Клиент №{{ c.id }}</h2>
       {{ cphoto(c, 'ph') }}{% if c.photo %}<label class="chk"><input type="checkbox" name="remove_photo"> Удалить фото</label>{% endif %}
-      <label>{{ 'Заменить фото' if c.photo else 'Фото клиента' }}</label><input type="file" name="photo" accept="image/*">
+      <label>{{ 'Заменить фото' if c.photo else 'Фото клиента' }}</label><input type="file" name="photo" accept="image/*" capture="environment">
       <label>Имя / компания</label><input name="name" value="{{ c.name }}" required><label>Телефон</label><input name="phone" value="{{ c.phone or '' }}">
       <label>E-mail</label><input name="email" value="{{ c.email or '' }}">
       <label>Telegram (@ник или номер)</label><input name="telegram" value="{{ c.telegram or '' }}"><label>WhatsApp (номер)</label><input name="whatsapp" value="{{ c.whatsapp or '' }}">
@@ -1347,7 +1368,7 @@ tick();
     </div>
     <div id="newClientBlock">
     <label>Или новый клиент</label><input name="new_client" placeholder="Имя / компания" value="{{ draft.get('new_client','') }}"><input name="new_phone" placeholder="Телефон" style="margin-top:6px" value="{{ draft.get('new_phone','') }}">
-    <label>Фото нового клиента</label><input type="file" name="new_photo" accept="image/*">
+    <label>Фото нового клиента</label><input type="file" name="new_photo" accept="image/*" capture="environment">
     <label class="chk"><input type="checkbox" name="new_regular" {{ 'checked' if draft.get('new_regular') }}> Постоянный клиент</label>
     </div>
     <label>Исполнитель</label><select name="assignee"><option value="">Не назначен</option>{% for e in execs %}<option value="{{ e.id }}" {{ 'selected' if draft.get('assignee')|string == e.id|string }}>{{ e.full_name }}</option>{% endfor %}</select>
@@ -1712,6 +1733,14 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
     </div>
   </div>
 </div>
+{% if not o.archived and user.role != 'viewer' %}
+<div class="mquick" aria-label="Быстрые действия">
+  {% for s in quick_statuses if s != o.status %}<form method="post" action="{{ url_for('order_quick', oid=o.id) }}"><input type="hidden" name="field" value="status"><input type="hidden" name="value" value="{{ s }}"><button title="Перевести заказ в статус «{{ s }}»">→ {{ s }}</button></form>{% endfor %}
+  {% if cl and cl.phone %}<a href="tel:{{ cl.phone }}">📞 Позвонить</a>{% endif %}
+  <a href="#msg" onclick="var b=document.getElementById('msgbtn');if(b)b.click();return false">💬 Клиенту</a>
+  <a href="#sec-material">📷 Фото</a>
+</div>
+{% endif %}
 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;flex-wrap:wrap">
   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
     <p style="margin:0"><a href="{{ url_for('index') }}">← Все заказы</a></p>
@@ -2135,8 +2164,8 @@ tick();setInterval(tick,1000);})();
     </div>
     <div class="box" style="margin-top:16px"><h2>История изменений</h2>
       {% if mgr %}<p style="margin:0 0 8px"><a href="{{ url_for('audit_page', entity='order', eid=o.id) }}">Весь журнал по заказу →</a></p>{% endif %}
-      {% if audit_rows %}<div class="wrap"><table><tr><th>Когда</th><th>Кто</th><th>Действие</th><th>Было → стало</th><th>Примечание</th></tr>
-      {% for a in audit_rows %}<tr><td class="mute" style="white-space:nowrap">{{ a.at }}</td><td>{{ a.username or '—' }}</td><td>{{ a.action }}</td><td class="mute">{{ a.old_value or '' }}{% if a.new_value %} → {{ a.new_value }}{% endif %}</td><td class="mute">{{ a.note or '' }}</td></tr>{% endfor %}</table></div>
+      {% if audit_rows %}<div class="wrap"><table><tr><th>Когда</th><th>Кто</th><th>Действие</th><th>Было → стало</th><th>Примечание</th><th></th></tr>
+      {% for a in audit_rows %}<tr><td class="mute" style="white-space:nowrap">{{ a.at }}</td><td>{{ a.username or '—' }}</td><td>{{ a.action }}</td><td class="mute">{{ a.old_value or '' }}{% if a.new_value %} → {{ a.new_value }}{% endif %}</td><td class="mute">{{ a.note or '' }}</td><td>{% if mgr and not o.archived and a.action == 'status' or (mgr and not o.archived and a.action == 'edit' and a.note in ('название','срок','исполнитель')) %}<form method="post" action="{{ url_for('order_rollback', oid=o.id, aid=a.id) }}" style="display:inline;margin:0" onsubmit="return confirm('Вернуть прежнее значение?')"><button class="ghost" style="padding:2px 8px;font-size:12px;margin:0" title="Вернуть значение «{{ a.old_value or '—' }}»">↩ Вернуть</button></form>{% endif %}</td></tr>{% endfor %}</table></div>
       {% else %}<div class="empty">Изменений пока нет.</div>{% endif %}
     </div>
   </div>
@@ -2145,13 +2174,19 @@ tick();setInterval(tick,1000);})();
 </main>
 {% if user %}<script>
 (function(){
+ function bar(on){var b=document.getElementById('offbar');if(!b){b=document.createElement('div');b.id='offbar';b.style.cssText='position:fixed;left:0;right:0;bottom:0;z-index:9999;background:#8a5a00;color:#fff;text-align:center;padding:10px 14px;font:600 14px system-ui';document.body.appendChild(b)}b.textContent='Нет сети. Показаны сохранённые страницы. Связь восстановится — страница обновится сама.';b.style.display=on?'block':'none'}
+ if(!navigator.onLine)bar(true);
+ window.addEventListener('offline',function(){bar(true)});
+ window.addEventListener('online',function(){location.reload()});
+})();
+(function(){
  if(!('Notification' in window))return;
  var KEY='notif_last',last=null;try{last=localStorage.getItem(KEY)}catch(e){}
  function poll(){if(document.hidden)return;
   fetch('/api/notif',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
    if(!j||typeof j.n!=='number')return;
    if(last!==null&&j.n>Number(last)&&Notification.permission==='granted'&&j.title){
-    try{new Notification('Панель заказов',{body:j.title,tag:'orders'})}catch(e){}}
+    try{var nn=new Notification('Панель заказов',{body:j.title,tag:'orders'});nn.onclick=function(){window.focus();if(j.link)window.location.href=j.link;nn.close()}}catch(e){}}
    last=j.n;try{localStorage.setItem(KEY,String(last))}catch(e){}}).catch(function(){})}
  setTimeout(poll,3000);setInterval(poll,60000);
  window.askNotify=function(){if(Notification.permission!=='granted')Notification.requestPermission().then(function(p){if(p==='granted')poll()});else alert('Уведомления уже включены')};
