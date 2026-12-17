@@ -193,8 +193,26 @@ input[type=checkbox],input[type=radio]{width:auto}.chk{display:flex;gap:8px;alig
 body.noscroll{overflow:hidden}
 @media(max-width:700px){ #v-body{padding:6px 0}.v-nav{width:36px}.fitem .fmeta{max-width:44vw}}
 .taskwrap{position:relative;display:inline-block}
+.hist .hnote{display:none}
 .mquick{display:none}
-@media(max-width:760px){.mquick{display:flex;gap:8px;position:sticky;bottom:8px;z-index:30;background:#2b3035;padding:8px;border:1px solid var(--line);border-radius:14px;margin:10px 0;flex-wrap:wrap;box-shadow:0 4px 18px rgba(0,0,0,.35)}.mquick form{display:inline;margin:0;flex:1 1 auto}.mquick button,.mquick a{width:100%;text-align:center;margin:0;padding:9px 10px;font-size:13px;border-radius:10px;text-decoration:none;background:linear-gradient(180deg,#373c42,#282c30);color:var(--ink);border:1px solid rgba(255,255,255,.07);font-weight:600}}
+@media(max-width:760px){
+  .mquick{display:flex;flex-direction:column;gap:6px;position:sticky;bottom:calc(72px + env(safe-area-inset-bottom));z-index:55;background:#2b3035;padding:8px;border:1px solid var(--line);border-radius:14px;margin:10px 0 4px;box-shadow:0 4px 18px rgba(0,0,0,.35)}
+  .mquick .mq-row{display:flex;gap:6px;align-items:stretch}
+  .mquick .mq-row form{display:flex;flex:1 1 0;min-width:0;margin:0}
+  .mquick .mq-row a{flex:1 1 0;min-width:0}
+  .mquick button,.mquick a{width:100%;min-width:0;text-align:center;margin:0;padding:8px 4px;font-size:12.5px;line-height:1.15;border-radius:10px;text-decoration:none;background:linear-gradient(180deg,#373c42,#282c30);color:var(--ink);border:1px solid rgba(255,255,255,.07);font-weight:600;white-space:normal;overflow-wrap:anywhere}
+  .hist .wrap{overflow:visible}
+  .hist table{min-width:0;width:100%}
+  .hist table tr:first-child{display:none}
+  .hist table tr{display:block;padding:8px 0;border-bottom:1px solid var(--line)}
+  .hist table tr:last-child{border-bottom:0}
+  .hist table td{display:block;border:0;padding:2px 0;text-align:left;white-space:normal}
+  .hist table td:nth-child(3){font-weight:600}
+  .hist table td:nth-child(4)::before{content:"Изменение: ";color:var(--mute)}
+  .hist table .hnote{display:inline}
+  .hist table td:last-child{padding-top:6px}
+  .hist table td button{padding:6px 14px!important;font-size:13px!important}
+}
 .taskbtn{margin:0;padding:6px 12px;background:transparent;color:var(--ink);border:1px solid var(--line);border-radius:6px;font-weight:600;cursor:pointer;display:flex;gap:6px;align-items:center}
 .taskbtn:hover{background:var(--bg)}
 .taskpop{display:none;position:absolute;right:0;top:calc(100% + 6px);min-width:360px;max-width:560px;max-height:85vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 28px rgba(0,0,0,.25);z-index:30;padding:12px 14px;font-size:13px;line-height:1.5}
@@ -1735,10 +1753,14 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
 </div>
 {% if not o.archived and user.role != 'viewer' %}
 <div class="mquick" aria-label="Быстрые действия">
+  <div class="mq-row">
   {% for s in quick_statuses if s != o.status %}<form method="post" action="{{ url_for('order_quick', oid=o.id) }}"><input type="hidden" name="field" value="status"><input type="hidden" name="value" value="{{ s }}"><button title="Перевести заказ в статус «{{ s }}»">→ {{ s }}</button></form>{% endfor %}
+  </div>
+  <div class="mq-row">
   {% if cl and cl.phone %}<a href="tel:{{ cl.phone }}">📞 Позвонить</a>{% endif %}
   <a href="#msg" onclick="var b=document.getElementById('msgbtn');if(b)b.click();return false">💬 Клиенту</a>
   <a href="#sec-material">📷 Фото</a>
+  </div>
 </div>
 {% endif %}
 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;flex-wrap:wrap">
@@ -2162,10 +2184,10 @@ tick();setInterval(tick,1000);})();
       <form method="post" action="{{ url_for('checklist_init', oid=o.id) }}"><button>Добавить чек-лист готовности</button></form>
       {% else %}<p class="mute">Чек-лист не заполнен.</p>{% endif %}
     </div>
-    <div class="box" style="margin-top:16px"><h2>История изменений</h2>
+    <div class="box hist" style="margin-top:16px"><h2>История изменений</h2>
       {% if mgr %}<p style="margin:0 0 8px"><a href="{{ url_for('audit_page', entity='order', eid=o.id) }}">Весь журнал по заказу →</a></p>{% endif %}
       {% if audit_rows %}<div class="wrap"><table><tr><th>Когда</th><th>Кто</th><th>Действие</th><th>Было → стало</th><th>Примечание</th><th></th></tr>
-      {% for a in audit_rows %}<tr><td class="mute" style="white-space:nowrap">{{ a.at }}</td><td>{{ a.username or '—' }}</td><td>{{ a.action }}</td><td class="mute">{{ a.old_value or '' }}{% if a.new_value %} → {{ a.new_value }}{% endif %}</td><td class="mute">{{ a.note or '' }}</td><td>{% if mgr and not o.archived and a.action == 'status' or (mgr and not o.archived and a.action == 'edit' and a.note in ('название','срок','исполнитель')) %}<form method="post" action="{{ url_for('order_rollback', oid=o.id, aid=a.id) }}" style="display:inline;margin:0" onsubmit="return confirm('Вернуть прежнее значение?')"><button class="ghost" style="padding:2px 8px;font-size:12px;margin:0" title="Вернуть значение «{{ a.old_value or '—' }}»">↩ Вернуть</button></form>{% endif %}</td></tr>{% endfor %}</table></div>
+      {% for a in audit_rows %}<tr><td class="mute" style="white-space:nowrap">{{ a.at }}</td><td>{{ a.username or '—' }}</td><td>{{ a.action }}</td><td class="mute">{{ a.old_value or '' }}{% if a.new_value %} → {{ a.new_value }}{% endif %}</td><td class="mute">{% if a.note %}<span class="hnote">Примечание: </span>{{ a.note }}{% endif %}</td><td>{% if mgr and not o.archived and a.action == 'status' or (mgr and not o.archived and a.action == 'edit' and a.note in ('название','срок','исполнитель')) %}<form method="post" action="{{ url_for('order_rollback', oid=o.id, aid=a.id) }}" style="display:inline;margin:0" onsubmit="return confirm('Вернуть прежнее значение?')"><button class="ghost" style="padding:2px 8px;font-size:12px;margin:0" title="Вернуть значение «{{ a.old_value or '—' }}»">↩ Вернуть</button></form>{% endif %}</td></tr>{% endfor %}</table></div>
       {% else %}<div class="empty">Изменений пока нет.</div>{% endif %}
     </div>
   </div>
