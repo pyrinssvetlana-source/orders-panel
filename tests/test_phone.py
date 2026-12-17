@@ -71,6 +71,27 @@ class PhonePageTests(unittest.TestCase):
             r = self.client.get("/settings/phone/qr.png?u=https://evil.example")
             self.assertEqual(r.status_code, 404)
 
+    def test_status_busy_while_starting(self):
+        with patch.dict(appmod._TUNNEL, {"proc": None, "url": "", "want": True, "dead": 0,
+                                           "error": "", "downloading": False, "kind": ""}):
+            st = appmod.tunnel_status()
+        self.assertFalse(st["on"])
+        self.assertTrue(st["busy"])
+        self.assertTrue(st["note"])
+
+    def test_service_worker_retries_navigation(self):
+        r = self.client.get("/sw.js")
+        self.assertEqual(r.status_code, 200)
+        js = r.get_data(as_text=True)
+        self.assertIn("orders-v4", js)
+        self.assertIn("retry(r,1200)", js)
+        self.assertIn("caches.match('/offline')", js)
+
+    def test_offline_page_auto_reloads(self):
+        r = self.client.get("/offline")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("location.replace('/')", r.get_data(as_text=True))
+
     def test_manifest_has_app_fields(self):
         r = self.client.get("/manifest.webmanifest")
         self.assertEqual(r.status_code, 200)

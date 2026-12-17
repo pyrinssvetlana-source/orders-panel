@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.27.0"
+APP_VERSION = "3.27.1"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -1939,16 +1939,17 @@ def pwa_icon(size):
 
 @app.route("/offline")
 def pwa_offline():
-    return simple_page("Нет сети", "<p>Программа не может связаться с компьютером. Проверьте, что панель запущена и связь восстановилась.</p><p><a href='/'>Попробовать снова</a></p>")
+    return simple_page("Нет сети", "<p>Программа не может связаться с компьютером. Проверьте, что панель запущена и связь восстановилась. Страница сама обновится, когда связь появится.</p><p><a href='/'>Попробовать снова</a></p><script>setTimeout(function(){location.replace('/')},5000)</script>")
 
 @app.route("/sw.js")
 def pwa_sw():
     from flask import Response
-    js = """const CACHE='orders-v3';
+    js = """const CACHE='orders-v4';
 self.addEventListener('install',function(e){e.waitUntil(caches.open(CACHE).then(function(c){return c.addAll(['/offline','/manifest.webmanifest','/icon-192.png','/icon-512.png']);}));self.skipWaiting();});
 self.addEventListener('activate',function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==CACHE;}).map(function(k){return caches.delete(k);}));}));self.clients.claim();});
+function retry(u,t){return fetch(u).catch(function(){return new Promise(function(ok){setTimeout(ok,t);}).then(function(){return fetch(u);});});}
 self.addEventListener('fetch',function(e){var r=e.request;if(r.method!=='GET')return;
-if(r.mode==='navigate'){e.respondWith(fetch(r).catch(function(){return caches.match('/offline');}));return;}  // страницы не кэшируем: иначе после обновления видна старая версия и старый токен формы
+if(r.mode==='navigate'){e.respondWith(retry(r,1200).catch(function(){return retry(r,2500);}).catch(function(){return caches.match('/offline');}));return;}  // страницы не кэшируем: иначе после обновления видна старая версия и старый токен формы
 e.respondWith(fetch(r).then(function(res){if(res.ok&&r.url.indexOf(self.location.origin)===0){var c=res.clone();caches.open(CACHE).then(function(ca){ca.put(r,c);});}return res;}).catch(function(){return caches.match(r);}));});
 """
     return Response(js, mimetype="application/javascript")
@@ -4416,9 +4417,16 @@ def settings_firewall():
 
 # ---------- приложение на телефон: QR-коды и HTTPS-туннель ----------
 TUNNEL_FILE = DATA_ROOT / "tunnel.json"
-_TUNNEL = {"proc": None, "url": "", "error": ""}
+TUNNEL_AUTO_FILE = DATA_ROOT / "tunnel_auto.txt"
+_TUNNEL = {"proc": None, "url": "", "error": "", "kind": "", "want": False,
+           "downloading": False, "watch": False}
 _TUNNEL_LOCK = threading.Lock()
+CF_URL_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com")
 LHR_URL_RE = re.compile(r"https://[a-z0-9][a-z0-9.-]*\.lhr\.life")
+CF_DOWNLOAD_URLS = (
+    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe",
+    "https://ghfast.top/https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-windows-amd64.exe",
+)
 
 def find_ssh():
     """Путь к ssh.exe (в Windows 10/11 это компонент «Клиент OpenSSH»)."""
@@ -4426,6 +4434,16 @@ def find_ssh():
     if found: return found
     p = Path(r"C:\Windows\System32\OpenSSH\ssh.exe")
     return str(p) if p.exists() else None
+
+def cloudflared_exe():
+    """Найден ли компонент туннеля Cloudflare (скачивается один раз, ~55 МБ)."""
+    for p in (DATA_ROOT / "tools" / "cloudflared.exe", BASE / "tools" / "cloudflared.exe",
+              BASE / "cloudflared.exe"):
+        try:
+            if p.is_file() and p.stat().st_size > 10_000_000: return p
+        except OSError:
+            pass
+    return None
 
 def tunnel_file_clear():
     try: TUNNEL_FILE.unlink(missing_ok=True)
@@ -4446,41 +4464,39 @@ def tunnel_file_write(url):
     except OSError:
         pass
 
-def tunnel_url_ok(url):
+def tunnel_url_ok(url, timeout=6):
     """Адрес туннеля отвечает? Проверяем манифест приложения (короткое ожидание)."""
     try:
         import urllib.request
-        with urllib.request.urlopen(url.rstrip("/") + "/manifest.webmanifest", timeout=2) as r:
+        with urllib.request.urlopen(url.rstrip("/") + "/manifest.webmanifest", timeout=timeout) as r:
             return r.status == 200
     except Exception:
         return False
 
-def tunnel_status():
-    """Состояние HTTPS-туннеля: встроенного (из программы) или внешнего (start_https.bat)."""
-    with _TUNNEL_LOCK:
-        proc, url, err = _TUNNEL["proc"], _TUNNEL["url"], _TUNNEL["error"]
-        alive = proc is not None and proc.poll() is None
-    if alive and url:
-        return {"on": True, "url": url, "source": "program", "note": ""}
-    if alive and not url:
-        return {"on": False, "url": "", "source": "program",
-                "note": err or "Туннель запускается. Подождите несколько секунд и обновите страницу."}
-    if proc is not None and not alive:
-        with _TUNNEL_LOCK:
-            if _TUNNEL["proc"] is proc: _TUNNEL["proc"] = None
-    d = tunnel_file_read()
-    if d:
-        url = d["url"]
-        if tunnel_url_ok(url):
-            return {"on": True, "url": url, "source": "helper", "note": ""}
-        tunnel_file_clear()                       # файл остался от закрытого окна
-    return {"on": False, "url": "", "source": "", "note": ""}
+def _tunnel_url_ok_bg(url, timeout=6):
+    """Проверка адреса в отдельном потоке: DNS иногда зависает, страница ждать не должна."""
+    res = {"ok": False}
+    def work():
+        res["ok"] = tunnel_url_ok(url, timeout)
+    t = threading.Thread(target=work, daemon=True, name="phone-tunnel-check")
+    t.start(); t.join(timeout + 2)
+    return bool(res["ok"])
 
-def tunnel_stop():
-    """Останавливает встроенный HTTPS-туннель и убирает его адрес."""
-    with _TUNNEL_LOCK:
-        proc = _TUNNEL["proc"]
-        _TUNNEL.update(proc=None, url="", error="")
+def _tunnel_auto_set(on):
+    """Запоминает, что туннель был включён: при следующем запуске программы включится сам."""
+    try:
+        if on: TUNNEL_AUTO_FILE.write_text("1", encoding="utf-8")
+        else: TUNNEL_AUTO_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+def tunnel_auto_on():
+    try:
+        return TUNNEL_AUTO_FILE.read_text(encoding="utf-8").strip() == "1"
+    except OSError:
+        return False
+
+def _tunnel_kill(proc):
     if proc is None: return
     try:
         if proc.poll() is None:
@@ -4493,57 +4509,200 @@ def tunnel_stop():
         if proc.stdout: proc.stdout.close()
     except Exception:
         pass
+
+def _kill_orphan_cloudflared():
+    """Убирает cloudflared.exe, оставшийся от прошлого запуска программы."""
+    if os.name != "nt": return
+    try:
+        subprocess.run(["taskkill", "/F", "/IM", "cloudflared.exe"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=6, creationflags=NOWIN)
+    except Exception:
+        pass
+
+def _tunnel_download_start():
+    """Скачивает cloudflared.exe в фоне (один раз)."""
+    with _TUNNEL_LOCK:
+        if _TUNNEL["downloading"]: return
+        _TUNNEL["downloading"] = True
+    def work():
+        ok = False
+        dest = DATA_ROOT / "tools" / "cloudflared.exe"
+        tmp = dest.with_suffix(".part")
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            import urllib.request
+            for url in CF_DOWNLOAD_URLS:
+                try:
+                    with urllib.request.urlopen(url, timeout=60) as r, tmp.open("wb") as f:
+                        shutil.copyfileobj(r, f)
+                    if tmp.stat().st_size > 10_000_000:
+                        tmp.replace(dest); ok = True; break
+                except Exception:
+                    try: tmp.unlink(missing_ok=True)
+                    except OSError: pass
+        except Exception:
+            ok = False
+        with _TUNNEL_LOCK:
+            _TUNNEL["downloading"] = False
+            if not ok and _TUNNEL["want"] and not find_ssh():
+                _TUNNEL["error"] = "Не удалось скачать компонент туннеля. Проверьте интернет и включите туннель ещё раз."
+    threading.Thread(target=work, daemon=True, name="phone-cf-dl").start()
+
+def tunnel_status():
+    """Состояние HTTPS-туннеля: встроенного (из программы) или внешнего (start_https.bat)."""
+    with _TUNNEL_LOCK:
+        proc, url, err = _TUNNEL["proc"], _TUNNEL["url"], _TUNNEL["error"]
+        want, downloading = _TUNNEL["want"], _TUNNEL["downloading"]
+    alive = proc is not None and proc.poll() is None
+    if alive and url:
+        return {"on": True, "url": url, "source": "program", "note": "", "busy": False}
+    if want or (alive and not url):
+        note = err
+        if not note:
+            note = ("Скачиваю компонент туннеля (один раз, ~55 МБ)…" if downloading
+                    else "Туннель запускается. Подождите несколько секунд и обновите страницу.")
+        return {"on": False, "url": "", "source": "program", "note": note, "busy": True}
+    if proc is not None and not alive:
+        with _TUNNEL_LOCK:
+            if _TUNNEL["proc"] is proc: _TUNNEL["proc"] = None
+    d = tunnel_file_read()
+    if d:
+        url = d["url"]
+        if _tunnel_url_ok_bg(url, timeout=6):
+            return {"on": True, "url": url, "source": "helper", "note": "", "busy": False}
+        tunnel_file_clear()                       # файл остался от закрытого окна
+    return {"on": False, "url": "", "source": "", "note": "", "busy": False}
+
+def tunnel_stop(keep_auto=False):
+    """Останавливает встроенный HTTPS-туннель и убирает его адрес."""
+    with _TUNNEL_LOCK:
+        proc = _TUNNEL["proc"]
+        _TUNNEL.update(proc=None, url="", error="", want=False)
+    if not keep_auto: _tunnel_auto_set(False)
+    _tunnel_kill(proc)
+    _kill_orphan_cloudflared()
     tunnel_file_clear()
 
-def tunnel_start():
-    """Включает HTTPS-туннель localhost.run через ssh. Возвращает (ok, текст)."""
-    ssh = find_ssh()
-    if not ssh:
-        return False, "Не найден ssh.exe. Включите в Windows компонент «Клиент OpenSSH» или запускайте start_https.bat."
+def stop_tunnel():
+    """Вызывается при перезапуске и закрытии программы: туннель закрываем, настройку «включён» сохраняем."""
+    try: tunnel_stop(keep_auto=True)
+    except Exception: pass
+
+def _tunnel_launch():
+    """Запускает туннель: Cloudflare (надёжнее, сам держит связь), иначе localhost.run через ssh."""
     port = RUN_PORT or int(cfg("PORT", "5000"))
-    tunnel_stop()
-    cmd = [ssh, "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15",
-           "-o", "ServerAliveInterval=20", "-o", "ExitOnForwardFailure=yes",
-           "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"]
+    exe = cloudflared_exe()
+    if exe:
+        _kill_orphan_cloudflared()
+        cmd = [str(exe), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
+        kind = "cf"
+    else:
+        ssh = find_ssh()
+        if not ssh:
+            with _TUNNEL_LOCK: _TUNNEL["error"] = "Не найден ssh.exe. Включите в Windows компонент «Клиент OpenSSH»."
+            return False
+        cmd = [ssh, "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15",
+               "-o", "ServerAliveInterval=20", "-o", "ExitOnForwardFailure=yes",
+               "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"]
+        kind = "ssh"
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
                                 errors="replace", bufsize=1, creationflags=NOWIN)
     except OSError as e:
-        return False, f"Не удалось запустить ssh: {e}"
-    ev = threading.Event()
+        with _TUNNEL_LOCK: _TUNNEL["error"] = f"Не удалось запустить туннель: {e}"
+        return False
     with _TUNNEL_LOCK:
-        _TUNNEL.update(proc=proc, url="", error="")
+        _TUNNEL.update(proc=proc, url="", kind=kind, error="Подключаю туннель…")
+    rx = CF_URL_RE if kind == "cf" else LHR_URL_RE
     def reader():
         found = ""
         try:
             for line in proc.stdout:
                 if found: continue
-                m = LHR_URL_RE.search(line or "")
+                m = rx.search(line or "")
                 if not m: continue
                 found = m.group(0)
                 with _TUNNEL_LOCK:
-                    if _TUNNEL["proc"] is proc: _TUNNEL["url"] = found
+                    if _TUNNEL["proc"] is proc:
+                        _TUNNEL["url"] = found
+                        _TUNNEL["error"] = ""
                 tunnel_file_write(found)
-                ev.set()
         except Exception:
             pass
         finally:
-            own = False
             with _TUNNEL_LOCK:
                 if _TUNNEL["proc"] is proc:
-                    _TUNNEL.update(proc=None, url="", error="Туннель закрылся. Включите его снова.")
-                    own = True
-            if own: tunnel_file_clear()
-            ev.set()
+                    _TUNNEL["proc"] = None
+                    _TUNNEL["url"] = ""
+                    if _TUNNEL["want"]:
+                        _TUNNEL["error"] = "Туннель оборвался, переподключаю…"
+            if not _TUNNEL["want"]:
+                tunnel_file_clear()
     threading.Thread(target=reader, daemon=True, name="phone-tunnel").start()
-    ev.wait(timeout=20)
+    return True
+
+def _tunnel_watch():
+    """Сторож туннеля: если процесс туннеля завершился, запускает его снова."""
+    last_launch = 0.0
+    try:
+        while True:
+            time.sleep(5)
+            with _TUNNEL_LOCK:
+                want = _TUNNEL["want"]
+                proc = _TUNNEL["proc"]
+                downloading = _TUNNEL["downloading"]
+            if not want:
+                return
+            if proc is None or proc.poll() is not None:
+                if not cloudflared_exe() and not find_ssh():
+                    if not downloading: _tunnel_download_start()
+                    continue
+                if time.time() - last_launch >= 3:
+                    last_launch = time.time()
+                    _tunnel_launch()
+    finally:
+        with _TUNNEL_LOCK:
+            _TUNNEL["watch"] = False
+
+def _tunnel_watch_start():
+    with _TUNNEL_LOCK:
+        if _TUNNEL["watch"]: return
+        _TUNNEL["watch"] = True
+    threading.Thread(target=_tunnel_watch, daemon=True, name="phone-tunnel-watch").start()
+
+def tunnel_start():
+    """Включает HTTPS-туннель. Возвращает (ok, текст)."""
+    with _TUNNEL_LOCK:
+        old = _TUNNEL["proc"]
+        _TUNNEL.update(want=True, error="")
+    _tunnel_kill(old)
+    _tunnel_auto_set(True)
+    if cloudflared_exe() is None:
+        _tunnel_download_start()
+    if cloudflared_exe() is not None or find_ssh():
+        _tunnel_launch()
+    else:
+        with _TUNNEL_LOCK:
+            _TUNNEL["error"] = "Скачиваю компонент туннеля (один раз, ~55 МБ)…"
+    _tunnel_watch_start()
+    for _ in range(40):                            # ждём адрес до 20 секунд
+        time.sleep(0.5)
+        if tunnel_status().get("on"): break
     st = tunnel_status()
     if st.get("on"):
         return True, "HTTPS-туннель включён. Пока он работает, панель доступна из интернета — выключайте его, когда закончите."
-    if proc.poll() is None:
-        return True, "Туннель запускается. Подождите несколько секунд и обновите страницу."
-    return False, "Не удалось включить туннель: нет связи с localhost.run. Проверьте интернет или запустите start_https.bat."
+    if st.get("busy"):
+        return True, st.get("note") or "Туннель запускается. Подождите несколько секунд и обновите страницу."
+    return False, st.get("note") or "Не удалось включить туннель. Проверьте интернет."
+
+def tunnel_autostart():
+    """Если туннель был включён, снова включает его при запуске программы."""
+    try:
+        if tunnel_auto_on() and not app.config.get("TESTING"):
+            threading.Thread(target=tunnel_start, daemon=True, name="phone-tunnel-auto").start()
+    except Exception:
+        pass
 
 def phone_links():
     """Адреса для телефона: HTTPS-туннель (установка приложения) и Wi-Fi (открыть в браузере)."""
@@ -8836,6 +8995,7 @@ def main():
     if webview is None:                                   # запасной вариант: браузер
         print(f"Панель заказов: {url}\nНе закрывайте это окно, пока работаете.")
         threading.Timer(1.5, lambda: webbrowser.open(url)).start()
+        tunnel_autostart()
         app.run(host=host, port=port, debug=False)
         return
 
@@ -8845,6 +9005,7 @@ def main():
     try: webview.settings["ALLOW_DOWNLOADS"] = True      # скачивание файлов с диалогом сохранения
     except Exception: pass
     webview.create_window(WINDOW_TITLE, url, width=1280, height=820, min_size=(900, 600), js_api=JsApi())
+    tunnel_autostart()
     webview.start()                                       # вернётся, когда окно закроют
     try: stop_tunnel()
     except Exception: pass

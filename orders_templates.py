@@ -772,6 +772,7 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
 <div class="box"><h2>Приложение на телефон (Android и iPhone)</h2>
   <p class="mute">Панель заказов устанавливается на телефон как приложение. Оно открывает ту же программу и ту же базу: заказы, клиенты, задачи и файлы всегда совпадают с компьютером. Установить приложение можно только с адреса <b>https://…</b>.</p>
   {% if tun.on %}
+  {% if tun.note %}<div class="alert">{{ tun.note }}</div>{% endif %}
   <div class="alert soon">HTTPS-туннель включён. Пока он работает, панель доступна из интернета по адресу ниже. Защита — вход по логину и паролю. Выключайте туннель, когда он не нужен.</div>
   <p style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:12px 0">
     <img src="{{ url_for('settings_phone_qr', u=tun.url) }}" alt="QR-код для установки приложения" width="180" height="180" style="background:#fff;padding:8px;border-radius:10px;flex:none">
@@ -782,18 +783,21 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
   {% else %}
   <p class="mute">Туннель запущен в отдельном окне (start_https.bat). Закройте то окно, чтобы выключить доступ из интернета.</p>
   {% endif %}
+  {% elif tun.busy %}
+  <div class="alert">{{ tun.note }}</div>
+  <form method="post" action="{{ url_for('settings_phone_tunnel') }}" style="margin-bottom:6px"><input type="hidden" name="action" value="stop"><button>Выключить HTTPS-туннель</button></form>
   {% else %}
-  <div class="alert">{{ tun.note or 'HTTPS-туннель выключен. Без него установить приложение на телефон нельзя.' }}</div>
+  <div class="alert">HTTPS-туннель выключен. Без него установить приложение на телефон нельзя.</div>
   {% if local and ssh_ok %}
   <form method="post" action="{{ url_for('settings_phone_tunnel') }}" style="margin-bottom:6px"><input type="hidden" name="action" value="start"><button>Включить доступ из интернета (HTTPS)</button></form>
-  <p class="mute">Программа сама поднимет бесплатный туннель localhost.run через ssh. Пока он включён, панель доступна из интернета; после работы его можно выключить этой же кнопкой.</p>
+  <p class="mute">Программа сама поднимет бесплатный туннель Cloudflare (при первом включении скачает компонент ~55 МБ, нужен интернет) или localhost.run через ssh. При обрыве туннель переподключается сам. Пока он включён, панель доступна из интернета; после работы его можно выключить этой же кнопкой.</p>
   {% elif local %}
   <p class="mute">Не найден ssh.exe. Включите в Windows компонент «Клиент OpenSSH» или запускайте <code>start_https.bat</code>.</p>
   {% else %}
   <p class="mute">Включать и выключать HTTPS-туннель можно только в окне программы на компьютере.</p>
   {% endif %}
   {% endif %}
-  <p class="mute" style="margin-top:10px">Бесплатный туннель при каждом включении может давать новый адрес. Если адрес сменился, откройте новый адрес на телефоне и установите приложение заново: старый ярлык откроет нерабочий адрес.</p>
+  <p class="mute" style="margin-top:10px">Бесплатный туннель без регистрации не может иметь постоянный адрес: при перезапуске программы адрес меняется. Если адрес сменился, откройте новый адрес на телефоне и установите приложение заново: старый ярлык откроет нерабочий адрес. Пока программа запущена, туннель сам переподключается при обрыве.</p>
 </div>
 <div class="box"><h2>Как установить</h2>
   <ol style="padding-left:20px;margin:0;line-height:1.7">
