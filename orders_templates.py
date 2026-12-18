@@ -100,6 +100,17 @@ input[type=checkbox],input[type=radio]{width:auto}.chk{display:flex;gap:8px;alig
 .ph{width:84px;height:84px;object-fit:cover;border-radius:50%;border:1px solid var(--line);flex:none}.ph.sm{width:40px;height:40px}
 .ph[hidden],.ini[hidden]{display:none!important}
 .cl{display:flex;gap:14px;align-items:flex-start}.star{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.clbox .cl{display:flex;gap:14px;align-items:center}
+.clbox .ph{width:64px;height:64px}
+.clbox .cl-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:5px}
+.clbox .cl-name{font-size:15px;line-height:1.3;overflow-wrap:anywhere}
+.clbox .cl-name b{font-weight:600}
+.clbox .cl-name .st{margin-left:6px;font-size:11px;padding:1px 8px;vertical-align:middle;white-space:nowrap}
+.clbox .cl-contacts{display:flex;flex-direction:column;gap:1px;font-size:13px;line-height:1.4;color:var(--mute)}
+.clbox .cl-contacts span{overflow-wrap:anywhere}
+.clbox .cl-contacts a{color:var(--accent)}
+.clbox .cl-empty{font-style:italic;opacity:.8}
+.clbox .cl-notes{margin:12px 0 0;padding-top:10px;border-top:1px solid var(--line);font-size:13px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
 .who{display:flex;gap:10px;align-items:center}
 .av-wrap{position:relative;display:inline-block;outline:none;flex:none;cursor:default}
 .ini{display:inline-flex;align-items:center;justify-content:center;background:var(--accent);color:var(--accent-ink);font-weight:600}
@@ -2083,14 +2094,24 @@ tick();setInterval(tick,1000);})();
     <div id="portfolio">{{ files(portfolio, 'portfolio', 'Портфолио: ' ~ ('✔ добавлено' if portfolio else '✖ не добавлено'), 'Портфолио к этому заказу пока не добавлено. Загрузите примеры работы.', True, True, 'cards') }}</div>
   </div>
   <div>
-    {% if cl %}<div class="box"><h2>Клиент</h2><div class="cl">
-      {{ cphoto(cl, 'ph') }}
-      <div><b>{% if mgr %}<a href="{{ url_for('client', cid=cl.id) }}">{{ cl.name }}</a>{% else %}{{ cl.name }}{% endif %}</b>
-        {% if cl.regular %} <span class="st star">★ Постоянный</span>{% endif %}
-        {% if mgr %}<p class="mute">{{ cl.phone or 'Телефон не указан' }}<br>{{ cl.email or 'E-mail не указан' }}
-          {% if cl.telegram %}<br>Telegram: <a href="{{ url_for('client_chat', cid=cl.id, kind='tg') }}">{{ cl.telegram }}</a>{% endif %}
-          {% if cl.whatsapp %}<br>WhatsApp: <a href="{{ url_for('client_chat', cid=cl.id, kind='wa') }}">{{ cl.whatsapp }}</a>{% endif %}</p>
-        {% if cl.notes %}<p style="white-space:pre-wrap;margin:0">{{ cl.notes }}</p>{% endif %}{% endif %}</div></div></div>{% endif %}
+    {% if cl %}<div class="box clbox"><h2>Клиент</h2>
+      <div class="cl">
+        {{ cphoto(cl, 'ph') }}
+        <div class="cl-info">
+          <div class="cl-name"><b>{% if mgr %}<a href="{{ url_for('client', cid=cl.id) }}">{{ cl.name }}</a>{% else %}{{ cl.name }}{% endif %}</b>{% if cl.regular %}<span class="st star">★ Постоянный</span>{% endif %}</div>
+          {% if mgr %}
+          <div class="cl-contacts">
+            {% if cl.phone %}<span>Телефон: {{ cl.phone }}</span>{% endif %}
+            {% if cl.email %}<span>E-mail: {{ cl.email }}</span>{% endif %}
+            {% if cl.telegram %}<span>Telegram: <a href="{{ url_for('client_chat', cid=cl.id, kind='tg') }}">{{ cl.telegram }}</a></span>{% endif %}
+            {% if cl.whatsapp %}<span>WhatsApp: <a href="{{ url_for('client_chat', cid=cl.id, kind='wa') }}">{{ cl.whatsapp }}</a></span>{% endif %}
+            {% if not (cl.phone or cl.email or cl.telegram or cl.whatsapp) %}<span class="cl-empty">Контакты не указаны</span>{% endif %}
+          </div>
+          {% endif %}
+        </div>
+      </div>
+      {% if mgr and cl.notes %}<p class="cl-notes">{{ cl.notes }}</p>{% endif %}
+    </div>{% endif %}
     {% if mgr %}<details class="box paybox" id="paybox-{{ o.id }}">
       <summary><h2>💰 Оплата</h2><span class="mute paybox-summeta">{{ o.amount|money }} · оплачено {{ paid|money }} · остаток {{ (o.amount - paid)|money }}</span></summary>
       <div class="paybox-body">
