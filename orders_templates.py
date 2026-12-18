@@ -194,6 +194,28 @@ body.noscroll{overflow:hidden}
 @media(max-width:700px){ #v-body{padding:6px 0}.v-nav{width:36px}.fitem .fmeta{max-width:44vw}}
 .taskwrap{position:relative;display:inline-block}
 .hist .hnote{display:none}
+.clist{display:block;min-width:0;width:100%}
+.clist tbody{display:block}
+.clist tr:first-child{display:none}
+.clist tr{display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:10px;align-items:center;padding:9px 0;border-bottom:1px solid var(--line)}
+.clist tr:last-child{border-bottom:0}
+.clist td{display:block;border:0;padding:0;vertical-align:middle;min-width:0}
+.clist td:nth-child(1){grid-column:1;grid-row:1 / span 2}
+.clist td:nth-child(2){grid-column:2;grid-row:1;font-size:14px;line-height:1.35;overflow-wrap:anywhere}
+.clist td:nth-child(3){grid-column:2;grid-row:2;font-size:12px}
+.clist td:nth-child(4){grid-column:3;grid-row:1 / span 2}
+.clist td form{margin:0}
+.clist td button{min-height:0;line-height:1.2;margin:0}
+.clist td:nth-child(1) button{padding:3px 8px!important;font-size:16px!important}
+.clist td:nth-child(4) button{padding:0!important;width:34px;height:34px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:14px!important}
+.box form.clist-add{flex-direction:row;align-items:stretch;gap:8px}
+.box form.clist-add input{flex:1 1 auto;min-width:0;width:auto}
+.box form.clist-add button{flex:none;width:44px;min-height:44px;margin:0;padding:0;font-size:22px;line-height:1;border-radius:50%}
+@media(max-width:760px){
+  .clist tr{padding:8px 0;column-gap:8px}
+  .clist td:nth-child(4) button{width:32px;height:32px}
+  .box form.clist-add button{width:44px;min-height:40px}
+}
 .mquick{display:none}
 @media(max-width:760px){
   .mquick{display:flex;flex-direction:column;gap:6px;position:sticky;bottom:calc(72px + env(safe-area-inset-bottom));z-index:55;background:#2b3035;padding:8px;border:1px solid var(--line);border-radius:14px;margin:10px 0 4px;box-shadow:0 4px 18px rgba(0,0,0,.35)}
@@ -212,23 +234,6 @@ body.noscroll{overflow:hidden}
   .hist table .hnote{display:inline}
   .hist table td:last-child{padding-top:6px}
   .hist table td button{padding:6px 14px!important;font-size:13px!important}
-  .clist{display:block;min-width:0;width:100%}
-  .clist tbody{display:block}
-  .clist tr:first-child{display:none}
-  .clist tr{display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:10px;align-items:center;padding:9px 0;border-bottom:1px solid var(--line)}
-  .clist tr:last-child{border-bottom:0}
-  .clist td{display:block;border:0;padding:0;vertical-align:middle;min-width:0}
-  .clist td:nth-child(1){grid-column:1;grid-row:1 / span 2}
-  .clist td:nth-child(2){grid-column:2;grid-row:1;font-size:14px;line-height:1.35;overflow-wrap:anywhere}
-  .clist td:nth-child(3){grid-column:2;grid-row:2;font-size:12px}
-  .clist td:nth-child(4){grid-column:3;grid-row:1 / span 2}
-  .clist td form{margin:0}
-  .clist td button{min-height:0;line-height:1.2;margin:0}
-  .clist td:nth-child(1) button{padding:3px 8px!important;font-size:16px!important}
-  .clist td:nth-child(4) button{padding:0!important;width:34px;height:34px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:14px!important}
-  .box form.clist-add{flex-direction:row;align-items:stretch;gap:8px}
-  .box form.clist-add input{flex:1 1 auto;min-width:0;width:auto}
-  .box form.clist-add button{flex:none;width:44px;min-height:44px;margin:0;padding:0;font-size:22px;line-height:1;border-radius:50%}
 }
 .taskbtn{margin:0;padding:6px 12px;background:transparent;color:var(--ink);border:1px solid var(--line);border-radius:6px;font-weight:600;cursor:pointer;display:flex;gap:6px;align-items:center}
 .taskbtn:hover{background:var(--bg)}

@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.28.2"
+APP_VERSION = "3.28.3"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -211,6 +211,7 @@ def csrf_inject(resp):
     """Добавляет скрытое поле с токеном во все POST-формы страницы."""
     if request.method != "GET" or resp.direct_passthrough: return resp
     if not (resp.mimetype or "").startswith("text/html"): return resp
+    resp.headers.setdefault("Cache-Control", "no-store")
     if any(request.path.startswith(p) for p in CSRF_SAFE_PREFIX): return resp
     tok = csrf_token()
     if not tok: return resp
