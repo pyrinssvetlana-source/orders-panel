@@ -212,6 +212,23 @@ body.noscroll{overflow:hidden}
   .hist table .hnote{display:inline}
   .hist table td:last-child{padding-top:6px}
   .hist table td button{padding:6px 14px!important;font-size:13px!important}
+  .clist{display:block;min-width:0;width:100%}
+  .clist tbody{display:block}
+  .clist tr:first-child{display:none}
+  .clist tr{display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:10px;align-items:center;padding:9px 0;border-bottom:1px solid var(--line)}
+  .clist tr:last-child{border-bottom:0}
+  .clist td{display:block;border:0;padding:0;vertical-align:middle;min-width:0}
+  .clist td:nth-child(1){grid-column:1;grid-row:1 / span 2}
+  .clist td:nth-child(2){grid-column:2;grid-row:1;font-size:14px;line-height:1.35;overflow-wrap:anywhere}
+  .clist td:nth-child(3){grid-column:2;grid-row:2;font-size:12px}
+  .clist td:nth-child(4){grid-column:3;grid-row:1 / span 2}
+  .clist td form{margin:0}
+  .clist td button{min-height:0;line-height:1.2;margin:0}
+  .clist td:nth-child(1) button{padding:3px 8px!important;font-size:16px!important}
+  .clist td:nth-child(4) button{padding:0!important;width:34px;height:34px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:14px!important}
+  .box form.clist-add{flex-direction:row;align-items:stretch;gap:8px}
+  .box form.clist-add input{flex:1 1 auto;min-width:0;width:auto}
+  .box form.clist-add button{flex:none;width:44px;min-height:44px;margin:0;padding:0;font-size:22px;line-height:1;border-radius:50%}
 }
 .taskbtn{margin:0;padding:6px 12px;background:transparent;color:var(--ink);border:1px solid var(--line);border-radius:6px;font-weight:600;cursor:pointer;display:flex;gap:6px;align-items:center}
 .taskbtn:hover{background:var(--bg)}
@@ -2171,14 +2188,14 @@ tick();setInterval(tick,1000);})();
       {% set cd = checklist|selectattr('done')|list|length %}
       <p class="mute">Готово: <b>{{ cd }} из {{ checklist|length }}</b>{% if cd == checklist|length %} — заказ готов к сдаче{% endif %}</p>
       <div style="height:8px;background:var(--line);border-radius:99px;overflow:hidden;margin:6px 0 10px"><i style="display:block;height:100%;width:{{ (cd * 100 / checklist|length)|round|int }}%;background:var(--accent)"></i></div>
-      <table><tr><th style="width:44px"></th><th>Пункт</th><th>Отмечено</th>{% if mgr and not o.archived %}<th></th>{% endif %}</tr>
+      <table class="clist"><tr><th style="width:44px"></th><th>Пункт</th><th>Отмечено</th>{% if mgr and not o.archived %}<th></th>{% endif %}</tr>
       {% for c in checklist %}<tr>
         <td>{% if user.role in ('manager', 'owner') or (user.role == 'executor' and o.assignee_id == user.id) %}<form method="post" action="{{ url_for('checklist_toggle', iid=c.id) }}" style="margin:0"><button class="ghost" title="{{ 'Снять отметку' if c.done else 'Отметить' }}" style="padding:2px 8px;margin:0">{{ '✅' if c.done else '⬜' }}</button></form>{% else %}{{ '✅' if c.done else '⬜' }}{% endif %}</td>
         <td{% if c.done %} style="text-decoration:line-through;opacity:.65"{% endif %}>{{ c.title }}</td>
         <td class="mute">{{ (c.done_at or '')[:16] }}</td>
         {% if mgr and not o.archived %}<td><form method="post" action="{{ url_for('checklist_delete', iid=c.id) }}" style="margin:0"><button class="ghost" title="Удалить пункт">✕</button></form></td>{% endif %}
       </tr>{% endfor %}</table>
-      {% if mgr and not o.archived %}<form method="post" action="{{ url_for('checklist_add', oid=o.id) }}" class="row" style="margin-top:8px"><input name="title" placeholder="Свой пункт чек-листа" required><button style="margin:0;flex:none">+</button></form>{% endif %}
+      {% if mgr and not o.archived %}<form method="post" action="{{ url_for('checklist_add', oid=o.id) }}" class="row clist-add" style="margin-top:10px"><input name="title" placeholder="Свой пункт чек-листа" required><button style="margin:0;flex:none">+</button></form>{% endif %}
       {% elif mgr and not o.archived %}
       <p class="mute">Стандартные пункты: ТЗ, материалы, проверка, согласование, оплата, передача файлов.</p>
       <form method="post" action="{{ url_for('checklist_init', oid=o.id) }}"><button>Добавить чек-лист готовности</button></form>
