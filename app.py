@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.29.1"
+APP_VERSION = "3.29.2"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -4911,7 +4911,7 @@ def settings_notify():
     for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_FROM", "SMTP_TO", "BACKUP_CLOUD_DIR", "HOURLY_RATE",
               "COMPANY_NAME", "COMPANY_INN", "COMPANY_ADDRESS", "COMPANY_PHONE", "COMPANY_EMAIL", "COMPANY_BANK", "COMPANY_SIGN", "QUOTE_TERMS", "SESSION_HOURS",
               "PAY_LINK_TEMPLATE", "AUTO_NOTIFY_STATUSES", "IMAP_HOST", "IMAP_PORT", "IMAP_USER",
-              "IMAP_FOLDER", "IMAP_INTERVAL", "REPLY_REMIND_DAYS", "DIGEST_TIME"):
+              "IMAP_FOLDER", "IMAP_INTERVAL", "REPLY_REMIND_DAYS", "DIGEST_TIME", "REMIND_TIME"):
         v = (request.form.get(k) or "").strip()
         if v: st[k] = v
         else: st.pop(k, None)
@@ -4920,6 +4920,7 @@ def settings_notify():
     st["WINDOWS_NOTIFY"] = "1" if request.form.get("WINDOWS_NOTIFY") else "0"
     st["WEEKLY_SUMMARY"] = "1" if request.form.get("WEEKLY_SUMMARY") else "0"
     st["DIGEST_ENABLED"] = "1" if request.form.get("DIGEST_ENABLED") else "0"
+    st["REMIND_ON"] = "1" if request.form.get("REMIND_ON") else "0"
     st.setdefault("AUTO_NOTIFY_STATUSES", "На проверке,Выполнен")
     st["IMAP_SSL"] = "1" if request.form.get("IMAP_SSL") else "0"
     pw = (request.form.get("SMTP_PASS") or "").strip()
@@ -6354,6 +6355,57 @@ def weekly_summary_text():
              f"• Просрочено: {overdue}",
              f"• Срок на этой неделе: {soon}"]
     return "\n".join(lines)
+
+def deadline_reminder_text():
+    """Текст утреннего напоминания о сроках: просрочено, сегодня, завтра."""
+    today = date.today(); tom = today + timedelta(days=1)
+    names = {u["id"]: u["full_name"] for u in db().execute("SELECT id, full_name FROM users")}
+    oo, ot, om, to, tt = [], [], [], [], []
+    for o in db().execute("SELECT id,title,deadline,assignee_id FROM orders WHERE archived=0 AND status<>'Выполнен' AND deadline IS NOT NULL AND deadline<>'' ORDER BY deadline, id").fetchall():
+        try: d = date.fromisoformat(o["deadline"])
+        except (TypeError, ValueError): continue
+        line = f"• Заказ №{o['id']} «{o['title']}»" + (f" — {names[o['assignee_id']]}" if o["assignee_id"] and names.get(o["assignee_id"]) else "")
+        if d < today: oo.append(line + f" (срок {fmt_date(o['deadline'])})")
+        elif d == today: ot.append(line)
+        elif d == tom: om.append(line)
+    for t in db().execute("SELECT t.id,t.title,t.due,t.order_id FROM tasks t JOIN orders o ON o.id=t.order_id "
+                          "WHERE t.status NOT IN ('Выполнена','Отменена') AND o.archived=0 "
+                          "AND t.due IS NOT NULL AND t.due<>'' ORDER BY t.due").fetchall():
+        try: d = date.fromisoformat(t["due"])
+        except (TypeError, ValueError): continue
+        line = f"• Задача «{t['title']}» (заказ №{t['order_id']})"
+        if d < today: tt.append(line + f" (срок {fmt_date(t['due'])})")
+        elif d == today: to.append(line)
+    if not (oo or tt or to or ot or om): return ""
+    parts = []
+    if oo or tt: parts.append("⚠ Просрочено:\n" + "\n".join(oo + tt))
+    if ot or to: parts.append("⏰ Срок сегодня:\n" + "\n".join(ot + to))
+    if om: parts.append("📅 Срок завтра:\n" + "\n".join(om))
+    return f"Сроки на {today.strftime('%d.%m.%Y')}:\n" + "\n\n".join(parts)
+
+def send_deadline_reminders(force=False):
+    """Утреннее напоминание о сроках (время REMIND_TIME, по умолчанию 09:00) в Telegram/почту/Windows.
+    Работает в фоне на компьютере, поэтому приходит и когда вкладка на телефоне закрыта."""
+    today = date.today().isoformat()
+    key = "deadline_reminded:" + today
+    if not force:
+        if str(cfg("REMIND_ON", "1")).strip() == "0": return False
+        if kv_get(key, "") == "1": return False
+        tm = (cfg("REMIND_TIME", "09:00") or "09:00").strip()
+        if datetime.now().strftime("%H:%M") < tm: return False
+    text = deadline_reminder_text()
+    kv_set(key, "1")
+    if not text: return False
+    push(text)
+    return True
+
+def deadline_reminder_loop():
+    time.sleep(20)
+    while True:
+        try:
+            with app.app_context(): send_deadline_reminders()
+        except Exception as e: log.warning("Напоминание о сроках: %s", e)
+        time.sleep(60)
 
 def reminder_loop():
     """Раз в час: напоминания о просроченных заказах и задачах (не чаще раза в день), сводка по понедельникам."""
@@ -9148,7 +9200,7 @@ def main():
         try: webbrowser.open(url)
         except Exception: pass
         return
-    init_db(); cleanup_old_logs(); remote_update_check(); threading.Thread(target=auto_update_loop, daemon=True).start(); threading.Thread(target=auto_backup, daemon=True).start(); threading.Thread(target=scheduled_backup_loop, daemon=True).start(); start_archive_scheduler(); start_file_sync(); threading.Thread(target=reminder_loop, daemon=True).start(); threading.Thread(target=imap_loop, daemon=True).start(); threading.Thread(target=maintenance_loop, daemon=True).start()
+    init_db(); cleanup_old_logs(); remote_update_check(); threading.Thread(target=auto_update_loop, daemon=True).start(); threading.Thread(target=auto_backup, daemon=True).start(); threading.Thread(target=scheduled_backup_loop, daemon=True).start(); start_archive_scheduler(); start_file_sync(); threading.Thread(target=reminder_loop, daemon=True).start(); threading.Thread(target=deadline_reminder_loop, daemon=True, name="deadline-remind").start(); threading.Thread(target=imap_loop, daemon=True).start(); threading.Thread(target=maintenance_loop, daemon=True).start()
     try: (DATA_ROOT / "update").mkdir(exist_ok=True)
     except OSError: pass
     # проверка обновлений из локальной папки STORAGE_ROOT/updates

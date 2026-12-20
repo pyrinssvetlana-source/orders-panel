@@ -952,6 +952,8 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
     <label class="chk"><input type="checkbox" name="WEEKLY_SUMMARY" {{ 'checked' if st.get('WEEKLY_SUMMARY', '1') != '0' }}> Еженедельная сводка по понедельникам (новые заказы, оплаты, долги, сроки)</label>
     <label class="chk"><input type="checkbox" name="DIGEST_ENABLED" {{ 'checked' if st.get('DIGEST_ENABLED') == '1' }}> Ежедневная сводка в Telegram/почту</label>
     <label>Время ежедневной сводки (ЧЧ:ММ)</label><input name="DIGEST_TIME" value="{{ st.get('DIGEST_TIME','09:00') }}" style="max-width:120px">
+    <label class="chk"><input type="checkbox" name="REMIND_ON" {{ 'checked' if st.get('REMIND_ON', '1') != '0' }}> Напоминать о сроках в Telegram или на почту (сообщение приходит и при закрытой панели)</label>
+    <label>Время напоминания о сроках (ЧЧ:ММ)</label><input name="REMIND_TIME" value="{{ st.get('REMIND_TIME','09:00') }}" style="max-width:120px">
     <label class="chk"><input type="checkbox" name="AUTO_NOTIFY" {{ 'checked' if st.get('AUTO_NOTIFY') == '1' }}> Письмо клиенту при смене статуса</label>
     <label>На какие статусы отправлять</label><input name="AUTO_NOTIFY_STATUSES" value="{{ st.get('AUTO_NOTIFY_STATUSES','На проверке,Выполнен') }}">
     <label class="chk"><input type="checkbox" name="AUTO_REMIND_DEBT" {{ 'checked' if st.get('AUTO_REMIND_DEBT') == '1' }}> Напоминать клиенту о долге (не чаще раза в 7 дней)</label>
@@ -2390,10 +2392,33 @@ $$('.fsec').forEach(function(sec){
   var form=$('.dropform',sec);
   if(form){var prog=$('.prog',form);
     function allFiles(){var out=[];$$('input[type=file]',form).forEach(function(i){for(var k=0;k<i.files.length;k++)out.push(i.files[k])});return out}
-    function send(files){if(!files||!files.length)return;var fd=new FormData();fd.append('_csrf','{{ csrf_token() }}');for(var i=0;i<files.length;i++)fd.append('files',files[i]);
-      var x=new XMLHttpRequest();x.open('POST',form.action);x.setRequestHeader('X-Requested-With','XMLHttpRequest');prog.hidden=false;
-      x.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded*100/e.total);$('i',prog).style.width=p+'%';$('span',prog).textContent=p+'%'}};
-      x.onload=function(){location.hash='sec-'+sec.dataset.kind;location.reload()};x.onerror=function(){alert('Ошибка загрузки файлов');prog.hidden=true};x.send(fd)}
+    function compressImg(f){return new Promise(function(ok){
+      try{
+        if(!f||f.type.indexOf('image/')!==0||/gif|svg/.test(f.type)||f.size<900000){ok(f);return}
+        var url=URL.createObjectURL(f),img=new Image();
+        img.onload=function(){try{
+          var mx=2400,w=img.naturalWidth||img.width,h=img.naturalHeight||img.height;
+          if(!w||!h||(w<=mx&&h<=mx&&f.size<2500000)){URL.revokeObjectURL(url);ok(f);return}
+          var k=Math.min(1,mx/Math.max(w,h));w=Math.round(w*k);h=Math.round(h*k);
+          var cv=document.createElement('canvas');cv.width=w;cv.height=h;var cx=cv.getContext('2d');
+          cx.fillStyle='#fff';cx.fillRect(0,0,w,h);cx.drawImage(img,0,0,w,h);
+          cv.toBlob(function(bl){try{URL.revokeObjectURL(url)}catch(e){}
+            if(!bl||bl.size>=f.size){ok(f);return}
+            var nm=(f.name||'photo').replace(/\\.[^.]+$/,'')+'.jpg';
+            try{ok(new File([bl],nm,{type:'image/jpeg',lastModified:Date.now()}))}catch(e){ok(f)}
+          },'image/jpeg',0.82);
+        }catch(e){try{URL.revokeObjectURL(url)}catch(_){}ok(f)}};
+        img.onerror=function(){try{URL.revokeObjectURL(url)}catch(e){}ok(f)};
+        img.src=url;
+      }catch(e){ok(f)}
+    })}
+    function send(files){var list=Array.prototype.slice.call(files||[]);if(!list.length)return;
+      prog.hidden=false;var sp=prog.querySelector('span');if(sp)sp.textContent='Подготовка фото…';
+      Promise.all(list.map(compressImg)).then(function(out){
+      var fd=new FormData();fd.append('_csrf','{{ csrf_token() }}');for(var i=0;i<out.length;i++)fd.append('files',out[i]);
+      var x=new XMLHttpRequest();x.open('POST',form.action);x.setRequestHeader('X-Requested-With','XMLHttpRequest');
+      x.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded*100/e.total);$('i',prog).style.width=p+'%';if(sp)sp.textContent=p+'%'}};
+      x.onload=function(){var j=null;try{j=JSON.parse(x.responseText)}catch(e){}if(j&&j.ok===false){alert(j.msg||'Ошибка загрузки');prog.hidden=true;return}location.hash='sec-'+sec.dataset.kind;location.reload()};x.onerror=function(){alert('Ошибка загрузки файлов');prog.hidden=true};x.send(fd)})}
     form.addEventListener('submit',function(e){e.preventDefault();send(allFiles())});
     $$('input[type=file]',form).forEach(function(inp){inp.addEventListener('change',function(){if(inp.files&&inp.files.length)send(inp.files)})});
     function hasFiles(e){return e.dataTransfer&&Array.prototype.indexOf.call(e.dataTransfer.types,'Files')>-1}
