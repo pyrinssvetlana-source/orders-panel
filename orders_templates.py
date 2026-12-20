@@ -1777,7 +1777,19 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
       </div>
     </div>
     <div class="osum-actions">
-      {% if mgr and not o.archived %}<button type="button" class="pfbtn" id="editOrderBtn" onclick="document.getElementById('editorder').showModal()">✎ Редактировать</button>{% endif %}
+      {% if mgr and not o.archived %}<button type="button" class="pfbtn" id="editOrderBtn" onclick="document.getElementById('editorder').showModal()">✎ Редактировать</button>
+      <details class="osum-more" id="osummore"><summary class="pfbtn">⋯ Ещё</summary>
+        <div class="osum-more-list">
+          <a href="#docbox" onclick="return openFold('docbox')">📄 Документы</a>
+          <a href="#sec-checklist" onclick="return openFold('sec-checklist')">✅ Чек-лист</a>
+          <a href="#sec-history" onclick="return openFold('sec-history')">🕘 История изменений</a>
+          <a href="#share" onclick="return openFold('morebox','share')">🔗 Ссылка для клиента</a>
+          <button type="button" onclick="openFold('morebox');submitFrm('frm-tpl')">📋 В шаблоны</button>
+          <button type="button" onclick="openFold('morebox');submitFrm('frm-export')">⬇ Экспорт в ZIP</button>
+          <button type="button" onclick="openFold('morebox','sec-archive')">📦 Архив</button>
+          <button type="button" class="danger" onclick="openFold('morebox');submitFrm('frm-del')">🗑 Удалить заказ</button>
+        </div>
+      </details>{% endif %}
     </div>
   </div>
   <div class="osum-grid">
@@ -2139,9 +2151,9 @@ tick();setInterval(tick,1000);})();
     {% if mgr %}<details class="box paybox" id="paybox-{{ o.id }}">
       <summary><h2>💰 Оплата</h2><span class="mute paybox-summeta">{{ o.amount|money }} · оплачено {{ paid|money }} · остаток {{ (o.amount - paid)|money }}</span></summary>
       <div class="paybox-body">
-      <div class="moneycards"><div><span class="mute">Стоимость</span><b>{{ o.amount|money }}</b></div>
-        <div><span class="mute">Оплачено</span><b>{{ paid|money }}</b></div>
-        <div><span class="mute">Остаток</span><b>{{ (o.amount - paid)|money }}</b></div></div>
+      <div class="moneycards"><div><span>Стоимость</span><b>{{ o.amount|money }}</b></div>
+        <div><span>Оплачено</span><b>{{ paid|money }}</b></div>
+        <div><span>Остаток</span><b>{{ (o.amount - paid)|money }}</b></div></div>
       <form method="post" action="{{ url_for('order_finance', oid=o.id) }}"><label>Стоимость заказа, ₽</label><div class="row"><input name="amount" value="{{ '%.2f'|format(o.amount or 0) }}"><button style="margin:0;flex:none">Сохранить</button></div></form>
       <form method="post" action="{{ url_for('order_payment', oid=o.id) }}" style="margin-top:10px"><label>Добавить платёж</label>
         <div class="row"><input name="amount" placeholder="Сумма" style="max-width:120px"><input name="note" placeholder="Примечание"><button style="margin:0;flex:none">+</button></div></form>
@@ -2149,15 +2161,9 @@ tick();setInterval(tick,1000);})();
       {% if payments %}<table style="margin-top:10px"><tr><th>Когда</th><th>Сумма</th><th>Прим.</th><th></th></tr>
       {% for p in payments %}<tr><td class="mute" style="font-size:12px">{{ p.created[:16] }}</td><td>{{ p.amount|money }}</td><td class="mute">{{ p.note or '' }}</td>
         <td><form method="post" action="{{ url_for('payment_delete', pid=p.id) }}"><button class="ghost">✕</button></form></td></tr>{% endfor %}</table>{% endif %}
-      <p style="margin-bottom:0"><a class="tl" href="{{ url_for('quote_page', oid=o.id) }}" style="display:inline-block;margin-top:10px;padding:5px 10px;border:1px solid var(--line);border-radius:5px">🖨 {{ o.quote_kind or 'КП' }} {{ o.quote_no or '' }}</a> <span class="st">{{ o.quote_status or 'Черновик' }}</span>
-        <a class="tl" href="{{ url_for('quote_doc', oid=o.id) }}" style="margin-left:6px">Документ</a> · <a href="{{ url_for('quote_pdf', oid=o.id) }}">PDF</a>
-        · <a href="{{ url_for('act_pdf', oid=o.id) }}">Акт PDF</a>
-        · <a href="{{ url_for('doc_tpl_page', oid=o.id, kind='contract') }}">Договор</a>
-        · <a href="{{ url_for('doc_tpl_page', oid=o.id, kind='act') }}">Акт (текст)</a>
-        · <a href="{{ url_for('doc_tpl_page', oid=o.id, kind='invoice') }}">Счёт (текст)</a></p>
-      {% if pay_url %}<p class="mute" style="margin:4px 0 0">Ссылка на оплату: <input readonly value="{{ pay_url }}" onclick="this.select()" style="font-size:12px"></p>
-      <p style="margin:8px 0 0"><img src="{{ url_for('pay_qr', token=pay_token) }}" alt="QR-код для оплаты" width="140" height="140" style="border:1px solid var(--line);border-radius:8px;background:#fff;padding:4px"></p>
-      {% else %}<p class="mute" style="margin:4px 0 0"><a href="{{ url_for('pay_page', token=pay_token) }}" target="_blank">Страница оплаты для клиента</a> · шаблон ссылки задаётся в Настройках</p>{% endif %}
+      <div class="payopen-row"><a class="tl payopen" href="{{ url_for('pay_page', token=pay_token) }}" target="_blank" rel="noopener">💳 Открыть страницу оплаты ↗</a>{% if not pay_url %} <span class="mute">шаблон ссылки задаётся в Настройках</span>{% endif %}</div>
+      {% if pay_url %}<p class="mute" style="margin:6px 0 0">Ссылка на оплату: <input readonly value="{{ pay_url }}" onclick="this.select()" style="font-size:12px"></p>
+      <p style="margin:8px 0 0"><img src="{{ url_for('pay_qr', token=pay_token) }}" alt="QR-код для оплаты" width="140" height="140" style="border:1px solid var(--line);border-radius:8px;background:#fff;padding:4px"></p>{% endif %}
       <form method="post" action="{{ url_for('order_pay_new', oid=o.id) }}" style="margin-top:6px" onsubmit="return confirm('Старая ссылка и QR-код перестанут работать. Выпустить новую?')"><span class="mute">Ссылка действует до {{ pay_until }}</span> <button class="ghost" style="margin:0 0 0 6px">Новая ссылка</button></form>
       <h2 style="margin-top:18px">Затраты и маржа</h2>
       {% if costs %}<table><tr><th>Затрата</th><th>Сумма</th><th></th></tr>
@@ -2165,7 +2171,14 @@ tick();setInterval(tick,1000);})();
       <form method="post" action="{{ url_for('cost_add', oid=o.id) }}" class="row" style="margin-top:8px"><input name="title" placeholder="Материалы, подрядчик, доставка" required><input name="amount" placeholder="Сумма" style="max-width:120px"><button style="margin:0;flex:none">+</button></form>
       <p class="mute" style="margin:8px 0 0">Время по таймерам: {{ margin.hours|round(2) }} ч{% if margin.rate %} · {{ margin.rate|money }}/ч = {{ margin.time_cost|money }}{% endif %}{% if margin.extra %} · затраты {{ margin.extra|money }}{% endif %}<br>
         Себестоимость: <b>{{ margin.cost|money }}</b> · маржа: <b style="color:{{ 'var(--warn)' if margin.margin < 0 else 'var(--accent)' }}">{{ margin.margin|money }}</b></p></div></details>
-      <script>(function(){var d=document.getElementById('paybox-{{ o.id }}');if(!d)return;var k='paybox-{{ o.id }}';try{d.open=localStorage.getItem(k)!=='0';}catch(e){d.open=true;}d.addEventListener('toggle',function(){try{localStorage.setItem(k,d.open?'1':'0');}catch(e){}});})();</script>{% endif %}
+      <script>(function(){var d=document.getElementById('paybox-{{ o.id }}');if(!d)return;var k='paybox-{{ o.id }}';try{d.open=localStorage.getItem(k)!=='0';}catch(e){d.open=true;}d.addEventListener('toggle',function(){try{localStorage.setItem(k,d.open?'1':'0');}catch(e){}});})();</script>
+    <details class="box foldbox docbox" id="docbox"><summary><h2>📄 Документы</h2><span class="mute">{{ o.quote_kind or 'КП' }} · {{ o.quote_status or 'Черновик' }}</span></summary>
+      <div class="fold-body doclist">
+        <div class="docrow"><a class="docmain" href="{{ url_for('quote_page', oid=o.id) }}"><span class="docic">📄</span><span>{{ o.quote_kind or 'КП' }} {{ o.quote_no or '' }}<small>{{ o.quote_status or 'Черновик' }}</small></span></a><span class="docsub"><a href="{{ url_for('quote_pdf', oid=o.id) }}">PDF</a><a href="{{ url_for('quote_doc', oid=o.id) }}">Документ</a></span></div>
+        <div class="docrow"><a class="docmain" href="{{ url_for('doc_tpl_page', oid=o.id, kind='contract') }}"><span class="docic">📝</span><span>Договор</span></a></div>
+        <div class="docrow"><a class="docmain" href="{{ url_for('doc_tpl_page', oid=o.id, kind='act') }}"><span class="docic">✅</span><span>Акт</span></a><span class="docsub"><a href="{{ url_for('act_pdf', oid=o.id) }}">PDF</a></span></div>
+        <div class="docrow"><a class="docmain" href="{{ url_for('doc_tpl_page', oid=o.id, kind='invoice') }}"><span class="docic">🧾</span><span>Счёт</span></a></div>
+      </div></details>{% endif %}
     {% if o.archived %}<div class="box"><h2>📦 Заказ в архиве</h2>
       <p class="mute">С {{ o.archived_at|dt }} · {{ 'автоматически' if o.archive_reason == 'auto' else 'вручную' }}.<br>Файлы можно смотреть и скачивать. Чтобы менять заказ и загружать файлы, восстановите его.</p>
       <p class="path">{{ base }}</p>
@@ -2190,40 +2203,47 @@ tick();setInterval(tick,1000);})();
         <p class="mute" style="margin:10px 0 0">Создан {{ o.created }}</p><p class="path" style="margin:4px 0 0">{{ base }}</p>
       </form>
     </dialog>
-    <form method="post" action="{{ url_for('order_repeat', oid=o.id) }}" class="row" style="margin-bottom:12px">
-      <input name="days" inputmode="numeric" value="{{ o.repeat_days or 7 }}" aria-label="Срок копии, дней" style="max-width:120px">
-      <button class="ghost" style="color:var(--ink);margin:0">Создать копию заказа (задачи и КП переносятся)</button></form>
-    <form method="post" action="{{ url_for('open_folder', oid=o.id) }}"><button class="ghost" style="margin-bottom:12px">Открыть папку заказа</button></form>
-    {% if user.role in ('manager', 'owner') %}<form method="post" action="{{ url_for('share_order', oid=o.id) }}"><button class="ghost" style="margin-bottom:12px">Поделиться с клиентом (ссылка)</button></form>{% endif %}
-    <div id="share" style="margin-bottom:12px;padding:10px;background:var(--panel);border:1px solid var(--line);border-radius:8px">
-      <b>Ссылка для клиента</b>
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
-        <input id="shareUrlInput" value="{{ share_url }}" readonly style="flex:1;min-width:200px;padding:4px 6px;border:1px solid var(--line);border-radius:4px;font-size:12px;background:var(--bg);color:var(--ink)">
-        <button type="button" class="ghost" style="color:var(--ink)" onclick="copyShareUrl()">Копировать</button>
-        <span id="shareCopied" style="color:var(--accent);font-size:12px;display:none">Скопировано!</span>
+    <details class="box foldbox morebox" id="morebox">
+      <summary><h2>⋯ Ещё</h2><span class="mute">ссылка клиенту, шаблоны, экспорт, архив, удаление</span></summary>
+      <div class="fold-body">
+      {% if user.role in ('manager', 'owner') %}<form method="post" action="{{ url_for('share_order', oid=o.id) }}" style="margin:0 0 10px"><button class="ghost" style="color:var(--ink);margin:0">Поделиться с клиентом (ссылка)</button></form>{% endif %}
+      <div id="share" style="margin-bottom:12px;padding:10px;background:var(--bg);border:1px solid var(--line);border-radius:10px">
+        <b>Ссылка для клиента</b>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
+          <input id="shareUrlInput" value="{{ share_url }}" readonly style="flex:1;min-width:180px;font-size:12px">
+          <button type="button" class="ghost" style="color:var(--ink);margin:0" onclick="copyShareUrl()">Копировать</button>
+          <span id="shareCopied" style="color:var(--accent);font-size:12px;display:none">Скопировано!</span>
+        </div>
+        <p class="mute" style="margin:6px 0">
+          {% if o.share_revoked %}<span style="color:var(--warn)">Ссылка отключена.</span>
+          {% elif o.share_expires %}Действует до {{ o.share_expires }}.
+          {% else %}Бессрочная ссылка.{% endif %}
+          {% if o.share_pin_hash %} Защищена кодом.{% endif %}
+          <a href="{{ url_for('share_log', oid=o.id) }}">Журнал доступа</a>
+        </p>
+        <details><summary class="mute" style="cursor:pointer">Настроить доступ</summary>
+          <form method="post" action="{{ url_for('share_settings', oid=o.id) }}" style="margin-top:8px">
+            <div class="row"><div><label>Действует, дней (0 — бессрочно)</label><input name="days" type="number" min="0" max="3650" value="0"></div>
+              <div><label>Код доступа (пусто — без кода)</label><input name="pin" placeholder="например, 1234"></div></div>
+            <label class="chk"><input type="checkbox" name="revoke" {{ 'checked' if o.share_revoked }}> Отключить ссылку</label>
+            <label class="chk"><input type="checkbox" name="clear_pin"> Убрать код доступа</label>
+            <button>Сохранить настройки ссылки</button></form></details>
       </div>
-      <p class="mute" style="margin:6px 0">
-        {% if o.share_revoked %}<span style="color:var(--warn)">Ссылка отключена.</span>
-        {% elif o.share_expires %}Действует до {{ o.share_expires }}.
-        {% else %}Бессрочная ссылка.{% endif %}
-        {% if o.share_pin_hash %} Защищена кодом.{% endif %}
-        <a href="{{ url_for('share_log', oid=o.id) }}">Журнал доступа</a>
-      </p>
-      <details><summary class="mute" style="cursor:pointer">Настроить доступ</summary>
-        <form method="post" action="{{ url_for('share_settings', oid=o.id) }}" style="margin-top:8px">
-          <div class="row"><div><label>Действует, дней (0 — бессрочно)</label><input name="days" type="number" min="0" max="3650" value="0"></div>
-            <div><label>Код доступа (пусто — без кода)</label><input name="pin" placeholder="например, 1234"></div></div>
-          <label class="chk"><input type="checkbox" name="revoke" {{ 'checked' if o.share_revoked }}> Отключить ссылку</label>
-          <label class="chk"><input type="checkbox" name="clear_pin"> Убрать код доступа</label>
-          <button>Сохранить настройки ссылки</button></form></details>
-    </div>
-    <script>function copyShareUrl(){var i=document.getElementById('shareUrlInput');i.select();var ok=false;try{if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(i.value);ok=true}}catch(e){}if(!ok){try{ok=document.execCommand('copy')}catch(e){ok=false}}var s=document.getElementById('shareCopied');if(ok){s.style.display='inline';setTimeout(function(){s.style.display='none'},2000)}else{prompt('Скопируйте ссылку:',i.value)}}</script>
-    <form method="post" action="{{ url_for('order_template_save', oid=o.id) }}"><button class="ghost" style="margin-bottom:12px" title="Сохранить описание, задачи и позиции КП как шаблон">📋 В шаблоны</button></form>
-    <form method="post" action="{{ url_for('export_order', oid=o.id) }}"><button class="ghost" style="margin-bottom:12px">Экспорт в ZIP</button></form>
-    <form method="post" action="{{ url_for('delete_order', oid=o.id) }}" onsubmit="return confirm('Удалить заказ и все его файлы на диске?')"><button class="ghost">Удалить заказ вместе с папкой</button></form>
-    <div class="box" style="margin-top:20px"><h2>📦 Архив</h2><p class="mute">{{ arch_note }}</p>
-      <form method="post" action="{{ url_for('order_archive', oid=o.id) }}" onsubmit="return confirm('Отправить заказ в архив? Файлы переедут в папку архива, заказ можно будет восстановить.')"><button>Отправить в архив</button></form>
-      <form method="post" action="{{ url_for('order_keep', oid=o.id) }}"><button class="ghost" style="margin-top:8px">{{ 'Снять закрепление' if o.keep else 'Не архивировать автоматически' }}</button></form></div>
+      <script>function copyShareUrl(){var i=document.getElementById('shareUrlInput');i.select();var ok=false;try{if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(i.value);ok=true}}catch(e){}if(!ok){try{ok=document.execCommand('copy')}catch(e){ok=false}}var s=document.getElementById('shareCopied');if(ok){s.style.display='inline';setTimeout(function(){s.style.display='none'},2000)}else{prompt('Скопируйте ссылку:',i.value)}}</script>
+      <form method="post" action="{{ url_for('order_repeat', oid=o.id) }}" class="row" style="margin-bottom:10px">
+        <input name="days" inputmode="numeric" value="{{ o.repeat_days or 7 }}" aria-label="Срок копии, дней" style="max-width:120px">
+        <button class="ghost" style="color:var(--ink);margin:0">Создать копию заказа (задачи и КП переносятся)</button></form>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <form method="post" action="{{ url_for('open_folder', oid=o.id) }}" style="margin:0"><button class="ghost" style="color:var(--ink);margin:0">📂 Открыть папку заказа</button></form>
+        <form method="post" action="{{ url_for('order_template_save', oid=o.id) }}" id="frm-tpl" style="margin:0"><button class="ghost" style="color:var(--ink);margin:0" title="Сохранить описание, задачи и позиции КП как шаблон">📋 В шаблоны</button></form>
+        <form method="post" action="{{ url_for('export_order', oid=o.id) }}" id="frm-export" style="margin:0"><button class="ghost" style="color:var(--ink);margin:0">⬇ Экспорт в ZIP</button></form>
+      </div>
+      <div class="box" id="sec-archive" style="margin:0 0 10px;padding:12px"><h2>📦 Архив</h2><p class="mute">{{ arch_note }}</p>
+        <form method="post" action="{{ url_for('order_archive', oid=o.id) }}" onsubmit="return confirm('Отправить заказ в архив? Файлы переедут в папку архива, заказ можно будет восстановить.')"><button>Отправить в архив</button></form>
+        <form method="post" action="{{ url_for('order_keep', oid=o.id) }}"><button class="ghost" style="margin-top:8px">{{ 'Снять закрепление' if o.keep else 'Не архивировать автоматически' }}</button></form></div>
+      <form method="post" action="{{ url_for('delete_order', oid=o.id) }}" id="frm-del" onsubmit="return confirm('Удалить заказ и все его файлы на диске?')"><button class="ghost">🗑 Удалить заказ вместе с папкой</button></form>
+      </div>
+    </details>
     {% else %}
     <div class="box"><h2>Заказ №{{ o.id }}: {{ o.title }}</h2>
       <p class="mute">Срок: {{ o.deadline|ru_date }}<br>Статус: <span class="st st-{{ o.status }}">{{ o.status }}</span></p>
@@ -2233,7 +2253,9 @@ tick();setInterval(tick,1000);})();
       {% else %}<p class="mute">Заказ принят менеджером.</p>{% endif %}
     </div>
     {% endif %}
-    <div class="box" id="sec-checklist"><h2>✅ Чек-лист готовности</h2>
+    <details class="box foldbox" id="sec-checklist">
+      <summary><h2>✅ Чек-лист готовности</h2><span class="mute">{% if checklist %}Готово {{ checklist|selectattr('done')|list|length }} из {{ checklist|length }}{% else %}не заполнен{% endif %}</span></summary>
+      <div class="fold-body">
       {% if checklist %}
       {% set cd = checklist|selectattr('done')|list|length %}
       <p class="mute">Готово: <b>{{ cd }} из {{ checklist|length }}</b>{% if cd == checklist|length %} — заказ готов к сдаче{% endif %}</p>
@@ -2250,15 +2272,28 @@ tick();setInterval(tick,1000);})();
       <p class="mute">Стандартные пункты: ТЗ, материалы, проверка, согласование, оплата, передача файлов.</p>
       <form method="post" action="{{ url_for('checklist_init', oid=o.id) }}"><button>Добавить чек-лист готовности</button></form>
       {% else %}<p class="mute">Чек-лист не заполнен.</p>{% endif %}
-    </div>
-    <div class="box hist" style="margin-top:16px"><h2>История изменений</h2>
+      </div>
+    </details>
+    <details class="box hist foldbox" id="sec-history">
+      <summary><h2>История изменений</h2><span class="mute">{{ audit_rows|length }} записей</span></summary>
+      <div class="fold-body">
       {% if mgr %}<p style="margin:0 0 8px"><a href="{{ url_for('audit_page', entity='order', eid=o.id) }}">Весь журнал по заказу →</a></p>{% endif %}
       {% if audit_rows %}<div class="wrap"><table><tr><th>Когда</th><th>Кто</th><th>Действие</th><th>Было → стало</th><th>Примечание</th><th></th></tr>
       {% for a in audit_rows %}<tr><td class="mute" style="white-space:nowrap">{{ a.at }}</td><td>{{ a.username or '—' }}</td><td>{{ a.action }}</td><td class="mute">{{ a.old_value or '' }}{% if a.new_value %} → {{ a.new_value }}{% endif %}</td><td class="mute">{% if a.note %}<span class="hnote">Примечание: </span>{{ a.note }}{% endif %}</td><td>{% if mgr and not o.archived and a.action == 'status' or (mgr and not o.archived and a.action == 'edit' and a.note in ('название','срок','исполнитель')) %}<form method="post" action="{{ url_for('order_rollback', oid=o.id, aid=a.id) }}" style="display:inline;margin:0" onsubmit="return confirm('Вернуть прежнее значение?')"><button class="ghost" style="padding:2px 8px;font-size:12px;margin:0" title="Вернуть значение «{{ a.old_value or '—' }}»">↩ Вернуть</button></form>{% endif %}</td></tr>{% endfor %}</table></div>
       {% else %}<div class="empty">Изменений пока нет.</div>{% endif %}
-    </div>
+      </div>
+    </details>
   </div>
 </div>
+<script>
+(function(){
+window.openFold=function(id,anchor){var d=document.getElementById(id);if(!d)return true;if(d.tagName==='DETAILS')d.open=true;var t=(anchor&&document.getElementById(anchor))||d;setTimeout(function(){try{t.scrollIntoView({behavior:'smooth',block:'start'})}catch(e){}},30);var m=document.getElementById('osummore');if(m)m.open=false;return false};
+window.submitFrm=function(id){var f=document.getElementById(id);if(!f)return;if(f.requestSubmit)f.requestSubmit();else f.submit()};
+document.addEventListener('click',function(e){var m=document.getElementById('osummore');if(m&&m.open&&!m.contains(e.target))m.open=false});
+function openHash(){var id=location.hash.replace('#','');var d=document.getElementById(id);if(d&&d.tagName==='DETAILS'&&d.classList.contains('foldbox'))d.open=true}
+openHash();window.addEventListener('hashchange',openHash);
+})();
+</script>
 {% endif %}
 </main>
 {% if user %}<script>
@@ -2465,6 +2500,47 @@ q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();
   header{padding:10px 14px}
 }
 @media print{.mnav,.burger,header{display:none!important}main{padding:0}}
+</style><style>
+/* ===== Карточка заказа: сворачиваемые блоки, оплата плитками, документы списком ===== */
+.foldbox{padding:0}
+.foldbox>summary{list-style:none;cursor:pointer;padding:16px 20px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.foldbox>summary::-webkit-details-marker{display:none}
+.foldbox>summary h2{margin:0;font-size:16px}
+.foldbox>summary::after{content:'▾';margin-left:auto;color:var(--mute);font-size:13px;transition:transform .15s}
+.foldbox:not([open])>summary::after{transform:rotate(-90deg)}
+.foldbox>summary .mute{font-size:12px}
+.foldbox[open]>summary{border-bottom:1px solid var(--line)}
+.foldbox .fold-body{padding:14px 20px 18px}
+.moneycards{display:grid!important;grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:6px!important;flex-wrap:nowrap!important;margin-bottom:10px}
+.moneycards>div{min-width:0!important;padding:7px 8px!important;overflow:hidden}
+.moneycards span{display:block;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.moneycards b{font-size:12px!important;white-space:nowrap;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+@media(min-width:761px){.moneycards b{font-size:11.5px!important}}
+@media(max-width:760px){.moneycards b{font-size:clamp(10.5px,3.3vw,13px)!important}}
+@media(max-width:360px){.paybox-body{padding-left:10px;padding-right:10px}.moneycards>div{padding:6px!important}.moneycards b{font-size:10px!important;letter-spacing:-.03em}}
+.paybox>summary{flex-wrap:nowrap}
+.paybox-summeta{margin-left:auto;flex:1 1 auto;min-width:0;text-align:right;font-size:12px!important;line-height:1.3}
+.paybox>summary::after{flex:none}
+.doclist{display:flex;flex-direction:column;gap:6px}
+.docrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.docmain{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:10px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);font-size:14px;text-decoration:none}
+.docmain:hover{border-color:var(--accent);text-decoration:none}
+.docmain small{color:var(--mute);font-size:11px;margin-left:4px}
+.docic{width:22px;text-align:center;flex:none}
+.docsub{display:flex;gap:4px;flex:none}
+.docsub a{padding:6px 10px;border:1px solid var(--line);border-radius:999px;font-size:12px;color:var(--ink);background:var(--panel);text-decoration:none}
+.docsub a:hover{border-color:var(--accent)}
+.payopen-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
+.payopen{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border:1px solid var(--line);border-radius:999px;font-size:13px;font-weight:600;text-decoration:none;background:var(--bg);color:var(--ink)}
+.payopen:hover{border-color:var(--accent);text-decoration:none}
+.osum-more{position:relative;margin:0}
+.osum-more>summary{list-style:none;cursor:pointer}
+.osum-more>summary::-webkit-details-marker{display:none}
+.osum-more-list{position:absolute;right:0;top:calc(100% + 6px);min-width:236px;z-index:30;background:linear-gradient(180deg,#30353a,#262a2e);border:1px solid rgba(255,255,255,.07);border-radius:16px;box-shadow:var(--shadow-lg);padding:6px 0}
+.osum-more-list a,.osum-more-list button{display:block;width:100%;text-align:left;margin:0;padding:9px 16px;background:transparent;border:0;box-shadow:none;border-radius:0;color:var(--ink);font-weight:400;font-size:14px;text-decoration:none;min-height:0}
+.osum-more-list a:hover,.osum-more-list button:hover{background:rgba(47,168,255,.12)}
+.osum-more-list button.danger{color:#ff9a9a}
+@media(max-width:760px){.foldbox>summary{padding:13px 14px}.foldbox .fold-body{padding:12px 14px 14px}.osum-more-list{right:-4px}}
 </style><style>
 /* ===== Меню заказов: мобильные карточки, шторка фильтров, компактные строки ===== */
 .tbl-orders .stform{margin-top:0}
