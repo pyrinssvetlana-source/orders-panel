@@ -120,7 +120,7 @@ class OrderUITests(unittest.TestCase):
         self.assertIn('class="box fsec collapsible is-empty" id="sec-material"', html)
         self.assertIn('class="box fsec collapsible is-empty" id="sec-result"', html)
         self.assertIn('class="box fsec collapsible is-empty" id="sec-portfolio"', html)
-        self.assertIn("Добавить файлы:", html)
+        self.assertIn("Перетащите файлы сюда или нажмите, чтобы выбрать", html)
         self.assertNotIn('class="fmode"', html)
         self.assertIn(".fsec.is-empty", html)
 

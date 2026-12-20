@@ -1959,8 +1959,8 @@ b.addEventListener('click',function(e){e.stopPropagation();set(x.classList.conta
 if(location.hash==='#sec-tasks')set(true);});
 document.addEventListener('DOMContentLoaded',function(){var KEY='collapse:';
 function apply(el,collapsed){el.classList.toggle('collapsed',collapsed);var btn=el.querySelector('.collapse-btn');if(btn){btn.setAttribute('aria-expanded',collapsed?'false':'true');btn.textContent=collapsed?'▸':'▾';}}
-function load(el){if(!el.id)return;var saved=null;var srv=window.UI_PREFS&&window.UI_PREFS[el.id];if(srv==='1'||srv==='0')saved=srv;else try{saved=localStorage.getItem(KEY+el.id)}catch(e){}var collapsed=saved==='1';if(location.hash==='#'+el.id)collapsed=false;apply(el,collapsed);}
-document.querySelectorAll('.fsec.collapsible,.collapsible').forEach(function(el){if(!el.querySelector('.collapse-btn'))return;load(el);var btn=el.querySelector('.collapse-btn');btn.addEventListener('click',function(e){e.stopPropagation();var collapsed=!el.classList.contains('collapsed');apply(el,collapsed);try{localStorage.setItem(KEY+el.id,collapsed?'1':'0')}catch(e){}if(window.uiSave)uiSave(el.id,collapsed?'1':'0');});});
+function load(el){if(!el.id)return;var saved=null;var srv=window.UI_PREFS&&window.UI_PREFS[el.id];if(srv==='1'||srv==='0')saved=srv;else try{saved=localStorage.getItem(KEY+el.id)}catch(e){}var collapsed=saved==='1'||(saved===null&&el.classList.contains('is-empty'));if(location.hash==='#'+el.id)collapsed=false;apply(el,collapsed);}
+document.querySelectorAll('.fsec.collapsible,.collapsible').forEach(function(el){if(!el.querySelector('.collapse-btn'))return;load(el);var btn=el.querySelector('.collapse-btn');btn.addEventListener('click',function(e){e.stopPropagation();var collapsed=!el.classList.contains('collapsed');apply(el,collapsed);try{localStorage.setItem(KEY+el.id,collapsed?'1':'0')}catch(e){}if(window.uiSave)uiSave(el.id,collapsed?'1':'0');});var hd=el.querySelector('.fhead');if(hd)hd.addEventListener('click',function(e){if(e.target.closest('a,button,input,select,textarea,label,form,summary'))return;btn.click();});});
 window.addEventListener('hashchange',function(){var id=location.hash.replace('#','');var el=document.getElementById(id);if(el&&(el.classList.contains('fsec')||el.classList.contains('collapsible'))&&el.querySelector('.collapse-btn')){apply(el,false);try{localStorage.setItem(KEY+id,'0')}catch(e){}if(window.uiSave)uiSave(id,'0');}});});
 (function(){var w=document.getElementById('msgwrap'),btn=document.getElementById('msgbtn'),cls=document.getElementById('msgclose');if(!w||!btn)return;
 btn.addEventListener('click',function(e){e.stopPropagation();var on=!w.classList.contains('pinned');w.classList.remove('closed');w.classList.toggle('pinned',on);btn.setAttribute('aria-expanded',on?'true':'false');if(on){var t=document.getElementById('msgtext');if(t)setTimeout(function(){t.focus()},50);}});
@@ -1989,7 +1989,7 @@ tick();setInterval(tick,1000);})();
     {% macro files(list, kind, title, hint, may_upload, may_delete, mode='list') %}
     {% set ns = namespace(t=0) %}{% for f in list %}{% set ns.t = ns.t + (f.size or 0) %}{% endfor %}
     <div class="box fsec collapsible{% if not list %} is-empty{% endif %}" id="sec-{{ kind }}" data-kind="{{ kind }}" data-mode="{{ mode }}">
-      <div class="fhead"><button type="button" class="collapse-btn" aria-expanded="true" aria-controls="sec-{{ kind }}" title="Свернуть/развернуть">▾</button><h2>{{ title }}</h2><span class="mute">Файлов: {{ list|length }} · {{ ns.t|human }}</span>
+      <div class="fhead"><button type="button" class="collapse-btn" aria-expanded="true" aria-controls="sec-{{ kind }}" title="Свернуть/развернуть">▾</button><h2>{{ title }}</h2><span class="mute">{% if list %}Файлов: {{ list|length }} · {{ ns.t|human }}{% else %}0{% endif %}</span>
         <div class="ftools">
           {% if list|length > 1 %}<input class="fsearch" type="search" placeholder="Поиск" aria-label="Поиск по файлам">
           <select class="fsort" aria-label="Сортировка"><option value="new">Новые сверху</option><option value="old">Старые сверху</option><option value="name">По имени</option><option value="size">По размеру</option></select>{% endif %}
@@ -2040,7 +2040,7 @@ tick();setInterval(tick,1000);})();
       </div>
       {% else %}<div class="empty">{{ hint }}</div>{% endif %}
       {% if may_upload and not o.archived %}<form class="dropform" method="post" action="{{ url_for('upload', oid=o.id, kind=kind) }}" enctype="multipart/form-data">
-        <div class="drop"><span>⬆ {{ 'Перетащите файлы в этот раздел или выберите:' if list else 'Добавить файлы:' }}</span><input type="file" name="files" multiple><label class="cam-btn" title="Снять фото"><input type="file" name="files" accept="image/*" capture="environment" aria-label="Снять фото"><span>📷 Снять фото</span></label><button>Загрузить</button>
+        <div class="drop"><label class="drop-zone">⬆ Перетащите файлы сюда или нажмите, чтобы выбрать<input type="file" name="files" multiple class="drop-file" aria-label="Выбрать файлы"></label><label class="pick-btn" title="Выбрать файлы">📁 Выбрать файлы<input type="file" name="files" multiple aria-label="Выбрать файлы"></label><label class="cam-btn" title="Снять фото">📷 Снять фото<input type="file" name="files" accept="image/*" capture="environment" aria-label="Снять фото"></label><button type="submit" class="drop-submit">Загрузить</button>
           <div class="prog" hidden><i></i><span></span></div></div></form>{% endif %}
       </div>
     </div>{% endmacro %}
@@ -2105,11 +2105,13 @@ tick();setInterval(tick,1000);})();
       {% endif %}
     </div>
 
+    {% if not agent.ready %}
+    <details class="box foldbox" id="agent"><summary><h2>🤖 ИИ-агент</h2><span class="mute">не подключён</span></summary><div class="fold-body"><p class="mute" style="margin:0">Агент не подключён: {{ 'добавьте ключ API в разделе «ИИ-агент» (меню ☰).' if mgr else 'попросите менеджера добавить ключ API в разделе «ИИ-агент».' }}</p></div></details>
+    {% else %}
     <div class="box collapsible" id="agent">
       <div class="fhead"><button type="button" class="collapse-btn" aria-expanded="true" aria-controls="agent" title="Свернуть/развернуть">▾</button><h2>🤖 ИИ-агент: сборка портфолио</h2></div>
       <div class="sec-body">
-      {% if not agent.ready %}<p class="mute">Агент не подключён: {{ 'добавьте ключ API в разделе «ИИ-агент» (меню ☰).' if mgr else 'попросите менеджера добавить ключ API в разделе «ИИ-агент».' }}</p>
-      {% elif not o.archived %}
+      {% if not o.archived %}
       <form method="post" action="{{ url_for('agent_run', oid=o.id) }}">
         <label>Образец стиля</label><select name="sample_id"><option value="">Без образца (стандартный макет)</option>{% for s in agent.samples %}{% if s.status == 'ready' %}<option value="{{ s.id }}" {{ 'selected' if s.active }}>{{ s.name }}</option>{% endif %}{% endfor %}</select>
         <label>Что учесть (необязательно)</label><textarea name="note" rows="2" placeholder="Например: две страницы, акцент на фирменном стиле"></textarea>
@@ -2126,6 +2128,7 @@ tick();setInterval(tick,1000);})();
         {% if not o.archived and r.status not in ('queued', 'running') %}<form method="post" action="{{ url_for('agent_run_delete', oid=o.id, rid=r.id) }}" onsubmit="return confirm('Удалить результат вместе с файлами из портфолио?')"><button class="ghost" style="margin-top:8px">Удалить результат</button></form>{% endif %}</div>{% endfor %}
       </div>
     </div>
+    {% endif %}
     {% if agent.active %}<script>(function p(){fetch('{{ url_for("agent_status", oid=o.id) }}').then(function(r){return r.json()}).then(function(j){if(j.active){var e=document.getElementById('agstep');if(e&&j.step)e.textContent=j.step;setTimeout(p,2500)}else{location.reload()}}).catch(function(){setTimeout(p,4000)})})();</script>{% endif %}
     <div id="portfolio">{{ files(portfolio, 'portfolio', 'Портфолио: ' ~ ('✔ добавлено' if portfolio else '✖ не добавлено'), 'Портфолио к этому заказу пока не добавлено. Загрузите примеры работы.', True, True, 'cards') }}</div>
   </div>
@@ -2357,6 +2360,7 @@ $$('.fsec').forEach(function(sec){
       x.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded*100/e.total);$('i',prog).style.width=p+'%';$('span',prog).textContent=p+'%'}};
       x.onload=function(){location.hash='sec-'+sec.dataset.kind;location.reload()};x.onerror=function(){alert('Ошибка загрузки файлов');prog.hidden=true};x.send(fd)}
     form.addEventListener('submit',function(e){e.preventDefault();send(allFiles())});
+    $$('input[type=file]',form).forEach(function(inp){inp.addEventListener('change',function(){if(inp.files&&inp.files.length)send(inp.files)})});
     function hasFiles(e){return e.dataTransfer&&Array.prototype.indexOf.call(e.dataTransfer.types,'Files')>-1}
     ['dragenter','dragover'].forEach(function(n){sec.addEventListener(n,function(e){if(hasFiles(e)){e.preventDefault();sec.classList.add('dragging')}})});
     sec.addEventListener('dragleave',function(e){if(!sec.contains(e.relatedTarget))sec.classList.remove('dragging')});
@@ -2500,6 +2504,36 @@ q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();
   header{padding:10px 14px}
 }
 @media print{.mnav,.burger,header{display:none!important}main{padding:0}}
+</style><style>
+/* ===== Загрузка файлов и пустые разделы ===== */
+.drop{padding:0;border:2px dashed rgba(47,168,255,.28);border-radius:var(--radius);background:rgba(255,255,255,.015);flex-wrap:wrap}
+.drop-zone{position:relative;display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin:0;padding:14px 12px;cursor:pointer;font-size:13px;color:var(--mute);text-align:center;border-radius:inherit}
+.drop-zone:hover{color:var(--ink)}
+.drop-zone input,.pick-btn input{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden}
+.pick-btn{display:none}
+.drop-submit{display:none!important}
+.drop .prog{padding:0 12px 10px;margin:0;flex-basis:100%}
+.fsec.is-empty .sec-body{display:flex;flex-direction:column;align-items:stretch;gap:8px}
+.fsec.is-empty .empty{flex:none}
+.fsec.is-empty .dropform{flex:none!important;margin:0!important}
+.fsec.is-empty .ftools{display:none}
+.fsec.is-empty .fhead{margin-bottom:6px;flex-direction:row!important;align-items:center!important;flex-wrap:nowrap;gap:8px}
+.fsec.is-empty .fhead h2{text-align:left;min-width:0;flex:1 1 auto}
+.fsec.is-empty .fhead .mute{flex:none;margin-left:auto}
+.fsec.is-empty.collapsed{padding:10px 14px}
+.fsec.is-empty.collapsed .fhead{margin-bottom:0}
+.fsec.is-empty .fhead{cursor:pointer}
+.fsec.is-empty .collapse-btn{display:none}
+.fsec.is-empty .fhead::before{content:'▸';color:var(--mute);font-size:12px;flex:none}
+.fsec.is-empty:not(.collapsed) .fhead::before{content:'▾'}
+.fsec.is-empty .fhead h2{flex:1 1 auto}
+.fsec.is-empty .fhead .mute{font-size:12px}
+@media(max-width:760px){
+  .drop{border:0;background:none;padding:0;gap:8px;align-items:stretch}
+  .drop-zone{display:none}
+  .drop .cam-btn,.drop .pick-btn{display:flex;flex:1 1 0;width:auto;min-width:0;align-items:center;justify-content:center;gap:6px;padding:10px 6px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);font-size:12.5px;font-weight:600;line-height:1.15;cursor:pointer;min-height:44px;position:relative;white-space:normal;text-align:center}
+  .drop .prog{padding:0}
+}
 </style><style>
 /* ===== Карточка заказа: сворачиваемые блоки, оплата плитками, документы списком ===== */
 .foldbox{padding:0}
