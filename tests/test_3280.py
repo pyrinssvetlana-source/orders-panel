@@ -68,7 +68,9 @@ class Release3280Tests(unittest.TestCase):
         self.client.post(f"/order/{oid}/status", data={"status": "В работе"})
         html = self.client.get(f"/order/{oid}").get_data(as_text=True)
         self.assertIn("mquick", html)
-        self.assertIn("→ Новый", html)
+        self.assertIn("💬 Клиенту", html)
+        self.assertIn("🗨 Общение", html)
+        self.assertNotIn("→ Новый", html)
         self.assertIn("↩ Вернуть", html)
 
     def test_clients_photo_uses_camera(self):

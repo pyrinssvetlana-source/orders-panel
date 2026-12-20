@@ -1335,7 +1335,7 @@ tick();
   {% for s in statuses %}<a class="tab {{ 'on' if status == s }}" href="{{ index_url(status=s) }}">{{ s }}<b>{{ counts.get(s, 0) }}</b></a>{% endfor %}
   {% if user.role in ('manager', 'owner') %}<button type="button" class="newbtn" onclick="document.getElementById('newdlg').showModal()">+ Новый заказ</button>{% endif %}
 </div>
-{% if user.role in ('manager', 'owner') %}<button type="button" class="fab" onclick="document.getElementById('newdlg').showModal()" aria-label="Новый заказ" title="Новый заказ">+</button>{% endif %}
+{% if user.role in ('manager', 'owner') %}<button type="button" class="fab fab-index" onclick="document.getElementById('newdlg').showModal()" aria-label="Новый заказ" title="Новый заказ">+</button>{% endif %}
 <div class="grid one">
   <div class="box ovbox">
     {% set af = (1 if ex else 0) + (1 if due else 0) + (1 if client else 0) + (1 if hasf else 0) + (1 if tag else 0) + (1 if sort != 'new' else 0) + (1 if group else 0) %}
@@ -1792,6 +1792,14 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
       </details>{% endif %}
     </div>
   </div>
+  {% if mgr and not o.archived %}
+  <div class="osum-mob">
+    <div class="osum-mob-line"><span class="st st-{{ o.status }}">{{ o.status }}</span>{% if assignee %}<span>{{ assignee }}</span>{% endif %}{% if o.deadline %}<span>· до {{ o.deadline|ru_date }}</span>{% endif %}{% if d %}<span class="due {{ d[0] }}" style="display:inline">{{ d[1] }}</span>{% endif %}</div>
+    <div class="osum-mob-sum"><b>{{ o.amount|money }}</b></div>
+    <div class="osum-mob-sum2"><span class="mute">Оплачено:</span> <b>{{ paid|money }}</b> <span class="mute">· остаток:</span> <b>{{ (o.amount - paid)|money }}</b></div>
+  </div>
+  <details class="osum-edit" id="osumedit"><summary>Изменить</summary><div class="osum-edit-body">
+  {% endif %}
   <div class="osum-grid">
     <div class="osum-item"><span>Статус</span>
       {% if not o.archived and user.role != 'viewer' %}
@@ -1819,15 +1827,14 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
       <b>{{ o.amount|money }}{% if mgr %}<br><small>оплачено {{ paid|money }} · остаток {{ (o.amount - paid)|money }}</small>{% endif %}</b>
     </div>
   </div>
+  {% if mgr and not o.archived %}<button type="button" class="pfbtn osum-mob-edit" onclick="document.getElementById('editorder').showModal()">✎ Редактировать название и описание</button></div></details>{% endif %}
 </div>
 {% if not o.archived and user.role != 'viewer' %}
 <div class="mquick" aria-label="Быстрые действия">
   <div class="mq-row">
-  {% for s in quick_statuses if s != o.status %}<form method="post" action="{{ url_for('order_quick', oid=o.id) }}"><input type="hidden" name="field" value="status"><input type="hidden" name="value" value="{{ s }}"><button title="Перевести заказ в статус «{{ s }}»">→ {{ s }}</button></form>{% endfor %}
-  </div>
-  <div class="mq-row">
   {% if cl and cl.phone %}<a href="tel:{{ cl.phone }}">📞 Позвонить</a>{% endif %}
   <a href="#msg" onclick="var b=document.getElementById('msgbtn');if(b)b.click();return false">💬 Клиенту</a>
+  <a href="#chat" onclick="var c=document.getElementById('chat');if(c){c.open=true;c.scrollIntoView({behavior:'smooth',block:'start'})}return false">🗨 Общение</a>
   <a href="#sec-material">📷 Фото</a>
   </div>
 </div>
@@ -2182,6 +2189,20 @@ tick();setInterval(tick,1000);})();
         <div class="docrow"><a class="docmain" href="{{ url_for('doc_tpl_page', oid=o.id, kind='act') }}"><span class="docic">✅</span><span>Акт</span></a><span class="docsub"><a href="{{ url_for('act_pdf', oid=o.id) }}">PDF</a></span></div>
         <div class="docrow"><a class="docmain" href="{{ url_for('doc_tpl_page', oid=o.id, kind='invoice') }}"><span class="docic">🧾</span><span>Счёт</span></a></div>
       </div></details>{% endif %}
+    {% if feed is defined %}<details class="box foldbox chatbox" id="chat">
+      <summary><h2>💬 История общения</h2><span class="mute">{{ feed|length }} событий</span></summary>
+      <div class="fold-body chatbody">
+      {% if feed %}<div class="chatlog">
+      {% for it in feed %}{% if it.kind == 'msg' %}<div class="chatmsg {{ 'me' if it.author_type=='manager' else '' }}"><b>{{ it.author }} · {{ it.at }}</b><span class="t">{{ it.text }}</span></div>{% else %}<div class="chatout" title="{{ it.text }}">{{ '✔' if it.status == 'ok' else ('✎' if it.status == 'manual' else '✖') }} {{ it.label }} · {{ it.at[:16] }}{% if it.error %} · {{ it.error }}{% endif %}</div>{% endif %}{% endfor %}
+      </div>{% else %}<p class="mute" style="margin:0 0 10px">Сообщений пока нет.</p>{% endif %}
+      {% if qreplies %}<div class="chatqr">{% for q in qreplies %}<button type="button" class="ghost" style="color:var(--ink)" onclick='document.getElementById("chattext").value={{ q.text|tojson }}'>{{ q.text[:38] }}{{ '…' if q.text|length > 38 }}</button>{% endfor %}</div>{% endif %}
+      <form method="post" action="{{ url_for('add_message', oid=o.id) }}"><textarea id="chattext" name="text" rows="2" placeholder="Сообщение клиенту..."></textarea><div class="chatsend"><button type="submit">Отправить</button></div></form>
+      <details style="margin-top:8px"><summary class="mute" style="cursor:pointer">＋ Сохранить быстрый ответ</summary>
+        <form method="post" action="{{ url_for('quick_reply_add') }}" class="row" style="margin-top:6px"><input name="text" placeholder="Например: Макет готов, посмотрите, пожалуйста" required><button style="margin:0;flex:none">Сохранить</button></form>
+        {% for q in qreplies %}<form method="post" action="{{ url_for('quick_reply_delete', qid=q.id) }}" style="display:inline"><button class="ghost" style="font-size:11px;margin-top:4px">✕ {{ q.text[:30] }}</button></form>{% endfor %}
+      </details>
+      </div>
+    </details>{% endif %}
     {% if o.archived %}<div class="box"><h2>📦 Заказ в архиве</h2>
       <p class="mute">С {{ o.archived_at|dt }} · {{ 'автоматически' if o.archive_reason == 'auto' else 'вручную' }}.<br>Файлы можно смотреть и скачивать. Чтобы менять заказ и загружать файлы, восстановите его.</p>
       <p class="path">{{ base }}</p>
@@ -2295,6 +2316,7 @@ window.submitFrm=function(id){var f=document.getElementById(id);if(!f)return;if(
 document.addEventListener('click',function(e){var m=document.getElementById('osummore');if(m&&m.open&&!m.contains(e.target))m.open=false});
 function openHash(){var id=location.hash.replace('#','');var d=document.getElementById(id);if(d&&d.tagName==='DETAILS'&&d.classList.contains('foldbox'))d.open=true}
 openHash();window.addEventListener('hashchange',openHash);
+var ch=document.getElementById('chat');if(ch&&window.innerWidth>760)ch.open=true;
 })();
 </script>
 {% endif %}
@@ -2439,20 +2461,6 @@ body.dark .st{background:#333}
 <script>document.addEventListener('DOMContentLoaded',function(){var t=localStorage.getItem('theme');if(t==='dark')document.body.classList.add('dark')});
 function toggleTheme(){document.body.classList.toggle('dark');localStorage.setItem('theme',document.body.classList.contains('dark')?'dark':'light')}</script>
 <button onclick="toggleTheme()" style="position:fixed;bottom:12px;right:12px;z-index:999;padding:6px 10px;border-radius:8px;border:1px solid #ccc;background:#fff;cursor:pointer" title="Тёмная тема">🌙</button>
-{% if feed is defined %}<div class="box" id="chat" style="margin-top:12px">
-  <h2>История общения</h2>
-  <div style="max-height:260px;overflow-y:auto;border:1px solid #ddd;border-radius:8px;padding:8px;margin:8px 0">
-  {% for it in feed %}{% if it.kind == 'msg' %}<div style="padding:4px 8px;margin:4px 0;border-radius:8px;max-width:85%;{% if it.author_type=='manager' %}margin-left:auto;background:#e8f0fe{% else %}background:#f1f1f1{% endif %}">
-    <b>{{ it.author }}</b> <span class="mute">{{ it.at }}</span><br>{{ it.text }}</div>{% else %}<div class="mute" style="font-size:12px;margin:6px 0;padding:4px 8px;border-left:3px solid var(--line)" title="{{ it.text }}">
-    {{ '✔' if it.status == 'ok' else ('✎' if it.status == 'manual' else '✖') }} {{ it.label }} · {{ it.at[:16] }}{% if it.error %} · {{ it.error }}{% endif %}</div>{% endif %}{% endfor %}
-  </div>
-  {% if qreplies %}<div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">{% for q in qreplies %}<button type="button" class="ghost" style="color:var(--ink);font-size:12px" onclick='document.getElementById("chattext").value={{ q.text|tojson }}'>{{ q.text[:38] }}{{ '…' if q.text|length > 38 }}</button>{% endfor %}</div>{% endif %}
-  <form method="post" action="{{ url_for('add_message', oid=o.id) }}"><textarea id="chattext" name="text" rows="2" style="width:100%;padding:4px" placeholder="Сообщение клиенту..."></textarea><br><button type="submit" style="margin-top:4px">Отправить</button></form>
-  <details style="margin-top:6px"><summary class="mute" style="cursor:pointer">＋ Сохранить быстрый ответ</summary>
-    <form method="post" action="{{ url_for('quick_reply_add') }}" class="row" style="margin-top:6px"><input name="text" placeholder="Например: Макет готов, посмотрите, пожалуйста" required><button style="margin:0;flex:none">Сохранить</button></form>
-    {% for q in qreplies %}<form method="post" action="{{ url_for('quick_reply_delete', qid=q.id) }}" style="display:inline"><button class="ghost" style="font-size:11px;margin-top:4px">✕ {{ q.text[:30] }}</button></form>{% endfor %}
-  </details>
-</div>{% endif %}
 {% if anns is defined and anns %}<div class="box" id="notes" style="margin-top:12px">
   <h2>Замечания клиента на макетах</h2>
   {% for a in anns %}<div style="display:flex;gap:10px;align-items:flex-start;border-bottom:1px solid var(--line);padding:8px 0">
@@ -2504,6 +2512,46 @@ q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();
   header{padding:10px 14px}
 }
 @media print{.mnav,.burger,header{display:none!important}main{padding:0}}
+</style><style>
+/* ===== Телефон: компактная шапка заказа, шапка программы, история общения ===== */
+.fab{background:var(--blue);color:var(--accent-ink);text-decoration:none;border:0;box-shadow:0 8px 22px rgba(11,141,255,.5)}
+.fab:hover{text-decoration:none;filter:brightness(1.06)}
+.osum-mob{display:none}
+.osum-edit>summary{display:none}
+.osum-mob-edit{display:none}
+.chatbox .chatlog{max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--line);border-radius:12px;background:var(--bg);margin:0 0 10px}
+.chatmsg{max-width:88%;padding:7px 10px;border-radius:12px;background:var(--panel);border:1px solid var(--line);font-size:13px;line-height:1.45;overflow-wrap:anywhere}
+.chatmsg.me{margin-left:auto;background:rgba(47,168,255,.14);border-color:rgba(47,168,255,.35)}
+.chatmsg b{display:block;font-size:11px;color:var(--mute);font-weight:600;margin-bottom:2px}
+.chatmsg .t{white-space:pre-wrap}
+.chatout{font-size:12px;color:var(--mute);border-left:3px solid var(--line);padding:3px 8px;margin:0;overflow-wrap:anywhere}
+.chatqr{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 8px}
+.chatqr button{font-size:12px;padding:5px 10px;min-height:0;border-radius:999px;white-space:normal;text-align:left}
+.chatbox textarea{width:100%;margin-bottom:8px}
+.chatbox .chatsend{display:flex;justify-content:flex-end;margin:0}
+@media(max-width:760px){
+  header{flex-wrap:nowrap;gap:8px;padding:10px 12px}
+  header>.mute,header .crumb,header .me,header #crtmenu,header>.pflink{display:none!important}
+  header h1{font-size:16px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:0}
+  header h1 a{white-space:nowrap}
+  header .hsearch{margin-left:auto}
+  .order-sum{padding:12px 14px}
+  .order-sum h1{font-size:17px}
+  .osum-actions{display:none!important}
+  .osum-mob{display:block;margin-top:8px}
+  .osum-mob-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px}
+  .osum-mob-sum{margin-top:6px;font-size:13px}
+  .osum-mob-sum b{font-size:17px}
+  .osum-mob-sum2{margin-top:2px;font-size:12px}
+  .osum-mob-sum2 b{font-size:13px;white-space:nowrap}
+  .osum-edit>summary{display:inline-flex;align-items:center;gap:6px;margin-top:10px;padding:8px 14px;border:1px solid var(--line);border-radius:999px;background:var(--bg);font-size:13px;font-weight:600;cursor:pointer;list-style:none}
+  .osum-edit>summary::-webkit-details-marker{display:none}
+  .osum-edit>summary::after{content:'▾';font-size:11px;color:var(--mute);transition:transform .15s}
+  .osum-edit[open]>summary::after{transform:rotate(180deg)}
+  .osum-edit-body .osum-grid{margin-top:12px}
+  .osum-mob-edit{display:inline-flex;margin-top:12px}
+}
+@media(max-width:360px){.mquick button,.mquick a{font-size:11px;padding:8px 2px;overflow-wrap:normal;word-break:normal}}
 </style><style>
 /* ===== Загрузка файлов и пустые разделы ===== */
 .drop{padding:0;border:2px dashed rgba(47,168,255,.28);border-radius:var(--radius);background:rgba(255,255,255,.015);flex-wrap:wrap}
@@ -2631,7 +2679,7 @@ q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();
   .alerts>summary .alnk{display:inline-block}
 }
 </style>
-{% if user and view not in ('login', 'setup') %}<nav class="mnav" id="mnav" aria-label="Быстрая навигация">
+{% if user and view not in ('login', 'setup') %}{% if user.role in ('manager', 'owner') %}{% if view != 'index' %}<a class="fab fab-a" href="{{ url_for('index', new=1) }}" aria-label="Новый заказ" title="Новый заказ">+</a>{% endif %}{% endif %}<nav class="mnav" id="mnav" aria-label="Быстрая навигация">
   <a href="{{ url_for('index') }}" class="{{ 'cur' if nav_key == 'index' }}">{{ ic('index') }}Заказы</a>
   <a href="{{ url_for('today_page') }}" class="{{ 'cur' if nav_key == 'today_page' }}">{{ ic('today') }}Сроки</a>
   <a href="{{ url_for('board_page') }}" class="{{ 'cur' if nav_key == 'board_page' }}">{{ ic('board') }}Доска</a>
@@ -2644,12 +2692,14 @@ var def=['index','today_page','board_page','tasks_page'],slots;
 try{slots=JSON.parse(localStorage.getItem('mnav_slots')||'null')}catch(e){slots=null}
 if(!Array.isArray(slots)||!slots.length)slots=def;
 var short={index:'Заказы',today_page:'Сроки',board_page:'Доска',tasks_page:'Задачи',calendar_page:'Календарь',clients:'Клиенты',clients_regular:'Постоянные',reports_page:'Отчёты',documents_page:'Долги',portfolio_page:'Портфолио',archive_page:'Архив',settings_page:'Настройки',agent_page:'ИИ',workload_page:'Загрузка',services_page:'Услуги',templates_page:'Шаблоны',users:'Сотрудники',backups_page:'Снимки',trash_page:'Корзина',audit_page:'Журнал'};
-var html='';
-slots.slice(0,4).forEach(function(k){var a=d.querySelector('#dgroups a[data-key="'+k+'"]');if(!a)return;
+var html='',used=[];
+function addSlot(k,lbl){var a=d.querySelector('#dgroups a[data-key="'+k+'"]');if(!a)return;used.push(k);
  var bd=a.querySelector('.badge'),b=bd?'<span class="mnav-b">'+bd.textContent+'</span>':'';
  var ico=a.querySelector('.d-ic')?a.querySelector('.d-ic').innerHTML:'';
- html+='<a href="'+a.getAttribute('href')+'" class="'+(a.classList.contains('cur')?'cur':'')+'">'+ico+(short[k]||a.dataset.label)+b+'</a>'});
-html+='<button type="button" onclick="document.getElementById(\'burger\').click()"><svg class="ic" aria-hidden="true"><use href="#i-menu"></use></svg>Меню</button>';
+ html+='<a href="'+a.getAttribute('href')+'" class="'+(a.classList.contains('cur')?'cur':'')+'">'+ico+(lbl||short[k]||a.dataset.label)+b+'</a>'}
+slots.slice(0,3).forEach(function(k){addSlot(k)});
+if(used.indexOf('portfolio_page')<0)addSlot('portfolio_page','Портфолио');
+html+=`<button type="button" onclick="document.getElementById('burger').click()"><svg class="ic" aria-hidden="true"><use href="#i-menu"></use></svg>Меню</button>`;
 nav.innerHTML=html;})();
 </script>{% endif %}
 <script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(function(){})}</script>
