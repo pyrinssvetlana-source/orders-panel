@@ -246,6 +246,18 @@ body.noscroll{overflow:hidden}
   .hist table td:last-child{padding-top:6px}
   .hist table td button{padding:6px 14px!important;font-size:13px!important}
 }
+@media(max-width:860px){.themefab{display:none !important}}
+@media(max-width:760px){
+  .osum-tools{position:absolute;width:0;height:0;margin:0;padding:0;overflow:visible;z-index:95}
+  .osum-tools .taskbtn{display:none}
+  .osum-tools .taskpop{position:fixed;left:8px;right:8px;top:auto;bottom:calc(84px + env(safe-area-inset-bottom));width:auto;min-width:0;max-width:none;max-height:68vh;z-index:90;box-shadow:0 8px 30px rgba(0,0,0,.5)}
+}
+@media(max-width:700px){
+  dialog#newdlg{inset:auto 0 0 0;margin:0;width:100%;max-width:100%;max-height:92vh;max-height:92dvh;border-radius:18px 18px 0 0;border-left:0;border-right:0;border-bottom:0;padding:16px 14px calc(14px + env(safe-area-inset-bottom))}
+  dialog#newdlg[open]{display:flex;flex-direction:column;overflow:hidden}
+  dialog#newdlg form{display:flex;flex-direction:column;min-height:0;flex:1 1 auto;overflow-y:auto;margin:0;padding:0 2px 2px}
+  dialog#newdlg form>button{position:sticky;bottom:0;z-index:2;width:100%;margin:14px 0 0;padding:12px 16px;font-size:15px;border-radius:12px;box-shadow:0 -6px 18px var(--panel),0 4px 14px rgba(0,0,0,.3)}
+}
 .taskbtn{margin:0;padding:6px 12px;background:transparent;color:var(--ink);border:1px solid var(--line);border-radius:6px;font-weight:600;cursor:pointer;display:flex;gap:6px;align-items:center}
 .taskbtn:hover{background:var(--bg)}
 .taskpop{display:none;position:absolute;right:0;top:calc(100% + 6px);min-width:360px;max-width:560px;max-height:85vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 28px rgba(0,0,0,.25);z-index:30;padding:12px 14px;font-size:13px;line-height:1.5}
@@ -593,6 +605,7 @@ table.cal td{max-height:96px;overflow:auto}
   <div id="dnores" class="d-note" hidden>Ничего не найдено</div>
   <div class="d-sep"></div>
   <button type="button" class="d-link d-notif" id="notifbtn" title="Настроить уведомления в браузере">{{ ic('bell') }}<span>Уведомления:</span> <span id="notifstate" class="d-nstate">проверка…</span></button>
+  <button type="button" class="d-link" id="themedrawer" onclick="toggleTheme()">🌙 <span>Сменить тему</span></button>
   <label class="d-compact"><input type="checkbox" id="compactchk"> Компактное меню</label>
   <form method="post" action="{{ url_for('logout') }}"><button class="d-link" type="submit">{{ ic('logout') }} Выйти</button></form>
   <div class="d-foot mute">📁 {{ root }}<br>Версия {{ APP_VERSION }}</div>
@@ -1846,7 +1859,7 @@ document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('d
     {% if not portfolio and not o.archived %}<a class="hpill soon" href="#portfolio" title="Портфолио не добавлено">📷 Портфолио не добавлено</a>{% endif %}
     {% if o.tags %}{% for t in o.tags.split(',') %}{% if t %}<a class="tagchip" href="{{ url_for('index', tag=t) }}">#{{ t }}</a>{% endif %}{% endfor %}{% endif %}
   </div>
-  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+  <div class="osum-tools" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end">
   <div class="taskwrap" id="msgwrap">
     <button type="button" class="taskbtn" id="msgbtn" aria-haspopup="true" aria-expanded="false" title="Сообщение клиенту">💬 Клиенту</button>
     <div class="taskpop" id="msgpop" role="dialog" aria-label="Сообщить клиенту" style="min-width:0;width:min(420px,calc(100vw - 24px))">
@@ -2460,7 +2473,7 @@ body.dark .st{background:#333}
 </style>
 <script>document.addEventListener('DOMContentLoaded',function(){var t=localStorage.getItem('theme');if(t==='dark')document.body.classList.add('dark')});
 function toggleTheme(){document.body.classList.toggle('dark');localStorage.setItem('theme',document.body.classList.contains('dark')?'dark':'light')}</script>
-<button onclick="toggleTheme()" style="position:fixed;bottom:12px;right:12px;z-index:999;padding:6px 10px;border-radius:8px;border:1px solid #ccc;background:#fff;cursor:pointer" title="Тёмная тема">🌙</button>
+<button class="themefab" onclick="toggleTheme()" style="position:fixed;bottom:12px;right:12px;z-index:999;padding:6px 10px;border-radius:8px;border:1px solid #ccc;background:#fff;cursor:pointer" title="Тёмная тема">🌙</button>
 {% if anns is defined and anns %}<div class="box" id="notes" style="margin-top:12px">
   <h2>Замечания клиента на макетах</h2>
   {% for a in anns %}<div style="display:flex;gap:10px;align-items:flex-start;border-bottom:1px solid var(--line);padding:8px 0">
