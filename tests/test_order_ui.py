@@ -122,7 +122,9 @@ class OrderUITests(unittest.TestCase):
         self.assertIn('class="box fsec collapsible is-empty" id="sec-portfolio"', html)
         self.assertIn("Перетащите файлы сюда или нажмите, чтобы выбрать", html)
         self.assertNotIn('class="fmode"', html)
-        self.assertIn(".fsec.is-empty", html)
+        self.assertIn('href="/static/app.css?v=', html)
+        css = self.client.get("/static/app.css").get_data(as_text=True)
+        self.assertIn(".fsec.is-empty", css)
 
 
 if __name__ == "__main__":

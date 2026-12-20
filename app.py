@@ -32,7 +32,7 @@ import orders_backup
 import orders_archive
 import orders_reports
 import orders_features
-from orders_templates import PAGE, TEMPLATES_HTML, AUDIT_HTML, BACKUPS_HTML, SIMPLE_CSS
+from orders_templates import PAGE, TEMPLATES_HTML, AUDIT_HTML, BACKUPS_HTML, SIMPLE_CSS, APP_CSS, APP_JS
 from orders_archive import (archive_settings, log_archive, move_dir, archive_order, restore_order,
                             archive_candidates, run_auto_archive, archive_banner, archive_note)
 
@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.29.2"
+APP_VERSION = "3.29.3"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -256,7 +256,7 @@ LICENSE_PUBLIC_KEY_B64 = "WlGE5E7l47dD1pNyNqk4pL/GOZT9nd+hHM57ge2euqE="
 # Отдельный открытый ключ для подписи обновлений. Закрытый ключ хранится только у вендора
 # (keygen/keys/update_private.pem) и передаётся в сборку секретом ORDERS_PANEL_KEY_PEM.
 UPDATE_PUBLIC_KEY_B64 = "XDqfehcerD2P+e3Z/KLcFSPtZVDB7Vr2SrUHjwJAUWc="
-LICENSE_WHITELIST = ("static", "pwa_manifest", "pwa_sw", "pwa_icon", "login", "setup",
+LICENSE_WHITELIST = ("static", "app_css", "app_js", "pwa_manifest", "pwa_sw", "pwa_icon", "login", "setup",
                      "login_storage", "activate", "license_status", "settings_license_page")
 
 _MACHINE_ID = None
@@ -1195,7 +1195,7 @@ def apply_update(new_exe):
 def load_user():
     g.user = None
     if "_csrf" not in session: session["_csrf"] = secrets.token_urlsafe(24)
-    if request.endpoint in ("static", "pwa_manifest", "pwa_sw", "pwa_icon", "pwa_offline"): return
+    if request.endpoint in ("static", "app_css", "app_js", "pwa_manifest", "pwa_sw", "pwa_icon", "pwa_offline"): return
     if (request.path.startswith("/s/") or request.path.startswith("/brief")
             or request.path.startswith("/c/") or request.path.startswith("/intake/")
             or request.path.startswith("/pay/")): return
@@ -1916,6 +1916,20 @@ def _pwa_icon(size):
     buf = io.BytesIO(); img.save(buf, format="PNG"); b = buf.getvalue()
     _PWA_ICON_CACHE[size] = b; return b
 
+@app.route("/static/app.css")
+def app_css():
+    from flask import Response
+    r = Response(APP_CSS, mimetype="text/css")
+    r.headers["Cache-Control"] = "public, max-age=31536000, immutable" if request.args.get("v") else "no-cache"
+    return r
+
+@app.route("/static/app.js")
+def app_js():
+    from flask import Response
+    r = Response(APP_JS, mimetype="application/javascript")
+    r.headers["Cache-Control"] = "public, max-age=31536000, immutable" if request.args.get("v") else "no-cache"
+    return r
+
 @app.route("/manifest.webmanifest")
 def pwa_manifest():
     from flask import jsonify
@@ -1945,7 +1959,7 @@ def pwa_offline():
 @app.route("/sw.js")
 def pwa_sw():
     from flask import Response
-    js = """const CACHE='orders-v5';
+    js = """const CACHE='orders-v6';
 self.addEventListener('install',function(e){e.waitUntil(caches.open(CACHE).then(function(c){return c.addAll(['/offline','/manifest.webmanifest','/icon-192.png','/icon-512.png']);}));self.skipWaiting();});
 self.addEventListener('activate',function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==CACHE;}).map(function(k){return caches.delete(k);}));}));self.clients.claim();});
 function retry(u,t){return fetch(u).catch(function(){return new Promise(function(ok){setTimeout(ok,t);}).then(function(){return fetch(u);});});}
@@ -7103,7 +7117,7 @@ def calendar_page():
                          f"<td><a href='{url_for('order', oid=it['order_id'])}#sec-tasks'>☑ {_html.escape(it['title'])} (заказ №{it['order_id']})</a></td>"
                          f"<td class='mute'>{_html.escape(it['status'] or '')}</td></tr>")
         body += "</table></div>"
-    body += ("<div class='calwrap'><table class='cal'><tr>" + "".join(f"<th>{d}</th>" for d in ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")) + "</tr><tr>")
+    body += ("<div class='calwrap calmtable'><table class='cal'><tr>" + "".join(f"<th>{d}</th>" for d in ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")) + "</tr><tr>")
     for i, cell in enumerate(cells):
         if i and i % 7 == 0: body += "</tr><tr>"
         if not cell: body += "<td class='empty'></td>"; continue
@@ -7125,6 +7139,26 @@ def calendar_page():
         body += (f"<td{(' class=today' if cell_date == today else '')}"
                  f"><div class='cal-d'><b>{cell}</b>{add}</div>{items}</td>")
     body += "</tr></table></div>"
+    wd = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+    days_items = []
+    for dnum in sorted(set(list(by_day.keys()) + list(tby_day.keys()))):
+        cell_date = date(first.year, first.month, int(dnum))
+        items = ""
+        if kind != "tasks":
+            for o in by_day.get(int(dnum), []):
+                late = cell_date < today and o["status"] != "Выполнен"
+                items += (f"<a class='ev{' late' if late else ''}' href='{url_for('order', oid=o['id'])}'>"
+                          f"<em class='evn'>№{o['id']}</em>{_html.escape(o['title'])}"
+                          + (f"<span>{_html.escape(names.get(o['assignee_id'], ''))}</span>" if o['assignee_id'] else "") + "</a>")
+        if kind != "orders":
+            for t in tby_day.get(int(dnum), []):
+                items += (f"<a class='tk{' late' if cell_date < today else ''}' href='{url_for('order', oid=t['order_id'])}#sec-tasks'>"
+                          f"<em class='evn'>☑ №{t['order_id']}</em>{_html.escape(t['title'])}</a>")
+        add2 = (f"<a class='cal-add-inline' href='{url_for('index', d=cell_date.isoformat())}'>+ новый заказ на этот день</a>") if is_mgr() else ""
+        days_items.append(f"<div class='cal-day{' today' if cell_date == today else ''}'><div class='cal-date'><b>{cell_date.strftime('%d.%m')}</b>{wd[cell_date.weekday()]}</div><div class='cal-items'>{items}{add2}</div></div>")
+    body += "<div class='calwrap cal-list'><h2>Сроки по дням</h2>"
+    body += "".join(days_items) if days_items else "<p class='mute' style='margin:0'>В этом месяце сроков и задач нет.</p>"
+    body += "</div>"
     load = {}
     for o in rows:
         if o["assignee_id"]: load[o["assignee_id"]] = load.get(o["assignee_id"], 0) + 1
@@ -8045,7 +8079,7 @@ def board_page():
     where, args = ("1=1", []) if can_view_all() else ("assignee_id=?", [g.user["id"]])
     rows = db().execute(f"SELECT * FROM orders WHERE archived=0 AND {where} ORDER BY deadline IS NULL, deadline, id DESC", args).fetchall()
     cols = {s: [o for o in rows if o["status"] == s] for s in STATUSES}
-    return render("board", cols=cols, statuses=STATUSES, today_iso=date.today().isoformat(),
+    return render("board", cols=cols, statuses=STATUSES, move_statuses=(STATUSES if is_mgr() else EXECUTOR_STATUSES), today_iso=date.today().isoformat(),
                   names={u["id"]: u["full_name"] for u in db().execute("SELECT id, full_name FROM users")},
                   cmap={r["id"]: r for r in db().execute("SELECT * FROM clients")})
 

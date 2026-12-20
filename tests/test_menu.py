@@ -77,8 +77,10 @@ class MenuTests(unittest.TestCase):
         self.assertIn('<use href="#i-settings"></use>', html)
         self.assertNotIn('>📋<', html)
         self.assertNotIn('>⚙<', html)
-        self.assertIn('.ic{width:22px;height:22px', html)
-        self.assertIn('.d-ic .ic{width:21px;height:21px}', html)
+        css = self.client.get("/static/app.css").get_data(as_text=True)
+        self.assertIn(".ic{width:22px;height:22px", css)
+        self.assertIn(".d-ic .ic{width:21px;height:21px}", css)
+        self.assertIn('href="/static/app.css?v=', html)
 
     def test_2_search_api_finds_sections_and_settings(self):
         items = self.client.get("/api/search?q=Отчёты").get_json()["items"]
@@ -131,8 +133,10 @@ class MenuTests(unittest.TestCase):
     def test_6_mobile_nav_config_and_autoclose(self):
         html = self.client.get("/").get_data(as_text=True)
         self.assertIn('id="mnav"', html)
-        self.assertIn("mnav_slots", html)
-        self.assertIn("innerWidth<=860", html)
+        self.assertIn('src="/static/app.js?v=', html)
+        js = self.client.get("/static/app.js").get_data(as_text=True)
+        self.assertIn("mnav_slots", js)
+        self.assertIn("innerWidth<=860", js)
         s = self.client.get("/settings").get_data(as_text=True)
         self.assertIn("Кнопки внизу на телефоне", s)
         self.assertIn("mnav_slots", s)
@@ -140,11 +144,13 @@ class MenuTests(unittest.TestCase):
     def test_7_pins_recent_and_12_compact_mode(self):
         html = self.client.get("/").get_data(as_text=True)
         self.assertIn('id="dquick"', html)
-        self.assertIn("menu_pins", html)
-        self.assertIn("menu_recent", html)
+        js = self.client.get("/static/app.js").get_data(as_text=True)
+        self.assertIn("menu_pins", js)
+        self.assertIn("menu_recent", js)
         self.assertIn('id="compactchk"', html)
-        self.assertIn("menu_compact", html)
-        self.assertIn(".drawer.compact .g-full", html)
+        self.assertIn("menu_compact", js)
+        css = self.client.get("/static/app.css").get_data(as_text=True)
+        self.assertIn(".drawer.compact .g-full", css)
         self.assertIn('class="g-compact">Ещё', html)
 
     def test_8_create_menu_and_10_no_duplicates(self):
@@ -159,9 +165,11 @@ class MenuTests(unittest.TestCase):
 
     def test_9_notif_status_and_11_keyboard(self):
         html = self.client.get("/").get_data(as_text=True)
-        for frag in ('id="notifbtn"', 'id="notifstate"', "запрещены в браузере", "ArrowDown",
-                     "e.key==='m'", "focusables", "e.key==='Tab'"):
+        for frag in ('id="notifbtn"', 'id="notifstate"'):
             self.assertIn(frag, html)
+        js = self.client.get("/static/app.js").get_data(as_text=True)
+        for frag in ("запрещены в браузере", "ArrowDown", "e.key==='m'", "focusables", "e.key==='Tab'"):
+            self.assertIn(frag, js)
 
     def test_quick_task_from_menu(self):
         oid = self._order("Задача из шапки")

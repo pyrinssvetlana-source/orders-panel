@@ -1639,14 +1639,15 @@ tick();
 {% for c in followups %}<tr><td><a href="{{ url_for('client', cid=c.id) }}"><b>{{ c.name }}</b></a></td><td class="mute">{{ c.phone or '—' }}</td><td class="mute">{{ c.next_contact|ru_date }}</td></tr>{% endfor %}</table>
 {% else %}<div class="empty">Напоминаний о контакте нет.</div>{% endif %}</div>
 {% elif view == 'board' %}
-<p class="mute" style="margin-top:0">Перетащите карточку в другой столбец — статус заказа изменится.</p>
+<p class="mute" style="margin-top:0">Перетащите карточку в другой столбец — статус заказа изменится. На телефоне нажмите «Переместить» на карточке.</p>
 <div class="board">
 {% for s in statuses %}<div class="bcol" data-status="{{ s }}">
   <h3>{{ s }} <span class="mute">{{ cols[s]|length }}</span></h3>
-  {% for o in cols[s] %}<a class="bcard" href="{{ url_for('order', oid=o.id) }}" draggable="true" data-id="{{ o.id }}">
+  {% for o in cols[s] %}<div class="bitem"><a class="bcard" href="{{ url_for('order', oid=o.id) }}" draggable="true" data-id="{{ o.id }}">
     <b>№{{ o.id }} {{ o.title }}</b>
     <span class="mute">{{ cmap.get(o.client_id).name if cmap.get(o.client_id) else (o.client or '—') }}</span>
-    <span class="bmeta"><span class="{{ 'due late' if o.deadline and o.deadline < today_iso else '' }}">{{ o.deadline|ru_date if o.deadline else 'без срока' }}</span><span class="mute">{{ names.get(o.assignee_id) or '' }}</span></span></a>{% endfor %}
+    <span class="bmeta"><span class="{{ 'due late' if o.deadline and o.deadline < today_iso else '' }}">{{ o.deadline|ru_date if o.deadline else 'без срока' }}</span><span class="mute">{{ names.get(o.assignee_id) or '' }}</span></span></a>
+    <details class="bmove"><summary>Переместить</summary><div class="bmove-list">{% for s2 in move_statuses if s2 != s %}<button type="button" data-status="{{ s2 }}" onclick="moveOrder({{ o.id }}, this.dataset.status)">{{ s2 }}</button>{% endfor %}</div></details></div>{% endfor %}
   {% if not cols[s] %}<div class="empty">Пусто</div>{% endif %}
 </div>{% endfor %}
 </div>
@@ -1656,6 +1657,8 @@ document.querySelectorAll('.bcard').forEach(function(c){c.addEventListener('drag
 document.querySelectorAll('.bcol').forEach(function(col){col.addEventListener('dragover',function(e){e.preventDefault();col.classList.add('over')});col.addEventListener('dragleave',function(){col.classList.remove('over')});
  col.addEventListener('drop',function(e){e.preventDefault();col.classList.remove('over');if(!drag)return;var f=new FormData();f.append('status',col.dataset.status);f.append('_csrf','{{ csrf_token() }}');
   fetch('/api/order/'+drag.dataset.id+'/move',{method:'POST',body:f}).then(function(r){return r.json()}).then(function(j){if(j.ok)location.reload();else alert(j.msg||'Не удалось')}).catch(function(){alert('Ошибка сети')})})});})();
+window.moveOrder=function(id,st){var f=new FormData();f.append('status',st);f.append('_csrf','{{ csrf_token() }}');
+ fetch('/api/order/'+id+'/move',{method:'POST',body:f}).then(function(r){return r.json()}).then(function(j){if(j.ok)location.reload();else alert(j.msg||'Не удалось')}).catch(function(){alert('Ошибка сети')})};
 </script>
 {% elif view == 'security' %}
 <div class="grid">
@@ -2590,6 +2593,24 @@ q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();
   .osum-mob-edit{display:inline-flex;margin-top:12px}
 }
 @media(max-width:360px){.mquick button,.mquick a{font-size:11px;padding:8px 2px;overflow-wrap:normal;word-break:normal}}
+.bmove{display:none;margin:0 0 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:6px 10px}
+.bmove summary{cursor:pointer;font-size:12.5px;color:var(--mute);list-style:none}
+.bmove summary::-webkit-details-marker{display:none}
+.bmove summary::before{content:"⇄ "}
+.bmove-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.bmove-list button{margin:0;padding:7px 10px;font-size:12.5px;border-radius:8px;background:var(--bg);color:var(--ink);border:1px solid var(--line);font-weight:600}
+.bmove-list button:active{border-color:var(--accent)}
+@media(max-width:860px){.bmove{display:block}}
+.cal-list{display:none}
+.cal-day{display:flex;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
+.cal-day:last-child{border-bottom:0}
+.cal-day.today .cal-date b{color:var(--accent)}
+.cal-date{flex:0 0 52px;text-align:center;font-size:12px;color:var(--mute);line-height:1.25}
+.cal-date b{display:block;font-size:17px;color:var(--ink)}
+.cal-items{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:6px}
+.cal-items .ev,.cal-items .tk{display:block;font-size:13px;padding:7px 9px;border-radius:9px;white-space:normal;word-break:break-word}
+.cal-items .cal-add-inline{align-self:flex-start;font-size:12px;color:var(--accent);padding:2px 0}
+@media(max-width:700px){.calmtable{display:none}.cal-list{display:block}}
 </style><style>
 /* ===== Загрузка файлов и пустые разделы ===== */
 .drop{padding:0;border:2px dashed rgba(47,168,255,.28);border-radius:var(--radius);background:rgba(255,255,255,.015);flex-wrap:wrap}
@@ -2742,3 +2763,33 @@ nav.innerHTML=html;})();
 </script>{% endif %}
 <script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(function(){})}</script>
 </body></html>"""
+
+# --- внешние стили и скрипты: браузер кэширует их отдельно от страницы ---
+import re as _re
+
+_CSS_RE = _re.compile(r"<style>\n?(.*?)</style>\n?", _re.S)
+_css_blocks = _CSS_RE.findall(PAGE)
+assert len(_css_blocks) == 7, f"ожидалось 7 блоков стилей, найдено {len(_css_blocks)}"
+APP_CSS = "\n".join(b.strip("\n") for b in _css_blocks) + "\n"
+PAGE = _CSS_RE.sub("", PAGE)
+_head_icon = '<link rel="apple-touch-icon" href="/icon-192.png">'
+assert PAGE.count(_head_icon) == 1
+PAGE = PAGE.replace(_head_icon, _head_icon + '\n<link rel="stylesheet" href="/static/app.css?v={{ APP_VERSION }}">')
+
+_JS_EXTRACT = {1, 9, 12, 15, 16, 17, 18, 21, 22, 23, 24, 25}
+_SCRIPT_TAG_RE = _re.compile(r"<script([^>]*)>(.*?)</script>", _re.S)
+_js_out = []
+_js_seen = [0]
+def _js_sub(m):
+    i = _js_seen[0]; _js_seen[0] += 1
+    body = m.group(2)
+    if i in _JS_EXTRACT:
+        assert "{{" not in body and "{%" not in body, f"скрипт {i} содержит шаблон"
+        _js_out.append(body.strip("\n"))
+        return ""
+    return m.group(0)
+PAGE = _SCRIPT_TAG_RE.sub(_js_sub, PAGE)
+assert len(_js_out) == len(_JS_EXTRACT), f"извлечено скриптов: {len(_js_out)}"
+APP_JS = "\n".join(_js_out) + "\n"
+assert PAGE.count("</body>") == 1
+PAGE = PAGE.replace("</body>", '<script src="/static/app.js?v={{ APP_VERSION }}"></script>\n</body>')

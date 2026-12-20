@@ -43,7 +43,7 @@ class Release3280Tests(unittest.TestCase):
 
     def test_service_worker_serves_cached_page_offline(self):
         js = self.client.get("/sw.js").get_data(as_text=True)
-        self.assertIn("orders-v5", js)
+        self.assertIn("orders-v6", js)
         self.assertIn("caches.match(r)", js)
         self.assertIn("caches.match('/offline')", js)
 
