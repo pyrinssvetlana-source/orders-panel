@@ -1327,7 +1327,7 @@ tick();
 {% if upd and not (remote_upd and remote_upd.version == upd.version) %}<div class="alert soon">Найдено обновление программы: версия <b>{{ upd.version }}</b>. <a href="{{ url_for('update_page') }}">Установить</a></div>{% endif %}
 {% if arch and arch.n %}<div class="alert soon">Скоро в архив: заказов — <b>{{ arch.n }}</b>. <a href="{{ url_for('archive_page', tab='soon') }}">Посмотреть</a></div>{% endif %}
 {% if alerts %}<details class="alerts">
-  <summary>Сроки: <b>{{ alerts|length }}</b>{% if late_n %} · <span class="late-t">просрочено {{ late_n }}</span>{% endif %}{% if alerts|length > late_n %} · скоро {{ alerts|length - late_n }}{% endif %}</summary>
+  <summary>Сроки: <b>{{ alerts|length }}</b>{% if late_n %} · <a class="alnk late-t" href="{{ index_url(due='late') }}" onclick="event.preventDefault();event.stopPropagation();location.href=this.href">просрочено {{ late_n }}</a>{% endif %}{% if alerts|length > late_n %} · <a class="alnk" href="{{ index_url(due='soon') }}" onclick="event.preventDefault();event.stopPropagation();location.href=this.href">скоро {{ alerts|length - late_n }}</a>{% endif %}</summary>
   {% for o, d in alerts %}<div class="alert {{ d[0] }}"><a href="{{ url_for('order', oid=o.id) }}">№{{ o.id }} {{ o.title }}</a> — {{ d[1] }}</div>{% endfor %}
 </details>{% endif %}
 <div class="tabs">
@@ -1335,11 +1335,15 @@ tick();
   {% for s in statuses %}<a class="tab {{ 'on' if status == s }}" href="{{ index_url(status=s) }}">{{ s }}<b>{{ counts.get(s, 0) }}</b></a>{% endfor %}
   {% if user.role in ('manager', 'owner') %}<button type="button" class="newbtn" onclick="document.getElementById('newdlg').showModal()">+ Новый заказ</button>{% endif %}
 </div>
+{% if user.role in ('manager', 'owner') %}<button type="button" class="fab" onclick="document.getElementById('newdlg').showModal()" aria-label="Новый заказ" title="Новый заказ">+</button>{% endif %}
 <div class="grid one">
   <div class="box ovbox">
-    <form method="get" class="filters">
+    {% set af = (1 if ex else 0) + (1 if due else 0) + (1 if client else 0) + (1 if hasf else 0) + (1 if tag else 0) + (1 if sort != 'new' else 0) + (1 if group else 0) %}
+    <form method="get" class="filters" id="filters">
       {% if status %}<input type="hidden" name="status" value="{{ status }}">{% endif %}
       <input type="search" name="q" value="{{ q }}" placeholder="Поиск: №, название, описание, клиент, телефон">
+      <button type="button" class="fbtn" id="fopen" aria-expanded="false" aria-controls="fmore">Фильтры<span class="fcnt" id="fcnt">{{ af if af else '' }}</span></button>
+      <div class="fmore" id="fmore">
       <input name="tag" value="{{ tag }}" placeholder="Тег" aria-label="Тег" style="max-width:130px">
       {% if user.role in ('manager', 'owner') %}<select name="exec" aria-label="Исполнитель"><option value="">Все исполнители</option>
         <option value="none" {{ 'selected' if ex == 'none' }}>Без исполнителя</option>
@@ -1365,14 +1369,25 @@ tick();
       <label class="chk grp"><input type="checkbox" name="group" value="1" {{ 'checked' if group }}> По клиенту</label>
       <button>Найти</button>
       {% if q or ex or due or client or hasf or tag or sort != 'new' or group %}<a href="{{ url_for('index', status=status or None) }}">Сбросить</a>{% endif %}
+      </div>
     </form>
+    {% if af %}<div class="fchips">
+      {% if q %}<a class="fchip" href="{{ index_url(q='') }}" title="Убрать поиск">Поиск: {{ q[:24] }}{{ '…' if q|length > 24 }} <b>✕</b></a>{% endif %}
+      {% if tag %}<a class="fchip" href="{{ index_url(tag='') }}" title="Убрать фильтр по тегу">Тег: #{{ tag }} <b>✕</b></a>{% endif %}
+      {% if ex %}{% set exn = namespace(v='Без исполнителя') %}{% for e in execs %}{% if e.id|string == ex %}{% set exn.v = e.full_name %}{% endif %}{% endfor %}<a class="fchip" href="{{ index_url(exec='') }}" title="Убрать фильтр по исполнителю">Исполнитель: {{ exn.v }} <b>✕</b></a>{% endif %}
+      {% if due %}{% set duel = {'late':'Просроченные','soon':'Срок ≤ ' ~ SOON_DAYS ~ ' дн.','week':'Срок до 7 дней','none':'Без срока'} %}<a class="fchip" href="{{ index_url(due='') }}" title="Убрать фильтр по сроку">Срок: {{ duel.get(due, due) }} <b>✕</b></a>{% endif %}
+      {% if client %}{% set cln = namespace(v='Клиент') %}{% for c in cls %}{% if c.id|string == client %}{% set cln.v = c.name %}{% endif %}{% endfor %}<a class="fchip" href="{{ index_url(client='') }}" title="Убрать фильтр по клиенту">Клиент: {{ cln.v }} <b>✕</b></a>{% endif %}
+      {% if hasf %}{% set hasl = {'none':'Без файлов','any':'С файлами','material':'Есть материалы','result':'Есть результаты','portfolio':'Есть портфолио','source':'Есть исходники'} %}<a class="fchip" href="{{ index_url(has='') }}" title="Убрать фильтр по файлам">Файлы: {{ hasl.get(hasf, hasf) }} <b>✕</b></a>{% endif %}
+      {% if sort != 'new' %}{% set sortl = {'old':'Старые сверху','deadline':'По сроку','status':'По статусу'} %}<a class="fchip" href="{{ index_url(sort='new') }}" title="Убрать сортировку">Сортировка: {{ sortl.get(sort, sort) }} <b>✕</b></a>{% endif %}
+      {% if group %}<a class="fchip" href="{{ index_url(group='') }}" title="Убрать группировку">По клиенту <b>✕</b></a>{% endif %}
+    </div>{% endif %}
     <div class="savedf">
       {% for f in filters %}<span class="chip"><a href="{{ url_for('index') }}?{{ f.query }}" title="{{ f.query }}">{{ f.name }}</a><form method="post" action="{{ url_for('filter_delete', fid=f.id) }}"><button class="x" title="Удалить фильтр">✕</button></form></span>{% endfor %}
       {% if q or ex or due or client or hasf or tag or status %}<form method="post" action="{{ url_for('filter_save') }}" class="savef"><input type="hidden" name="query" value="{{ saved_query }}"><input name="name" placeholder="Название фильтра" required><button class="ghost" style="color:var(--ink)">★ Сохранить фильтр</button></form>{% endif %}
     </div>
     {% if q or ex or due or client or hasf or tag %}<p class="mute">Найдено: {{ orders|length }} из {{ total }}</p>{% endif %}
-    {% if orders and user.role in ('manager', 'owner') %}<form id="bulkorders" method="post" action="{{ url_for('orders_bulk') }}" class="bulkbar2">
-      <b>Выбранные:</b>
+    {% if orders and user.role in ('manager', 'owner') %}<form id="bulkorders" method="post" action="{{ url_for('orders_bulk') }}" class="bulkbar2" hidden>
+      <b>Выбрано: <span id="bulkcnt">0</span></b>
       <select name="status" aria-label="Новый статус"><option value="">Статус…</option>{% for s in statuses %}<option>{{ s }}</option>{% endfor %}</select>
       <button name="action" value="status">Применить статус</button>
       <select name="assignee" aria-label="Исполнитель"><option value="">Исполнитель…</option>{% for e in execs %}<option value="{{ e.id }}">{{ e.full_name }}</option>{% endfor %}</select>
@@ -1382,28 +1397,37 @@ tick();
       <button name="action" value="archive" class="ghost" style="color:var(--warn)" onclick="return confirm('Отправить выбранные заказы в архив?')">В архив</button>
       <button type="button" onclick="var ids=[].map.call(document.querySelectorAll('.osel:checked'),function(c){return c.value}).join(',');if(!ids){alert('Выберите заказы');return;}window.open('/orders/print?ids='+encodeURIComponent(ids),'_blank')">🖨 Печать</button>
     </form>{% endif %}
-    {% if orders %}<table><tr>{% if user.role in ('manager', 'owner') %}<th><input type="checkbox" aria-label="Выбрать все" onclick="document.querySelectorAll('.osel').forEach(function(c){c.checked=this.checked},this)"></th>{% endif %}<th>№</th><th>Заказ</th><th>Исполнитель</th><th>Срок</th><th>Статус</th><th>Файлы<br><span class="mute">мат./гот./исх.</span></th><th>Задачи</th><th>Портфолио</th></tr>
+    {% if orders %}<table class="tbl-orders"><tr>{% if user.role in ('manager', 'owner') %}<th><input type="checkbox" aria-label="Выбрать все" onclick="document.querySelectorAll('.osel').forEach(function(c){c.checked=this.checked},this);if(window.updBulk)updBulk()"></th>{% endif %}<th>№</th><th>Заказ</th><th>Исполнитель</th><th>Срок</th><th>Статус</th><th>Файлы<br><span class="mute">мат./гот./исх.</span></th><th>Задачи</th><th>Портфолио</th></tr>
     {% set ns = namespace(prev=None) %}
     {% for o in orders %}{% set _cname = (cmap.get(o.client_id).name if cmap.get(o.client_id) else (o.client or 'Клиент не указан')) %}{% if group and _cname != ns.prev %}<tr class="client-group"><td colspan="9"><b>{{ _cname }}</b> <span class="mute">· {{ client_counts.get(_cname.lower(), 0) }} заказ(ов)</span></td></tr>{% set ns.prev = _cname %}{% endif %}{% set d = due_info(o) %}<tr data-href="{{ url_for('order', oid=o.id) }}">
-      {% if user.role in ('manager', 'owner') %}<td><input type="checkbox" class="osel" form="bulkorders" name="ids" value="{{ o.id }}" aria-label="Выбрать заказ №{{ o.id }}" onclick="event.stopPropagation()"></td>{% endif %}
+      {% if user.role in ('manager', 'owner') %}<td><input type="checkbox" class="osel" form="bulkorders" name="ids" value="{{ o.id }}" aria-label="Выбрать заказ №{{ o.id }}" onclick="event.stopPropagation();event.stopImmediatePropagation()" onchange="event.stopPropagation();if(window.updBulk)updBulk()"></td>{% endif %}
       <td>{{ o.id }}</td>
-      <td><div class="who">{{ avatar(cmap.get(o.client_id)) }}<div><a href="{{ url_for('order', oid=o.id) }}"><b>{{ o.title }}</b></a>{% if o.tags %}<div>{% for t in o.tags.split(',') %}{% if t %}<a class="tagchip" href="{{ url_for('index', tag=t) }}">#{{ t }}</a>{% endif %}{% endfor %}</div>{% endif %}<br><span class="mute">{{ '★ ' if regs.get(o.client_id) }}{% if cmap.get(o.client_id) and not o.archived %}<a href="{{ url_for('client', cid=o.client_id) }}" title="Карточка клиента">{{ o.client }}</a>{% if cmap[o.client_id].phone %} · {{ cmap[o.client_id].phone }}{% endif %}{% else %}{{ o.client or 'Клиент не указан' }}{% endif %}</span></div></div></td>
+      <td><div class="who">{{ avatar(cmap.get(o.client_id)) }}<div class="who-t"><a href="{{ url_for('order', oid=o.id) }}"><b>{{ o.title }}</b></a>{% if o.tags %}{% for t in o.tags.split(',') %}{% if t %} <a class="tagchip" href="{{ url_for('index', tag=t) }}">#{{ t }}</a>{% endif %}{% endfor %}{% endif %}<span class="mute who-cl">{{ '★ ' if regs.get(o.client_id) }}{% if cmap.get(o.client_id) and not o.archived %}<a href="{{ url_for('client', cid=o.client_id) }}" title="Карточка клиента">{{ o.client }}</a>{% if cmap[o.client_id].phone %} · {{ cmap[o.client_id].phone }}{% endif %}{% else %}{{ o.client or 'Клиент не указан' }}{% endif %}</span></div></div></td>
       <td>{{ names.get(o.assignee_id) or '—' }}</td>
       <td>{{ o.deadline|ru_date }}{% if d %}<span class="due {{ d[0] }}">{{ d[1] }}</span>{% endif %}</td>
-      <td><span class="st st-{{ o.status }}">{{ o.status }}</span>
-        {% if user.role != 'viewer' and (user.role in ('manager', 'owner') or o.status != 'Выполнен') %}<form class="stform" method="post" action="{{ url_for('set_status', oid=o.id) }}">
+      <td>{% if user.role != 'viewer' and (user.role in ('manager', 'owner') or o.status != 'Выполнен') %}<form class="stform" method="post" action="{{ url_for('set_status', oid=o.id) }}">
           <input type="hidden" name="next" value="{{ request.full_path.rstrip('?') }}">
-          <select name="status" aria-label="Сменить статус заказа №{{ o.id }}" onchange="this.form.submit()">
-            {% if o.status not in my_statuses %}<option value="" selected disabled>—</option>{% endif %}
+          <select name="status" class="st st-{{ o.status }} stsel" aria-label="Сменить статус заказа №{{ o.id }}" onchange="this.form.submit()">
+            {% if o.status not in my_statuses %}<option value="" selected disabled>{{ o.status }}</option>{% endif %}
             {% for s in my_statuses %}<option {{ 'selected' if s == o.status }}>{{ s }}</option>{% endfor %}</select>
-          <noscript><button title="Применить">✓</button></noscript></form>{% endif %}</td>
+          <noscript><button title="Применить">✓</button></noscript></form>{% else %}<span class="st st-{{ o.status }}">{{ o.status }}</span>{% endif %}</td>
       {% set mat, res, port, src = nfiles.get(o.id) or (0, 0, 0, 0) %}<td class="nf">
         {% if mat %}<a href="{{ url_for('order', oid=o.id) }}#sec-material" title="Материалы заказа">{{ mat }} мат.</a>{% endif %}
         {% if res %}<a href="{{ url_for('order', oid=o.id) }}#sec-result" title="Выполненные работы">{{ res }} гот.</a>{% endif %}
-        {% if src %}<a href="{{ url_for('order', oid=o.id) }}#sec-source" title="Исходники для портфолио">{{ src }} исх.</a>{% endif %}
-        {% if not (mat or res or src) %}<span class="mute">—</span>{% endif %}</td>
-      {% set tc = tcounts.get(o.id) %}<td>{% if tc %}<a href="{{ url_for('order', oid=o.id) }}#sec-tasks" title="Задачи заказа">{{ tc[0] }}/{{ tc[1] }}</a>{% else %}<span class="mute">—</span>{% endif %}</td>
-      <td>{% if port %}<a class="pfc ok" href="{{ url_for('order', oid=o.id) }}#portfolio" title="Портфолио заказа">✔ {{ port }}</a>{% elif o.status == 'Выполнен' %}<a class="pfc no" href="{{ url_for('order', oid=o.id) }}#portfolio" title="Заказ выполнен, портфолио не загружено">✖ нет</a>{% else %}<a class="mute" href="{{ url_for('order', oid=o.id) }}#portfolio" title="Портфолио не загружено">—</a>{% endif %}</td></tr>    {% endfor %}</table>
+        {% if src %}<a href="{{ url_for('order', oid=o.id) }}#sec-source" title="Исходники для портфолио">{{ src }} исх.</a>{% endif %}</td>
+      {% set tc = tcounts.get(o.id) %}<td>{% if tc %}<a href="{{ url_for('order', oid=o.id) }}#sec-tasks" title="Задачи заказа">{{ tc[0] }}/{{ tc[1] }}</a>{% endif %}</td>
+      <td>{% if port %}<a class="pfc ok" href="{{ url_for('order', oid=o.id) }}#portfolio" title="Портфолио заказа">✔ {{ port }}</a>{% elif o.status == 'Выполнен' %}<a class="pfc no" href="{{ url_for('order', oid=o.id) }}#portfolio" title="Заказ выполнен, портфолио не загружено">✖ нет</a>{% endif %}</td></tr>    {% endfor %}</table>
+    {% if orders %}<div class="ocards" aria-label="Заказы">{% set nc = namespace(prev=None) %}{% for o in orders %}{% set _cname = (cmap.get(o.client_id).name if cmap.get(o.client_id) else (o.client or 'Клиент не указан')) %}{% if group and _cname != nc.prev %}<div class="ocard-grp"><b>{{ _cname }}</b> · {{ client_counts.get(_cname.lower(), 0) }} заказ(ов)</div>{% set nc.prev = _cname %}{% endif %}{% set d = due_info(o) %}{% set mat, res, port, src = nfiles.get(o.id) or (0, 0, 0, 0) %}{% set tc = tcounts.get(o.id) %}
+      <div class="ocard" data-ohref="{{ url_for('order', oid=o.id) }}">
+        {% if user.role in ('manager', 'owner') %}<input type="checkbox" class="osel" form="bulkorders" name="ids" value="{{ o.id }}" aria-label="Выбрать заказ №{{ o.id }}">{% endif %}
+        <div class="oc-main">
+          <div class="oc-top"><span>№{{ o.id }}</span><span class="st st-{{ o.status }}">{{ o.status }}</span>{% if names.get(o.assignee_id) %}<span>{{ names[o.assignee_id] }}</span>{% endif %}</div>
+          <a class="oc-title" href="{{ url_for('order', oid=o.id) }}"><b>{{ o.title }}</b></a>{% if o.tags %}<div>{% for t in o.tags.split(',') %}{% if t %}<a class="tagchip" href="{{ url_for('index', tag=t) }}">#{{ t }}</a>{% endif %}{% endfor %}</div>{% endif %}
+          <div class="oc-meta">{{ '★ ' if regs.get(o.client_id) }}{% if cmap.get(o.client_id) and not o.archived %}<a href="{{ url_for('client', cid=o.client_id) }}">{{ o.client }}</a>{% if cmap[o.client_id].phone %} · {{ cmap[o.client_id].phone }}{% endif %}{% else %}{{ o.client or 'Клиент не указан' }}{% endif %}</div>
+          <div class="oc-foot"><span class="mute">{{ o.deadline|ru_date }}{% if d %} · <span class="due {{ d[0] }}" style="display:inline">{{ d[1] }}</span>{% endif %}</span>
+            <span class="oc-ic">{% if mat or res or src %}<a href="{{ url_for('order', oid=o.id) }}#sec-material" title="Файлы">📎 {{ mat + res + src }}</a>{% endif %}{% if tc %}<a href="{{ url_for('order', oid=o.id) }}#sec-tasks" title="Задачи">{{ tc[0] }}/{{ tc[1] }} задач</a>{% endif %}{% if port %}<a href="{{ url_for('order', oid=o.id) }}#portfolio" title="Портфолио">✔ {{ port }}</a>{% endif %}</span></div>
+        </div>
+      </div>{% endfor %}</div>{% endif %}
     {% if pages > 1 %}<div class="pager"><a class="tab {{ 'off' if page <= 1 }}" href="{{ purl(page - 1) if page > 1 else '#' }}">←</a><span class="mute">Страница {{ page }} из {{ pages }}</span><a class="tab {{ 'off' if page >= pages }}" href="{{ purl(page + 1) if page < pages else '#' }}">→</a><span class="mute">по {{ per }} на странице</span></div>{% endif %}
     {% else %}{{ emptybox('Заказов нет. Создайте первый кнопкой «+ Новый заказ».' if user.role in ('manager', 'owner') else 'Вам пока не назначены заказы.') }}{% endif %}
   </div>
@@ -2346,8 +2370,16 @@ setInterval(poll,5000);document.addEventListener('visibilitychange',function(){i
 function dirty(){
  return Array.prototype.some.call(document.querySelectorAll('input[type=checkbox]'),function(c){return c.checked!==c.defaultChecked})||Array.prototype.some.call(document.querySelectorAll('input:not([type=checkbox]):not([type=file]),textarea'),function(i){return i.value!==i.defaultValue})||Array.prototype.some.call(document.querySelectorAll('input[type=file]'),function(i){return i.files&&i.files.length})}
 function poll(){if(document.hidden)return;fetch(U,{headers:{'X-Requested-With':'XMLHttpRequest'},cache:'no-store'}).then(function(r){return r.json()}).then(function(j){if(!j||!j.sig)return;if(SIG===null)SIG=j.sig;else if(j.sig!==SIG&&!dirty())location.reload()}).catch(function(){})}
+(function(){var f=document.getElementById('bulkorders');if(!f)return;
+function upd(){var n=document.querySelectorAll('.osel:checked').length;var c=document.getElementById('bulkcnt');if(c)c.textContent=n;f.hidden=!n;document.body.classList.toggle('bulk-on',!!n)}
+window.updBulk=upd;document.addEventListener('change',function(e){if(e.target&&e.target.classList&&e.target.classList.contains('osel'))upd()});upd();})();
+(function(){var b=document.getElementById('fopen'),f=document.getElementById('filters');if(!b||!f)return;
+b.addEventListener('click',function(){var o=f.classList.toggle('open');b.setAttribute('aria-expanded',o?'true':'false')});
+if(f.classList.contains('open')||window.innerWidth>760)f.classList.remove('open');})();
 document.addEventListener('click',function(e){var tr=e.target.closest('tr[data-href]');
- if(!tr||e.target.closest('a,button,input,select,textarea,label,form,summary'))return;location.href=tr.dataset.href});
+ if(tr&&!e.target.closest('a,button,input,select,textarea,label,form,summary')){location.href=tr.dataset.href;return}
+ var cd=e.target.closest('.ocard[data-ohref]');
+ if(cd&&!e.target.closest('a,button,input,select,textarea,label,form,summary'))location.href=cd.dataset.ohref});
 poll();setInterval(poll,10000);document.addEventListener('visibilitychange',function(){if(!document.hidden)poll()});})();
 </script>{% endif %}
 <script>document.addEventListener('keydown',function(e){
@@ -2433,6 +2465,61 @@ q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();
   header{padding:10px 14px}
 }
 @media print{.mnav,.burger,header{display:none!important}main{padding:0}}
+</style><style>
+/* ===== Меню заказов: мобильные карточки, шторка фильтров, компактные строки ===== */
+.tbl-orders .stform{margin-top:0}
+.tbl-orders .stsel{width:auto;padding:2px 8px;min-height:0;font-size:12px;line-height:1.3;border-radius:999px;background:#22262a;box-shadow:none;font-weight:600}
+.tbl-orders .stsel option{color:#0f172a;background:#fff}
+.who{gap:8px}
+.who .ph.sm{width:30px;height:30px;font-size:12px;box-shadow:none}
+.who .who-t{min-width:0}
+.who .tagchip{vertical-align:middle;margin-left:4px}
+.who .who-cl{display:block;margin-top:1px}
+.bulkbar2 input[type=date]{width:auto}
+.alerts>summary a.alnk{color:inherit;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
+.fbtn{display:none}
+.filters{align-items:flex-start}
+.tabs .tab{white-space:nowrap}
+.fmore{display:flex;gap:8px;flex-wrap:wrap;flex:1;min-width:0}
+.fchips{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 8px}
+.fchip{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border:1px solid var(--line);border-radius:999px;font-size:12px;background:var(--panel);color:var(--ink);text-decoration:none}
+.fchip b{color:var(--mute);font-weight:400}
+.fchip:hover{border-color:var(--accent);text-decoration:none}
+.ocards{display:none}
+.fab{display:none}
+@media(max-width:760px){
+  .tbl-orders{display:none}
+  .ocards{display:flex;flex-direction:column;gap:8px}
+  .ocard-grp{font-size:12px;color:var(--mute);padding:4px 2px 0}
+  .ocard{display:flex;gap:10px;align-items:flex-start;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:10px 12px;cursor:pointer}
+  .ocard:active{background:rgba(47,168,255,.08)}
+  .ocard>input[type=checkbox]{flex:none;margin:3px 0 0;width:18px;height:18px}
+  .oc-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+  .oc-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--mute)}
+  .oc-title{color:var(--ink);font-size:15px;line-height:1.3;overflow-wrap:anywhere;text-decoration:none}
+  .oc-meta{font-size:12px;color:var(--mute);overflow-wrap:anywhere}
+  .oc-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:2px;font-size:12px}
+  .oc-foot .due{display:inline;font-size:12px}
+  .oc-ic{display:flex;gap:8px;color:var(--mute);font-size:12px;white-space:nowrap}
+  .oc-ic a{color:var(--mute)}
+  .filters{flex-wrap:wrap}
+  .filters input[type=search]{flex:1 1 0!important;min-width:0!important;width:auto}
+  .fbtn{display:inline-flex;align-items:center;gap:6px;flex:none!important;width:auto!important;margin:0!important;min-height:40px;padding:8px 14px;font-size:13px}
+  .fbtn .fcnt{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--accent);color:var(--accent-ink);font-size:11px;font-weight:700}
+  .fbtn .fcnt:empty{display:none}
+  .filters .fmore{display:none;flex-basis:100%;flex-direction:column;align-items:stretch;gap:8px;padding:10px;border:1px solid var(--line);border-radius:14px;background:rgba(0,0,0,.12)}
+  .filters.open .fmore{display:flex}
+  .filters .fmore input,.filters .fmore select{flex:1 1 auto;min-width:0;width:100%}
+  .filters .fmore .chk{flex:none}
+  .filters .fmore button{width:100%;margin:0}
+  .newbtn{display:none!important}
+  .fab{display:flex;position:fixed;right:14px;bottom:calc(72px + env(safe-area-inset-bottom));z-index:58;width:54px;height:54px;padding:0;margin:0;align-items:center;justify-content:center;border-radius:50%;font-size:28px;line-height:1;font-weight:500;box-shadow:0 8px 22px rgba(11,141,255,.5)}
+  #bulkorders:not([hidden]){position:fixed;left:8px;right:8px;bottom:calc(70px + env(safe-area-inset-bottom));z-index:57;margin:0;max-height:46vh;overflow:auto;gap:6px;padding:8px 10px;box-shadow:0 10px 28px rgba(0,0,0,.55)}
+  #bulkorders select,#bulkorders input[type=date]{min-height:34px;padding:5px 8px;font-size:13px}
+  #bulkorders button{min-height:34px;padding:5px 10px!important;font-size:12.5px}
+  body.bulk-on .fab{display:none}
+  .alerts>summary .alnk{display:inline-block}
+}
 </style>
 {% if user and view not in ('login', 'setup') %}<nav class="mnav" id="mnav" aria-label="Быстрая навигация">
   <a href="{{ url_for('index') }}" class="{{ 'cur' if nav_key == 'index' }}">{{ ic('index') }}Заказы</a>
