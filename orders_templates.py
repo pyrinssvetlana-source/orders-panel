@@ -2765,6 +2765,16 @@ html.is-app .win-controls{display:flex}
 @media(min-width:901px) and (max-width:1100px){header .me{display:none}}
 @media(max-width:900px){.tb-spacer{display:none}header .me{margin-left:auto}}
 @media(max-width:700px){.app-mark{width:26px;height:26px}header h1{font-size:14px}header .app-ver{display:none}}
+.rz-grip{display:none;position:fixed;z-index:9999;-webkit-user-select:none;user-select:none;touch-action:none}
+html.is-app .rz-grip{display:block}
+.rz-n{top:0;left:10px;right:10px;height:5px;cursor:ns-resize}
+.rz-s{bottom:0;left:10px;right:10px;height:5px;cursor:ns-resize}
+.rz-e{right:0;top:10px;bottom:10px;width:5px;cursor:ew-resize}
+.rz-w{left:0;top:10px;bottom:10px;width:5px;cursor:ew-resize}
+.rz-ne{top:0;right:0;width:12px;height:12px;cursor:nesw-resize}
+.rz-nw{top:0;left:0;width:12px;height:12px;cursor:nwse-resize}
+.rz-se{bottom:0;right:0;width:12px;height:12px;cursor:nwse-resize}
+.rz-sw{bottom:0;left:0;width:12px;height:12px;cursor:nesw-resize}
 </style>
 {% if user and view not in ('login', 'setup') %}{% if user.role in ('manager', 'owner') %}{% if view != 'index' %}<a class="fab fab-a" href="{{ url_for('index', new=1) }}" aria-label="Новый заказ" title="Новый заказ">+</a>{% endif %}{% endif %}<nav class="mnav" id="mnav" aria-label="Быстрая навигация">
   <a href="{{ url_for('index') }}" class="{{ 'cur' if nav_key == 'index' }}">{{ ic('index') }}Заказы</a>
@@ -2803,6 +2813,22 @@ function winCtl(action){
   function ready(){if(window.pywebview&&window.pywebview.api)document.documentElement.classList.add('is-app')}
   if(window.pywebview&&window.pywebview.api)ready();
   window.addEventListener('pywebviewready',ready);
+})();
+(function(){
+  var edges=['n','s','e','w','ne','nw','se','sw'];
+  edges.forEach(function(e){
+    var d=document.createElement('div');
+    d.className='rz-grip rz-'+e;
+    d.setAttribute('data-edge',e);
+    document.body.appendChild(d);
+  });
+  document.addEventListener('pointerdown',function(ev){
+    var t=ev.target;
+    if(!t||!t.classList||!t.classList.contains('rz-grip'))return;
+    if(!window.pywebview||!window.pywebview.api||!window.pywebview.api.win_begin_resize)return;
+    ev.preventDefault();ev.stopPropagation();
+    try{window.pywebview.api.win_begin_resize(t.getAttribute('data-edge'));}catch(e){}
+  },true);
 })();
 </script>
 </body></html>"""

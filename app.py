@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.29.8"
+APP_VERSION = "3.29.9"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -5016,6 +5016,63 @@ class JsApi:                                              # диалог выб�
         import webview
         try: webview.windows[0].destroy()
         except Exception: pass
+
+    def win_begin_resize(self, edge):                  # тянуть край или угол окна без системной рамки
+        try:
+            if self._max: return
+            import webview, threading
+            native = getattr(getattr(webview.windows[0], "native", None), "Handle", None)
+            if native is None: return
+            hwnd = int(native.ToInt64()) if hasattr(native, "ToInt64") else int(native)
+            threading.Thread(target=_window_resize_loop, args=(hwnd, str(edge or "")), daemon=True).start()
+        except Exception:
+            pass
+
+def _window_resize_loop(hwnd, edge):
+    """Менять размер окна, пока зажата левая кнопка мыши."""
+    try:
+        import ctypes, time
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+        class RECT(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                        ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+        u.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+        u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+        u.GetDpiForWindow.argtypes = [wintypes.HWND]
+        u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        pt = POINT(); u.GetCursorPos(ctypes.byref(pt))
+        sx, sy = pt.x, pt.y
+        r = RECT()
+        if not u.GetWindowRect(hwnd, ctypes.byref(r)): return
+        x0, y0, rw, rh = r.left, r.top, r.right - r.left, r.bottom - r.top
+        left, right, top, bottom = "w" in edge, "e" in edge, "n" in edge, "s" in edge
+        if not (left or right or top or bottom): return
+        last = None
+        while u.GetAsyncKeyState(0x01) & 0x8000:
+            u.GetCursorPos(ctypes.byref(pt))
+            dx, dy = pt.x - sx, pt.y - sy
+            dpi = u.GetDpiForWindow(hwnd) or 96
+            min_w, min_h = int(900 * dpi / 96), int(600 * dpi / 96)
+            nx, ny, nw, nh = x0, y0, rw, rh
+            if left:
+                nw = max(min_w, rw - dx); nx = x0 + rw - nw
+            if right:
+                nw = max(min_w, rw + dx)
+            if top:
+                nh = max(min_h, rh - dy); ny = y0 + rh - nh
+            if bottom:
+                nh = max(min_h, rh + dy)
+            cur = (nx, ny, nw, nh)
+            if cur != last:
+                u.SetWindowPos(hwnd, None, nx, ny, nw, nh, 0x0004 | 0x0010)
+                last = cur
+            time.sleep(0.008)
+    except Exception:
+        pass
 
 def round_window_corners(win):
     """Скруглить углы окна без системной рамки (Windows 11)."""
