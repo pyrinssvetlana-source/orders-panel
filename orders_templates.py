@@ -526,8 +526,13 @@ table.cal td{max-height:96px;overflow:auto}
 {% if user %}<header>
 <button type="button" class="burger" id="burger" aria-label="Меню" aria-expanded="false" aria-controls="drawer" title="Меню (M)"><span></span><span></span><span></span></button>
 <script>window.UI_PREFS={{ ui_prefs|tojson }};function uiSave(k,v){try{localStorage.setItem('collapse:'+k,v)}catch(e){}try{var mt=document.querySelector('meta[name="csrf"]');fetch('/ui/prefs',{method:'POST',headers:{"Content-Type":"application/json","X-CSRF-Token":mt?mt.content:''},body:JSON.stringify({items:{[k]:v}})});}catch(e){}}</script>
-<h1><a href="{{ url_for('index') }}" style="color:inherit">Панель заказов</a></h1><span class="mute">v{{ APP_VERSION }}</span>
-{% if section %}<span class="crumb" aria-label="Открытый раздел">{% if section_parent %}<a href="{{ section_parent[1] }}">{{ section_parent[0] }}</a> <span class="mute">›</span> {% endif %}<b aria-current="page">{{ section }}</b></span>{% endif %}
+<div class="app-brand pywebview-drag-region" ondblclick="winCtl('maximize')">
+  <span class="app-mark" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg></span>
+  <h1><a href="{{ url_for('index') }}" style="color:inherit">OrdersPanel</a></h1>
+  <span class="mute app-ver">v{{ APP_VERSION }}</span>
+</div>
+{% if section %}<span class="crumb pywebview-drag-region" ondblclick="winCtl('maximize')" aria-label="Открытый раздел">{% if section_parent %}<a href="{{ section_parent[1] }}">{{ section_parent[0] }}</a> <span class="mute">›</span> {% endif %}<b aria-current="page">{{ section }}</b></span>{% endif %}
+<span class="tb-spacer pywebview-drag-region" aria-hidden="true" ondblclick="winCtl('maximize')"></span>
 <span class="me">{{ user.full_name }} · {{ ROLES[user.role] }}</span>
 <a href="#" class="ib hsearch" id="searchbtn" title="Поиск и переход (Ctrl+K)" aria-label="Поиск и переход" onclick="if(window.openCmdk){openCmdk()}else{location.href='{{ url_for('search_page') }}'}return false">{{ ic('search') }}</a>
 {% if user.role in ('manager', 'owner') %}
@@ -542,6 +547,11 @@ table.cal td{max-height:96px;overflow:auto}
 {% elif user.role != 'viewer' %}<a class="pfbtn pflink" href="{{ url_for('tasks_page', new=1) }}" title="Новая задача">{{ ic('plus') }} Задача</a>{% endif %}
 <a href="{{ url_for('portfolio_page') }}" class="pfbtn pflink" title="Портфолио: не загружено {{ pf.missing }}, загружено {{ pf.done }}">{{ ic('portfolio') }} Портфолио{% if pf.missing %} <span class="badge warn">{{ pf.missing }}</span>{% endif %}</a>
 <a href="{{ url_for('notifications_page') }}" class="ib" title="Уведомления" aria-label="Уведомления{% if notif_count %}: непрочитанных {{ notif_count }}{% endif %}" style="position:relative">{{ ic('bell') }}{% if notif_count %}<span class="badge warn" style="position:absolute;top:-6px;right:-6px;min-width:16px;padding:0 4px;font-size:10px;line-height:16px">{{ notif_count }}</span>{% endif %}</a>
+<div class="win-controls" id="winControls" aria-label="Управление окном">
+  <button type="button" class="wbtn" onclick="winCtl('minimize')" title="Свернуть" aria-label="Свернуть"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M1.5 6h9"/></svg></button>
+  <button type="button" class="wbtn" onclick="winCtl('maximize')" title="Развернуть" aria-label="Развернуть"><svg viewBox="0 0 12 12" aria-hidden="true"><rect x="1.7" y="1.7" width="8.6" height="8.6" rx="1"/></svg></button>
+  <button type="button" class="wbtn close" onclick="winCtl('close')" title="Закрыть" aria-label="Закрыть"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 2l8 8M10 2l-8 8"/></svg></button>
+</div>
 </header>
 <div class="scrim" id="scrim"></div>
 <nav class="drawer" id="drawer" aria-label="Главное меню" aria-hidden="true">
@@ -2733,6 +2743,28 @@ q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();
   body.bulk-on .fab{display:none}
   .alerts>summary .alnk{display:inline-block}
 }
+/* ===== Окно приложения без системной рамки ===== */
+header{flex-wrap:wrap;min-height:58px;padding:10px 10px 10px 16px;gap:12px}
+.app-brand{display:flex;align-items:center;gap:10px;min-width:0;flex:none}
+.app-mark{width:30px;height:30px;border-radius:9px;flex:none;display:grid;place-items:center;background:var(--blue);box-shadow:0 6px 18px rgba(11,141,255,.4),inset 0 1px 0 rgba(255,255,255,.35)}
+.app-mark svg{width:17px;height:17px;fill:none;stroke:#06131b;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+header h1{font-size:15px;font-weight:700;letter-spacing:-.02em;margin:0;white-space:nowrap}
+header .app-ver{font-size:10.5px;color:var(--mute);white-space:nowrap;margin-top:3px}
+.tb-spacer{flex:1 1 auto;min-width:16px;align-self:stretch}
+header .me{margin-left:0;font-size:12px;color:var(--mute);white-space:nowrap}
+header .crumb{font-size:13px;padding-left:12px;border-left:1px solid rgba(255,255,255,.1);white-space:nowrap}
+.pywebview-drag-region{cursor:default;user-select:none;-webkit-user-select:none;-webkit-app-region:drag}
+.win-controls{display:none;align-items:center;gap:2px;margin-left:4px;padding-left:8px;border-left:1px solid rgba(255,255,255,.08);flex:none}
+html.is-app .win-controls{display:flex}
+.wbtn{width:38px;height:30px;margin:0;padding:0;border:0;border-radius:8px;background:transparent;color:#c3ccd6;display:grid;place-items:center;cursor:pointer;box-shadow:none;min-height:0;transition:background .15s,color .15s}
+.wbtn:hover{background:rgba(255,255,255,.09);color:#fff;box-shadow:none;filter:none}
+.wbtn:active{transform:none}
+.wbtn.close:hover{background:#e54848;color:#fff;box-shadow:0 0 16px rgba(229,72,72,.45)}
+.wbtn svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+@media(min-width:901px){header{flex-wrap:nowrap}}
+@media(min-width:901px) and (max-width:1100px){header .me{display:none}}
+@media(max-width:900px){.tb-spacer{display:none}header .me{margin-left:auto}}
+@media(max-width:700px){.app-mark{width:26px;height:26px}header h1{font-size:14px}header .app-ver{display:none}}
 </style>
 {% if user and view not in ('login', 'setup') %}{% if user.role in ('manager', 'owner') %}{% if view != 'index' %}<a class="fab fab-a" href="{{ url_for('index', new=1) }}" aria-label="Новый заказ" title="Новый заказ">+</a>{% endif %}{% endif %}<nav class="mnav" id="mnav" aria-label="Быстрая навигация">
   <a href="{{ url_for('index') }}" class="{{ 'cur' if nav_key == 'index' }}">{{ ic('index') }}Заказы</a>
@@ -2758,6 +2790,21 @@ html+=`<button type="button" onclick="document.getElementById('burger').click()"
 nav.innerHTML=html;})();
 </script>{% endif %}
 <script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(function(){})}</script>
+<script>
+function winCtl(action){
+  try{
+    if(!window.pywebview||!window.pywebview.api)return;
+    if(action==='minimize')window.pywebview.api.win_minimize();
+    else if(action==='maximize')window.pywebview.api.win_toggle_maximize();
+    else if(action==='close')window.pywebview.api.win_close();
+  }catch(e){}
+}
+(function(){
+  function ready(){if(window.pywebview&&window.pywebview.api)document.documentElement.classList.add('is-app')}
+  if(window.pywebview&&window.pywebview.api)ready();
+  window.addEventListener('pywebviewready',ready);
+})();
+</script>
 </body></html>"""
 
 # --- внешние стили и скрипты: браузер кэширует их отдельно от страницы ---

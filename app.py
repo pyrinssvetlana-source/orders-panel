@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.29.4"
+APP_VERSION = "3.29.8"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -4987,12 +4987,48 @@ def settings_test_email():
     flash(f"Письмо отправлено на {to}" if ok else f"Не отправлено: {err}")
     return redirect(url_for("settings_notifications_page"))
 
-class JsApi:                                              # диалог выбора папки для окна программы
+class JsApi:                                              # диалог выбора папки и кнопки окна программы
+    def __init__(self):
+        self._max = False
+
     def pick_folder(self):
         import webview
         kind = getattr(getattr(webview, "FileDialog", None), "FOLDER", None) or webview.FOLDER_DIALOG
         r = webview.windows[0].create_file_dialog(kind)
         return r[0] if r else ""
+
+    def win_minimize(self):
+        import webview
+        try: webview.windows[0].minimize()
+        except Exception: pass
+
+    def win_toggle_maximize(self):
+        import webview
+        try:
+            w = webview.windows[0]
+            if self._max:
+                w.restore(); self._max = False
+            else:
+                w.maximize(); self._max = True
+        except Exception: pass
+
+    def win_close(self):
+        import webview
+        try: webview.windows[0].destroy()
+        except Exception: pass
+
+def round_window_corners(win):
+    """Скруглить углы окна без системной рамки (Windows 11)."""
+    try:
+        import ctypes
+        native = getattr(win, "native", None)
+        h = getattr(native, "Handle", None)
+        if h is None: return
+        hwnd = int(h.ToInt64()) if hasattr(h, "ToInt64") else int(h)
+        pref = ctypes.c_int(2)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+    except Exception:
+        pass
 
 
 # ---------- клиенты ----------
@@ -9100,7 +9136,7 @@ def free_port(host, port):
     return port
 
 INSTANCE = None                     # дескриптор мьютекса держим до выхода из программы
-WINDOW_TITLE = "Панель заказов"     # заголовок окна программы
+WINDOW_TITLE = "OrdersPanel"     # заголовок окна программы
 INSTANCE_FILE = DATA_ROOT / "instance.json"     # порт запущенной копии из этой папки
 
 def _pid_alive(pid):
@@ -9228,7 +9264,12 @@ def main():
             try: import webview as wv
             except ImportError: print("pywebview не установлен - открываю браузер")
         if wv is not None:
-            wv.create_window(WINDOW_TITLE, url, width=1280, height=820, min_size=(900, 600))
+            api = JsApi()
+            win = wv.create_window(WINDOW_TITLE, url, width=1280, height=820, min_size=(900, 600),
+                                   frameless=True, easy_drag=False, background_color="#232629", js_api=api)
+            win.events.maximized += lambda: setattr(api, "_max", True)
+            win.events.restored += lambda: setattr(api, "_max", False)
+            win.events.shown += lambda: round_window_corners(win)
             wv.start()
             return
         try: webbrowser.open(url)
@@ -9279,7 +9320,12 @@ def main():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try: webview.settings["ALLOW_DOWNLOADS"] = True      # скачивание файлов с диалогом сохранения
     except Exception: pass
-    webview.create_window(WINDOW_TITLE, url, width=1280, height=820, min_size=(900, 600), js_api=JsApi())
+    api = JsApi()
+    win = webview.create_window(WINDOW_TITLE, url, width=1280, height=820, min_size=(900, 600),
+                                js_api=api, frameless=True, easy_drag=False, background_color="#232629")
+    win.events.maximized += lambda: setattr(api, "_max", True)
+    win.events.restored += lambda: setattr(api, "_max", False)
+    win.events.shown += lambda: round_window_corners(win)
     tunnel_autostart()
     webview.start()                                       # вернётся, когда окно закроют
     try: stop_tunnel()
