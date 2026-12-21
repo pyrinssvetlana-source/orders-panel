@@ -2011,7 +2011,7 @@ tick();setInterval(tick,1000);})();
 </script>
 <div class="grid">
   <div>
-    {% macro files(list, kind, title, hint, may_upload, may_delete, mode='list') %}
+    {% macro files(list, kind, title, hint, may_upload, may_delete, mode='list', folders=[]) %}
     {% set ns = namespace(t=0) %}{% for f in list %}{% set ns.t = ns.t + (f.size or 0) %}{% endfor %}
     <div class="box fsec collapsible{% if not list %} is-empty{% endif %}" id="sec-{{ kind }}" data-kind="{{ kind }}" data-mode="{{ mode }}">
       <div class="fhead"><button type="button" class="collapse-btn" aria-expanded="true" aria-controls="sec-{{ kind }}" title="Свернуть/развернуть">▾</button><h2>{{ title }}</h2><span class="mute">{% if list %}Файлов: {{ list|length }} · {{ ns.t|human }}{% else %}0{% endif %}</span>
@@ -2024,10 +2024,18 @@ tick();setInterval(tick,1000);})();
           {% if local %}<form method="post" action="{{ url_for('section_folder', oid=o.id, kind=kind) }}" style="display:inline"><button class="tl" title="Открыть папку раздела на компьютере">📂 Папка</button></form>{% endif %}
         </div></div>
       <div class="sec-body">
+      {% if not o.archived and user.role in ('manager', 'owner') %}
+      <div class="folderbar" style="margin-bottom:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        <form method="post" action="{{ url_for('folder_create', oid=o.id) }}" style="display:inline-flex;gap:4px"><input type="hidden" name="kind" value="{{ kind }}"><input name="name" placeholder="Новая подпапка" style="width:150px"><button class="tl">+ Папка</button></form>
+        <form method="post" action="{{ url_for('folders_standard', oid=o.id) }}" style="display:inline"><input type="hidden" name="kind" value="{{ kind }}"><button class="tl">Стандартные</button></form>
+        <form method="post" action="{{ url_for('folders_autogroup', oid=o.id) }}" style="display:inline"><input type="hidden" name="kind" value="{{ kind }}"><button class="tl">Собрать комплекты</button></form>
+      </div>
+      {% endif %}
       {% if list %}
       <form class="bulkbar" id="bulk-{{ kind }}" method="post" action="{{ url_for('files_bulk', oid=o.id) }}" hidden>
         <label class="chk"><input type="checkbox" class="fall"> Все</label><b class="bcount"></b>
         {% if not o.archived %}<select name="target" aria-label="Раздел назначения">{% for k, lbl in targets %}{% if k != kind %}<option value="{{ k }}">{{ lbl }}</option>{% endif %}{% endfor %}</select>
+        <select name="target_folder" aria-label="Подпапка назначения"><option value="">Корень</option>{% for fd in folders %}<option value="{{ fd }}">{{ fd }}</option>{% endfor %}</select>
         <button name="action" value="copy">Копировать в…</button>
         {% if may_delete %}<button name="action" value="move">Переместить в…</button>{% endif %}{% endif %}
         <button name="action" value="zip" class="plain">⬇ ZIP</button>
@@ -2036,8 +2044,18 @@ tick();setInterval(tick,1000);})();
         <button name="action" value="unpack" class="plain" onclick="return confirm('Распаковать выбранные ZIP-файлы в эту же папку? Сами архивы будут удалены.')" title="Распаковать выбранные ZIP-файлы">📦 Распаковать</button>{% endif %}
         {% if may_delete and not o.archived %}<button name="action" value="delete" class="ghost" onclick="return confirm('Удалить выбранные файлы?')">Удалить</button>{% endif %}
       </form>
-      <div class="fgrid">
-        {% for f in list %}{% set m = fmeta(f.name) %}
+      {% for folder, fgroup in list|sort(attribute='folder')|groupby('folder') %}
+      {% set folder_name = folder if folder else '' %}
+      <div class="fgroup" data-folder="{{ folder_name }}" style="margin-bottom:12px">
+        <div class="fgroup-head" style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
+          <b>{% if folder_name %}📁 {{ folder_name }}{% else %}Корень{% endif %}</b>
+          <span class="mute">{{ fgroup|length }} файлов</span>
+          {% if folder_name and local %}<form method="post" action="{{ url_for('section_folder', oid=o.id, kind=kind) }}" style="display:inline"><input type="hidden" name="folder" value="{{ folder_name }}"><button class="tl" title="Открыть подпапку">📂</button></form>{% endif %}
+          {% if folder_name and not o.archived and user.role in ('manager','owner') %}<form method="post" action="{{ url_for('folder_rename', oid=o.id) }}" style="display:inline"><input type="hidden" name="kind" value="{{ kind }}"><input type="hidden" name="old" value="{{ folder_name }}"><input type="hidden" name="new" value=""><button type="button" class="tl" onclick="var v=prompt('Новое имя подпапки','{{ folder_name }}'); if(v){this.form.new.value=v; this.form.submit();}">✎</button></form>{% endif %}
+          {% if folder_name and not o.archived and user.role in ('manager','owner') %}<form method="post" action="{{ url_for('folder_delete', oid=o.id) }}" style="display:inline" onsubmit="return confirm('Удалить пустую подпапку?')"><input type="hidden" name="kind" value="{{ kind }}"><input type="hidden" name="name" value="{{ folder_name }}"><button class="tl">🗑</button></form>{% endif %}
+        </div>
+        <div class="fgrid">
+        {% for f in fgroup %}{% set m = fmeta(f.name) %}
         <div class="fitem" data-id="{{ f.id }}" data-name="{{ f.name|lower }}" data-size="{{ f.size or 0 }}" data-kind="{{ m.kind }}" data-title="{{ f.name }}"
              data-view="{{ url_for('file_view', fid=f.id) }}" data-dl="{{ url_for('download', fid=f.id) }}" data-text="{{ url_for('file_text_view', fid=f.id) }}"
              data-big="{{ url_for('file_thumb', fid=f.id, s='big') }}" data-open="{{ url_for('file_open', fid=f.id) }}">
@@ -2062,16 +2080,19 @@ tick();setInterval(tick,1000);})();
             </div></details>
           </div>
         </div>{% endfor %}
+        </div>
       </div>
+      {% endfor %}
       {% else %}<div class="empty">{{ hint }}</div>{% endif %}
       {% if may_upload and not o.archived %}<form class="dropform" method="post" action="{{ url_for('upload', oid=o.id, kind=kind) }}" enctype="multipart/form-data">
+        <div style="margin-bottom:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap"><label>Подпапка: <select name="folder" aria-label="Подпапка"><option value="">Корень</option>{% for fd in folders %}<option value="{{ fd }}">{{ fd }}</option>{% endfor %}</select></label><input name="new_folder" placeholder="или новая" style="width:140px"></div>
         <div class="drop"><label class="drop-zone">⬆ Перетащите файлы сюда или нажмите, чтобы выбрать<input type="file" name="files" multiple class="drop-file" aria-label="Выбрать файлы"></label><label class="pick-btn" title="Выбрать файлы">📁 Выбрать файлы<input type="file" name="files" multiple aria-label="Выбрать файлы"></label><label class="cam-btn" title="Снять фото">📷 Снять фото<input type="file" name="files" accept="image/*" capture="environment" aria-label="Снять фото"></label><button type="submit" class="drop-submit">Загрузить</button>
           <div class="prog" hidden><i></i><span></span></div></div></form>{% endif %}
       </div>
     </div>{% endmacro %}
-    {{ files(materials, 'material', 'Материалы заказа', 'Вложений пока нет.', mgr, mgr) }}
-    {{ files(results, 'result', 'Выполненные работы', 'Готовых работ пока нет. После загрузки статус станет «На проверке».', mgr or o.status != 'Выполнен', can_delete_result) }}
-    {{ files(sources, 'source', 'Исходники для портфолио', 'Загрузите сюда фото готовой работы, скриншоты и тексты: из них агент соберёт портфолио.', True, True, 'cards') }}
+    {{ files(materials, 'material', 'Материалы заказа', 'Вложений пока нет.', mgr, mgr, 'list', material_folders) }}
+    {{ files(results, 'result', 'Выполненные работы', 'Готовых работ пока нет. После загрузки статус станет «На проверке».', mgr or o.status != 'Выполнен', can_delete_result, 'list', result_folders) }}
+    {{ files(sources, 'source', 'Исходники для портфолио', 'Загрузите сюда фото готовой работы, скриншоты и тексты: из них агент соберёт портфолио.', True, True, 'cards', source_folders) }}
     <div class="box taskbox collapsed" id="sec-tasks">
       <div class="fhead"><h2>Задачи</h2><span class="mute">Всего: {{ tasks|length }} · открыто: {{ tasks|selectattr('status','ne','Выполнена')|selectattr('status','ne','Отменена')|list|length }}</span></div>
       {% if tasks %}
@@ -2155,7 +2176,7 @@ tick();setInterval(tick,1000);})();
     </div>
     {% endif %}
     {% if agent.active %}<script>(function p(){fetch('{{ url_for("agent_status", oid=o.id) }}').then(function(r){return r.json()}).then(function(j){if(j.active){var e=document.getElementById('agstep');if(e&&j.step)e.textContent=j.step;setTimeout(p,2500)}else{location.reload()}}).catch(function(){setTimeout(p,4000)})})();</script>{% endif %}
-    <div id="portfolio">{{ files(portfolio, 'portfolio', 'Портфолио: ' ~ ('✔ добавлено' if portfolio else '✖ не добавлено'), 'Портфолио к этому заказу пока не добавлено. Загрузите примеры работы.', True, True, 'cards') }}</div>
+    <div id="portfolio">{{ files(portfolio, 'portfolio', 'Портфолио: ' ~ ('✔ добавлено' if portfolio else '✖ не добавлено'), 'Портфолио к этому заказу пока не добавлено. Загрузите примеры работы.', True, True, 'cards', portfolio_folders) }}</div>
   </div>
   <div>
     {% if cl %}<div class="box clbox"><h2>Клиент</h2>

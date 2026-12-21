@@ -134,9 +134,9 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.29.4"
+APP_VERSION = "3.29.5"
 APP_STARTED = datetime.now()
-SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
+SCHEMA_VERSION = 10                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
     2: "3.10: документы, деньги, безопасность",
@@ -146,7 +146,7 @@ MIGRATIONS = {
     6: "3.17.2: журнал действий владельца",
     7: "3.17.3: режим только чтения, архив диагностики",
     8: "3.23: шаблоны заказов с задачами и позициями, аудит изменений",
-    9: "3.25: чек-лист готовности, теги, версии КП, CRM-карточка, сводка, шаблоны документов",
+    10: "3.29.5: подпапки (подразделы) в файлах заказа",
 }
 SOON_ARCHIVE_DAYS = 7                                # за сколько дней показывать «Скоро в архив»
 
@@ -839,7 +839,11 @@ def init_db():
         CREATE TABLE IF NOT EXISTS files(
             id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL,
             kind TEXT NOT NULL, name TEXT NOT NULL, size INTEGER, uploaded TEXT,
-            approval TEXT DEFAULT 'pending');
+            approval TEXT DEFAULT 'pending', preflight TEXT, folder TEXT);
+        CREATE TABLE IF NOT EXISTS folders(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL,
+            kind TEXT NOT NULL, name TEXT NOT NULL, created TEXT,
+            UNIQUE(order_id, kind, name));
         CREATE TABLE IF NOT EXISTS file_versions(
             id INTEGER PRIMARY KEY AUTOINCREMENT, file_id INTEGER NOT NULL,
             version INTEGER NOT NULL, name TEXT NOT NULL, size INTEGER,
@@ -1007,6 +1011,9 @@ def init_db():
             c.execute("ALTER TABLE clients ADD COLUMN portal_token TEXT")
         if "preflight" not in [r[1] for r in c.execute("PRAGMA table_info(files)")]:
             c.execute("ALTER TABLE files ADD COLUMN preflight TEXT")
+        if "folder" not in [r[1] for r in c.execute("PRAGMA table_info(files)")]:
+            c.execute("ALTER TABLE files ADD COLUMN folder TEXT")
+        c.execute("CREATE TABLE IF NOT EXISTS folders(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, created TEXT, UNIQUE(order_id, kind, name))")
         if "source" not in [r[1] for r in c.execute("PRAGMA table_info(orders)")]:
             c.execute("ALTER TABLE orders ADD COLUMN source TEXT")
         for col, typ in (("quote_no", "TEXT"), ("quote_status", "TEXT DEFAULT 'Черновик'"),
@@ -1673,9 +1680,23 @@ def order_base(o):
     if o["archived"]: return resolve_root(o["archive_root"]) / o["archive_folder"]
     return STORAGE_ROOT / o["folder"]
 
-def kind_dir(o, kind):
+def clean_folder(name):
+    name = (name or "").strip().replace("\\", "/").strip("/")
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
+    # запретить обход пути и служебные имена
+    if not name or name in (".", "..") or ".." in name.split("/"): return ""
+    return name[:80]
+
+def folders_for(oid, kind):
+    return [r["name"] for r in db().execute("SELECT name FROM folders WHERE order_id=? AND kind=? ORDER BY name", (oid, kind)).fetchall()]
+
+def kind_dir(o, kind, folder=None):
     d = order_base(o) / KINDS[kind]
-    if not o["archived"]: d.mkdir(parents=True, exist_ok=True)
+    fld = clean_folder(folder) if folder else ""
+    if fld:
+        d = d / fld
+    if not o["archived"]:
+        d.mkdir(parents=True, exist_ok=True)
     return d
 
 def unique_path(folder, name):
@@ -1683,14 +1704,15 @@ def unique_path(folder, name):
     while p.exists(): p = folder / f"{stem} ({i}){suf}"; i += 1
     return p
 
-def save_uploads(o, kind, files):
-    n, folder = 0, kind_dir(o, kind)
+def save_uploads(o, kind, files, folder=""):
+    fld = clean_folder(folder)
+    n, folder = 0, kind_dir(o, kind, fld)
     vdir = folder / ".versions"
     now = datetime.now().strftime("%d.%m.%Y %H:%M")
     for f in files:
         if not f or not f.filename: continue
         name = clean(os.path.basename(f.filename), 150)
-        existing = db().execute("SELECT * FROM files WHERE order_id=? AND kind=? AND name=?", (o["id"], kind, name)).fetchone()
+        existing = db().execute("SELECT * FROM files WHERE order_id=? AND kind=? AND name=? AND COALESCE(folder,'')=?", (o["id"], kind, name, fld)).fetchone()
         if existing:
             old_path = folder / existing["name"]
             if old_path.exists():
@@ -1706,9 +1728,12 @@ def save_uploads(o, kind, files):
             db().execute("UPDATE files SET size=?, uploaded=? WHERE id=?", (target.stat().st_size, now, existing["id"]))
         else:
             path = unique_path(folder, name); f.save(path)
-            db().execute("INSERT INTO files(order_id,kind,name,size,uploaded) VALUES(?,?,?,?,?)",
-                (o["id"], kind, path.name, path.stat().st_size, now))
+            db().execute("INSERT INTO files(order_id,kind,name,size,uploaded,folder) VALUES(?,?,?,?,?,?)",
+                (o["id"], kind, path.name, path.stat().st_size, now, fld or None))
         n += 1
+    # ensure folder record exists if used
+    if fld:
+        db().execute("INSERT OR IGNORE INTO folders(order_id,kind,name,created) VALUES(?,?,?,?)", (o["id"], kind, fld, now))
     db().commit(); touch(o["id"]); return n
 
 app.jinja_env.filters["human"] = human
@@ -1959,7 +1984,7 @@ def pwa_offline():
 @app.route("/sw.js")
 def pwa_sw():
     from flask import Response
-    js = """const CACHE='orders-v7';
+    js = """const CACHE='orders-v8';
 self.addEventListener('install',function(e){e.waitUntil(caches.open(CACHE).then(function(c){return c.addAll(['/offline','/manifest.webmanifest','/icon-192.png','/icon-512.png']);}));self.skipWaiting();});
 self.addEventListener('activate',function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==CACHE;}).map(function(k){return caches.delete(k);}));}));self.clients.claim();});
 function retry(u,t){return fetch(u).catch(function(){return new Promise(function(ok){setTimeout(ok,t);}).then(function(){return fetch(u);});});}
@@ -2501,6 +2526,11 @@ def run_build(src):
         blog(f"Начинаю сборку из {src}")
         shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
         shutil.copy2(src, work / "app.py")
+        src_dir = Path(src).resolve().parent
+        for extra in sorted(src_dir.glob("*.py")):
+            if extra.name == Path(src).name: continue
+            try: shutil.copy2(extra, work / extra.name)
+            except OSError: pass
         py = find_python()
         if not py: raise RuntimeError("не найден Python 3.8+ для сборки. Установите Python 3.12 с python.org (галочка Add to PATH)")
         blog("Python: " + " ".join(py))
@@ -3437,7 +3467,10 @@ def fmeta(name):
     return {"kind": kind, "cls": cls, "thumb": thumb, "label": (ext.lstrip(".").upper() or "FILE")[:4]}
 app.jinja_env.globals["fmeta"] = fmeta
 
-def fpath(o, f): return str(kind_dir(o, f["kind"]) / f["name"])
+def _file_folder(f):
+    try: return f["folder"]
+    except (KeyError, IndexError, TypeError): return None
+def fpath(o, f): return str(kind_dir(o, f["kind"], _file_folder(f)) / f["name"])
 app.jinja_env.globals["fpath"] = fpath
 
 def is_local(): return request.remote_addr in ("127.0.0.1", "::1")
@@ -3678,11 +3711,124 @@ def section_folder(oid, kind):
     if kind not in KINDS: abort(404)
     o = get_order(oid)
     if not is_local(): return file_reply(o, kind, "Открывать папки можно только с самого компьютера, где запущена программа", False)
-    d = kind_dir(o, kind)
+    fld = clean_folder(request.form.get("folder") or request.args.get("folder") or "")
+    d = kind_dir(o, kind, fld)
     if not d.exists(): return file_reply(o, kind, "Папка раздела не найдена", False)
     try: os_open(d)
     except Exception as e: return file_reply(o, kind, f"Не удалось открыть папку: {e}", False)
     return file_reply(o, kind, None)
+
+@app.route("/order/<int:oid>/folders/create", methods=["POST"])
+def folder_create(oid):
+    o = get_order(oid); kind = request.form.get("kind", "")
+    if kind not in KINDS: abort(404)
+    if o["archived"]: flash("Заказ в архиве. Сначала восстановите его."); return redirect(url_for("order", oid=oid))
+    name = clean_folder(request.form.get("name", ""))
+    if not name: flash("Имя подпапки пустое"); return redirect(url_for("order", oid=oid) + f"#sec-{kind}")
+    db().execute("INSERT OR IGNORE INTO folders(order_id,kind,name,created) VALUES(?,?,?,?)", (oid, kind, name, now()))
+    kind_dir(o, kind, name)  # создать на диске
+    db().commit(); touch(oid)
+    flash(f"Подпапка «{name}» создана")
+    return redirect(url_for("order", oid=oid) + f"#sec-{kind}")
+
+@app.route("/order/<int:oid>/folders/rename", methods=["POST"])
+def folder_rename(oid):
+    o = get_order(oid); kind = request.form.get("kind", "")
+    if kind not in KINDS: abort(404)
+    if o["archived"]: flash("Заказ в архиве."); return redirect(url_for("order", oid=oid))
+    old = clean_folder(request.form.get("old", "")); new = clean_folder(request.form.get("new", ""))
+    if not old or not new or old == new: flash("Новое имя пустое или совпадает"); return redirect(url_for("order", oid=oid) + f"#sec-{kind}")
+    # переименовать на диске
+    base = kind_dir(o, kind)  # root
+    src = base / old; dst = base / new
+    if src.exists() and not dst.exists():
+        try: src.rename(dst)
+        except OSError as e: flash(f"Не удалось переименовать папку: {e}"); return redirect(url_for("order", oid=oid) + f"#sec-{kind}")
+    # обновить БД
+    db().execute("UPDATE folders SET name=? WHERE order_id=? AND kind=? AND name=?", (new, oid, kind, old))
+    db().execute("UPDATE files SET folder=? WHERE order_id=? AND kind=? AND folder=?", (new, oid, kind, old))
+    db().commit(); touch(oid)
+    flash(f"Подпапка переименована: {new}")
+    return redirect(url_for("order", oid=oid) + f"#sec-{kind}")
+
+@app.route("/order/<int:oid>/folders/delete", methods=["POST"])
+def folder_delete(oid):
+    o = get_order(oid); kind = request.form.get("kind", "")
+    if kind not in KINDS: abort(404)
+    if o["archived"]: flash("Заказ в архиве."); return redirect(url_for("order", oid=oid))
+    name = clean_folder(request.form.get("name", ""))
+    if not name: flash("Имя пустое"); return redirect(url_for("order", oid=oid) + f"#sec-{kind}")
+    # удалить только если пуста (нет файлов)
+    n = db().execute("SELECT COUNT(*) FROM files WHERE order_id=? AND kind=? AND folder=?", (oid, kind, name)).fetchone()[0]
+    if n > 0:
+        flash(f"Подпапка не пуста ({n} файлов). Сначала переместите или удалите файлы."); return redirect(url_for("order", oid=oid) + f"#sec-{kind}")
+    db().execute("DELETE FROM folders WHERE order_id=? AND kind=? AND name=?", (oid, kind, name))
+    d = kind_dir(o, kind) / name
+    try:
+        if d.exists() and d.is_dir(): d.rmdir()
+    except OSError: pass
+    db().commit(); touch(oid)
+    flash(f"Подпапка «{name}» удалена")
+    return redirect(url_for("order", oid=oid) + f"#sec-{kind}")
+
+@app.route("/order/<int:oid>/folders/standard", methods=["POST"])
+def folders_standard(oid):
+    o = get_order(oid); kind = request.form.get("kind", "")
+    if kind not in KINDS: abort(404)
+    if o["archived"]: flash("Заказ в архиве."); return redirect(url_for("order", oid=oid))
+    sets = {
+        "material": ["Исходники", "Фото", "Документы", "Превью", "Архив"],
+        "result": ["Рабочие", "Финал", "Экспорт", "Варианты", "Архив"],
+        "source": ["Исходники", "Обработанные"],
+        "portfolio": ["Страницы"],
+    }
+    now = datetime.now().strftime("%d.%m.%Y %H:%M")
+    for name in sets.get(kind, []):
+        db().execute("INSERT OR IGNORE INTO folders(order_id,kind,name,created) VALUES(?,?,?,?)", (oid, kind, name, now))
+        kind_dir(o, kind, name)
+    db().commit(); touch(oid)
+    flash("Стандартные подпапки созданы")
+    return redirect(url_for("order", oid=oid) + f"#sec-{kind}")
+
+@app.route("/order/<int:oid>/folders/autogroup", methods=["POST"])
+def folders_autogroup(oid):
+    o = get_order(oid); kind = request.form.get("kind", "")
+    if kind not in KINDS: abort(404)
+    if o["archived"]: flash("Заказ в архиве."); return redirect(url_for("order", oid=oid))
+    # группировать файлы в корне по базовому имени (без расширения и суффиксов версий/дат/копий)
+    rows = db().execute("SELECT * FROM files WHERE order_id=? AND kind=? AND (folder IS NULL OR folder='')", (oid, kind)).fetchall()
+    groups = {}
+    def base_name(nm):
+        s = Path(nm).stem
+        s = re.sub(r'\s*\(\d+\)\s*$', '', s)
+        s = re.sub(r'\s*копия\s*\d*\s*$', '', s, flags=re.I)
+        s = re.sub(r'\s*версия\s*\S*\s*$', '', s, flags=re.I)
+        s = re.sub(r'_\d{1,2}\.\d{1,2}\.\d{2,4}.*$', '', s)
+        s = re.sub(r'_\d{4}-\d{2}-\d{2}.*$', '', s)
+        s = re.sub(r'\s+', ' ', s).strip(' ._-')
+        return s or Path(nm).stem
+    for r in rows:
+        groups.setdefault(base_name(r["name"]), []).append(r)
+    now = datetime.now().strftime("%d.%m.%Y %H:%M")
+    made = 0
+    for bname, grp in groups.items():
+        if len(grp) < 2: continue
+        folder = clean_folder(bname)
+        if not folder: continue
+        db().execute("INSERT OR IGNORE INTO folders(order_id,kind,name,created) VALUES(?,?,?,?)", (oid, kind, folder, now))
+        kind_dir(o, kind, folder)
+        for r in grp:
+            src = kind_dir(o, kind) / r["name"]
+            dst = kind_dir(o, kind, folder) / r["name"]
+            if src.exists() and not dst.exists():
+                try:
+                    shutil.move(str(src), str(dst))
+                    db().execute("UPDATE files SET folder=? WHERE id=?", (folder, r["id"]))
+                    made += 1
+                except OSError: pass
+    db().commit(); touch(oid)
+    flash(f"Собрано комплектов: {made} файлов перемещено")
+    return redirect(url_for("order", oid=oid) + f"#sec-{kind}")
 
 @app.route("/file/<int:fid>/rename", methods=["POST"])
 def file_rename(fid):
@@ -3704,8 +3850,11 @@ def zip_response(o, rows, name):
     stored = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".zip", ".rar", ".7z", ".mp4")
     with zipfile.ZipFile(tmp.name, "w") as zf:
         for r in rows:
-            p = kind_dir(o, r["kind"]) / r["name"]
-            if p.exists(): zf.write(p, f"{KINDS[r['kind']]}/{r['name']}", compress_type=zipfile.ZIP_STORED if p.suffix.lower() in stored else zipfile.ZIP_DEFLATED)
+            p = kind_dir(o, r["kind"], r["folder"]) / r["name"]
+            if p.exists():
+                arc = KINDS[r["kind"]]
+                if r["folder"]: arc += "/" + clean_folder(r["folder"])
+                zf.write(p, f"{arc}/{r['name']}", compress_type=zipfile.ZIP_STORED if p.suffix.lower() in stored else zipfile.ZIP_DEFLATED)
     resp = send_file(tmp.name, as_attachment=True, download_name=f"{clean(name, 60)}.zip", mimetype="application/zip")
     def cleanup():
         try: os.unlink(tmp.name)
@@ -3734,24 +3883,27 @@ def files_bulk(oid):
     ok = err = 0
     if action in ("copy", "move"):
         if target not in KINDS or not can_upload_kind(o, target): flash("В этот раздел нельзя поместить файлы"); return back
-        dest = kind_dir(o, target)
+        tfld = clean_folder(request.form.get("target_folder") or "")
+        dest = kind_dir(o, target, tfld)
         for r in rows:
-            src = kind_dir(o, r["kind"]) / r["name"]
-            if r["kind"] == target: continue
+            src = kind_dir(o, r["kind"], r["folder"]) / r["name"]
+            if r["kind"] == target and (r["folder"] or "") == tfld: continue
             if not src.exists() or (action == "move" and not can_delete_file(o, r)): err += 1; continue
             dst = unique_path(dest, r["name"])
             if action == "copy":
                 shutil.copy2(src, dst)
-                db().execute("INSERT INTO files(order_id,kind,name,size,uploaded) VALUES(?,?,?,?,?)", (oid, target, dst.name, dst.stat().st_size, now()))
+                db().execute("INSERT INTO files(order_id,kind,name,size,uploaded,folder) VALUES(?,?,?,?,?,?)", (oid, target, dst.name, dst.stat().st_size, now(), tfld or None))
             else:
-                shutil.move(str(src), str(dst)); db().execute("UPDATE files SET kind=?, name=? WHERE id=?", (target, dst.name, r["id"]))
+                shutil.move(str(src), str(dst)); db().execute("UPDATE files SET kind=?, name=?, folder=? WHERE id=?", (target, dst.name, tfld or None, r["id"]))
             ok += 1
+        if tfld:
+            db().execute("INSERT OR IGNORE INTO folders(order_id,kind,name,created) VALUES(?,?,?,?)", (oid, target, tfld, now()))
         db().commit(); touch(oid)
         flash(f"{'Скопировано' if action == 'copy' else 'Перемещено'} в «{KIND_LABELS[target]}»: {ok}" + (f". Не удалось: {err}" if err else ""))
     elif action == "delete":
         for r in rows:
             if not can_delete_file(o, r): err += 1; continue
-            (kind_dir(o, r["kind"]) / r["name"]).unlink(missing_ok=True); drop_thumbs(r["id"])
+            (kind_dir(o, r["kind"], r["folder"]) / r["name"]).unlink(missing_ok=True); drop_thumbs(r["id"])
             db().execute("DELETE FROM files WHERE id=?", (r["id"],)); ok += 1
         db().commit(); touch(oid)
         flash(f"Удалено файлов: {ok}" + (f". Нет прав на удаление: {err}" if err else ""))
@@ -3768,8 +3920,16 @@ def dirs_stamp(o):
     base = order_base(o)
     parts = []
     for sub in KINDS.values():
-        try: parts.append((sub, (base / sub).stat().st_mtime_ns))
+        d = base / sub
+        try: parts.append((sub, d.stat().st_mtime_ns))
         except OSError: parts.append((sub, None))
+        if d.is_dir():
+            try:
+                for e in os.scandir(d):
+                    if e.is_dir() and not e.name.startswith("."):
+                        try: parts.append((sub + "/" + e.name, e.stat().st_mtime_ns))
+                        except OSError: parts.append((sub + "/" + e.name, None))
+            except OSError: pass
     return tuple(parts)
 SYNC_FRESH = 3                                          # файлы моложе N секунд пропускаем: возможно, ещё копируются
 SYNC_SKIP_NAMES = {"thumbs.db", "desktop.ini", ".ds_store"}
@@ -3791,21 +3951,41 @@ def sync_order(o, quick=False):
         for kind, sub in KINDS.items():
             d = base / sub
             if not d.is_dir(): continue
-            try: disk = {e.name: e.stat() for e in os.scandir(d) if e.is_file() and not sync_skip(e.name)}
+            # собрать файлы на диске с учётом подпапок (глубина 1)
+            disk = {}
+            try:
+                for e in os.scandir(d):
+                    if e.is_file() and not sync_skip(e.name):
+                        disk[("", e.name)] = e.stat()
+                    elif e.is_dir() and not e.name.startswith(".") and e.name != ".versions":
+                        try:
+                            for e2 in os.scandir(e.path):
+                                if e2.is_file() and not sync_skip(e2.name):
+                                    disk[(e.name, e2.name)] = e2.stat()
+                        except OSError: pass
+                        # записать папку, даже если пустая
+                        c.execute("INSERT OR IGNORE INTO folders(order_id,kind,name,created) VALUES(?,?,?,?)",
+                                  (o["id"], kind, e.name, datetime.now().strftime("%d.%m.%Y %H:%M")))
             except OSError: continue
             seen = set()
-            for r in c.execute("SELECT id, name, size FROM files WHERE order_id=? AND kind=? ORDER BY id", (o["id"], kind)).fetchall():
-                if r["name"] in seen:                    # дубликат записи
+            for r in c.execute("SELECT id, name, size, folder FROM files WHERE order_id=? AND kind=? ORDER BY id", (o["id"], kind)).fetchall():
+                fld = clean_folder(r["folder"]) if r["folder"] else ""
+                key = (fld, r["name"])
+                if key in seen:
                     c.execute("DELETE FROM files WHERE id=?", (r["id"],)); changed = True; continue
-                seen.add(r["name"]); st = disk.get(r["name"])
-                if st is None:                           # файл удалён в папке
+                seen.add(key); st = disk.get(key)
+                if st is None:
                     c.execute("DELETE FROM files WHERE id=?", (r["id"],)); drop_thumbs(r["id"]); changed = True
                 elif st.st_size != (r["size"] or 0):
                     c.execute("UPDATE files SET size=? WHERE id=?", (st.st_size, r["id"])); changed = True
-            for name, st in disk.items():                # новые файлы, добавленные в папку вручную
-                if name in seen or t_now - st.st_mtime < SYNC_FRESH: continue
-                c.execute("INSERT INTO files(order_id,kind,name,size,uploaded) VALUES(?,?,?,?,?)",
-                          (o["id"], kind, name, st.st_size, datetime.fromtimestamp(st.st_mtime).strftime("%d.%m.%Y %H:%M")))
+            for (fld, name), st in disk.items():
+                key = (fld, name)
+                if key in seen or t_now - st.st_mtime < SYNC_FRESH: continue
+                c.execute("INSERT INTO files(order_id,kind,name,size,uploaded,folder) VALUES(?,?,?,?,?,?)",
+                          (o["id"], kind, name, st.st_size, datetime.fromtimestamp(st.st_mtime).strftime("%d.%m.%Y %H:%M"), fld or None))
+                if fld:
+                    c.execute("INSERT OR IGNORE INTO folders(order_id,kind,name,created) VALUES(?,?,?,?)",
+                              (o["id"], kind, fld, datetime.now().strftime("%d.%m.%Y %H:%M")))
                 changed = True
         if changed: c.commit()
     SYNC_STAMP[o["id"]] = stamp
@@ -3838,7 +4018,7 @@ def start_file_sync():
     threading.Thread(target=loop, daemon=True).start()
 
 def files_signature(oid):
-    rows = db().execute("SELECT id, kind, name, size FROM files WHERE order_id=? ORDER BY id", (oid,)).fetchall()
+    rows = db().execute("SELECT id, kind, folder, name, size FROM files WHERE order_id=? ORDER BY id", (oid,)).fetchall()
     return hashlib.md5(json.dumps([tuple(r) for r in rows], ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
 @app.route("/order/<int:oid>/files/sig")
@@ -3852,8 +4032,8 @@ def files_sig_all():
     from flask import jsonify
     sync_all(4)
     where, args = ("1=1", []) if is_mgr() else ("o.assignee_id=?", [g.user["id"]])
-    rows = db().execute("SELECT f.order_id, f.kind, COUNT(*), COALESCE(SUM(f.size),0) FROM files f JOIN orders o ON o.id=f.order_id "
-                        f"WHERE {where} GROUP BY f.order_id, f.kind ORDER BY f.order_id, f.kind", args).fetchall()
+    rows = db().execute("SELECT f.order_id, f.kind, COALESCE(f.folder,''), COUNT(*), COALESCE(SUM(f.size),0) FROM files f JOIN orders o ON o.id=f.order_id "
+                        f"WHERE {where} GROUP BY f.order_id, f.kind, COALESCE(f.folder,'') ORDER BY f.order_id, f.kind, COALESCE(f.folder,'')", args).fetchall()
     return jsonify(sig=hashlib.md5(repr([tuple(r) for r in rows]).encode("utf-8")).hexdigest()[:12])
 
 
@@ -3865,7 +4045,7 @@ def zip_group(o, kind, rows, stem):
     -> (сколько файлов упаковано, имя архива, список ошибок)"""
     import zipfile, uuid
     d = kind_dir(o, kind)
-    items = [(r, d / r["name"]) for r in rows if (d / r["name"]).is_file()]
+    items = [(r, kind_dir(o, r["kind"], r["folder"]) / r["name"]) for r in rows if (kind_dir(o, r["kind"], r["folder"]) / r["name"]).is_file()]
     if not items: return 0, None, ["файлы не найдены в папке"]
     tmp = d / f".{uuid.uuid4().hex}.packing"             # временный файл: программа его не показывает
     try:
@@ -3893,7 +4073,7 @@ def zip_group(o, kind, rows, stem):
 def unzip_row(o, r):
     """Распаковывает ZIP из программы в ту же папку и удаляет архив. Только плоские архивы (без папок и пароля)."""
     import zipfile
-    d = kind_dir(o, r["kind"]); p = d / r["name"]
+    d = kind_dir(o, r["kind"], r["folder"]); p = d / r["name"]
     if not p.is_file(): raise ValueError("файл не найден в папке")
     with zipfile.ZipFile(p) as zf:
         infos = zf.infolist()
@@ -5531,6 +5711,10 @@ def order(oid):
                   sources=[x for x in files if x["kind"] == "source"], agent=agent_panel(o),
                   portfolio=[x for x in files if x["kind"] == "portfolio"],
                   results=[x for x in files if x["kind"] == "result"], can_delete_result=is_mgr() or o["status"] != "Выполнен",
+                  material_folders=folders_for(oid, "material"),
+                  result_folders=folders_for(oid, "result"),
+                  source_folders=folders_for(oid, "source"),
+                  portfolio_folders=folders_for(oid, "portfolio"),
                   tasks=_tasks, task_files_map={t["id"]: task_files(t["id"]) for t in _tasks}, fsig=files_signature(oid),
                   share_url=url_for("client_view", token=ensure_share_token(oid), _external=True),
                   paid=order_paid(oid), payments=db().execute("SELECT * FROM payments WHERE order_id=? ORDER BY id DESC", (oid,)).fetchall(),
@@ -5882,7 +6066,8 @@ def upload(oid, kind):
     o = get_order(oid)
     if o["archived"]: flash("Заказ в архиве. Сначала восстановите его."); return redirect(url_for("order", oid=oid))
     if kind == "result" and o["status"] == "Выполнен" and not is_mgr(): abort(403)
-    n = save_uploads(o, kind, request.files.getlist("files"))
+    folder = clean_folder(request.form.get("new_folder") or request.form.get("folder") or request.args.get("folder") or "")
+    n = save_uploads(o, kind, request.files.getlist("files"), folder)
     if kind == "result" and n and o["status"] not in ("Выполнен", "На проверке"):
         db().execute("UPDATE orders SET status='На проверке' WHERE id=?", (oid,)); db().commit()
     if n and kind == "result":
@@ -5896,7 +6081,7 @@ def upload(oid, kind):
 def file_path(fid):
     r = db().execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone() or abort(404)
     o = get_order(r["order_id"])
-    p = (kind_dir(o, r["kind"]) / r["name"]).resolve()
+    p = (kind_dir(o, r["kind"], r["folder"]) / r["name"]).resolve()
     if order_base(o).resolve() not in p.parents: abort(403)
     return r, o, p
 
@@ -8224,7 +8409,7 @@ def lost_files():
     """Записи таблицы files, у которых нет файла на диске в папке заказа."""
     out = []
     try:
-        rows = db().execute("SELECT f.*, o.title AS order_title, o.folder, o.archived, o.archive_root, o.archive_folder "
+        rows = db().execute("SELECT f.*, o.title AS order_title, o.folder AS order_folder, o.archived, o.archive_root, o.archive_folder "
                             "FROM files f JOIN orders o ON o.id=f.order_id ORDER BY f.order_id, f.id").fetchall()
     except sqlite3.Error:
         return out
@@ -8232,8 +8417,8 @@ def lost_files():
         kind = r["kind"] if r["kind"] in KINDS else "material"
         try:
             o = {"archived": r["archived"], "archive_root": r["archive_root"],
-                 "archive_folder": r["archive_folder"], "folder": r["folder"]}
-            p = order_base(o) / KINDS[kind] / r["name"]
+                 "archive_folder": r["archive_folder"], "folder": r["order_folder"]}
+            p = kind_dir(o, kind, r["folder"]) / r["name"]
         except Exception:
             continue
         if not p.is_file():
