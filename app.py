@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.29.3"
+APP_VERSION = "3.29.4"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -1959,7 +1959,7 @@ def pwa_offline():
 @app.route("/sw.js")
 def pwa_sw():
     from flask import Response
-    js = """const CACHE='orders-v6';
+    js = """const CACHE='orders-v7';
 self.addEventListener('install',function(e){e.waitUntil(caches.open(CACHE).then(function(c){return c.addAll(['/offline','/manifest.webmanifest','/icon-192.png','/icon-512.png']);}));self.skipWaiting();});
 self.addEventListener('activate',function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==CACHE;}).map(function(k){return caches.delete(k);}));}));self.clients.claim();});
 function retry(u,t){return fetch(u).catch(function(){return new Promise(function(ok){setTimeout(ok,t);}).then(function(){return fetch(u);});});}

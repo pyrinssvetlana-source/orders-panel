@@ -83,7 +83,7 @@ class PhonePageTests(unittest.TestCase):
         r = self.client.get("/sw.js")
         self.assertEqual(r.status_code, 200)
         js = r.get_data(as_text=True)
-        self.assertIn("orders-v6", js)
+        self.assertIn("orders-v7", js)
         self.assertIn("retry(r,1200)", js)
         self.assertIn("caches.match('/offline')", js)
 

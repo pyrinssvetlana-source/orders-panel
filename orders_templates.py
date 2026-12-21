@@ -2492,12 +2492,8 @@ poll();setInterval(poll,10000);document.addEventListener('visibilitychange',func
  if(e.key==='Escape'){ document.querySelectorAll('dialog[open]').forEach(function(d){d.close()}) }
 });</script>
 <style>
-body.dark{background:#1a1a1a;color:#e0e0e0}
-body.dark .box,body.dark table,body.dark .card{background:#2a2a2a;color:#e0e0e0}
-body.dark a{color:#6ab0ff}
-body.dark input,body.dark select,body.dark textarea{background:#333;color:#e0e0e0;border-color:#555}
-body.dark .mute{color:#999}
-body.dark .st{background:#333}
+body.dark{--bg:#0b1220;--panel:#111827;--ink:#e5e7eb;--mute:#94a3b8;--line:#1f2937;--accent:#2dd4bf;--accent-2:#5eead4;--accent-ink:#042f2e;--warn:#f87171;--warn-bg:#450a0a;--soon:#fbbf24;--soon-bg:#422006;--shadow:0 1px 2px rgba(0,0,0,.4),0 4px 12px rgba(0,0,0,.3);--shadow-lg:0 8px 24px rgba(0,0,0,.5);--ring:0 0 0 3px rgba(45,212,191,.25);background:#0b1220;color:#e5e7eb}
+body.dark header{background:color-mix(in srgb,#111827 88%,transparent)}
 </style>
 <script>document.addEventListener('DOMContentLoaded',function(){var t=localStorage.getItem('theme');if(t==='dark')document.body.classList.add('dark')});
 function toggleTheme(){document.body.classList.toggle('dark');localStorage.setItem('theme',document.body.classList.contains('dark')?'dark':'light')}</script>
