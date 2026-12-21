@@ -246,7 +246,6 @@ body.noscroll{overflow:hidden}
   .hist table td:last-child{padding-top:6px}
   .hist table td button{padding:6px 14px!important;font-size:13px!important}
 }
-@media(max-width:860px){.themefab{display:none !important}}
 @media(max-width:760px){
   .osum-tools{position:absolute;width:0;height:0;margin:0;padding:0;overflow:visible;z-index:95}
   .osum-tools .taskbtn{display:none}
@@ -736,7 +735,7 @@ if(stb)stb.onclick=async function(){var r=await window.pywebview.api.pick_folder
       <label>Что импортировать</label>
       <select name="kind"><option value="clients">Клиенты</option><option value="orders">Заказы</option></select>
       <label>Файл CSV</label>
-      <input type="file" name="file" accept=".csv,text/csv" required>
+      <input type="file" class="photo-file" name="file" accept=".csv,text/csv" required>
       <p class="mute">Колонки клиентов: имя, телефон, e-mail, telegram, whatsapp, заметки. Колонки заказов: заказ, клиент, описание, срок, сумма.</p>
       <button>Импортировать</button>
     </form></div>
@@ -1050,7 +1049,7 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
   <p class="mute">Выполнено сборок: {{ usage.runs }} · токенов: {{ usage.tin }} вх. / {{ usage.tout }} исх.<br>В этом месяце: {{ usage.month_runs }} сборок, {{ usage.month_tokens }} токенов{% if usage.limit %} из {{ usage.limit }}{% else %} (лимита нет){% endif %}.<br>Материалы заказа и образцы отправляются в Anthropic API для анализа.</p></div>
   <form class="box" method="post" action="{{ url_for('agent_sample_upload') }}" enctype="multipart/form-data"><h2>Загрузить образец портфолио</h2>
     <label>Название</label><input name="name" placeholder="Например: Лендинги, светлый стиль">
-    <label>Файл образца (JPG)</label><input type="file" name="file" accept=".jpg,.jpeg,.png,.webp" required>
+    <label>Файл образца (JPG)</label><input type="file" class="photo-file" name="file" accept=".jpg,.jpeg,.png,.webp" required>
     <button>Загрузить и изучить</button></form></div>
 </div>
 <h2 style="margin:8px 0 12px;font-size:17px">Образцы</h2>
@@ -1264,9 +1263,9 @@ tick();
   <form class="box" method="post" action="{{ url_for('update_upload') }}" enctype="multipart/form-data" onsubmit="return confirm('Установить обновление из файла и перезапустить программу?')">
     <h2>Обновить из файла</h2><p class="mute">Выберите файл {{ 'OrdersPanel.exe' if mode == 'exe' else 'app.py' }} новой версии и файл version.json из той же папки обновления: по нему проверяются контрольная сумма и версия. Ставьте обновления только из надёжных источников. Копия текущей версии сохранится в папке backup.</p>
     <label>Файл новой версии — {{ 'OrdersPanel.exe' if mode == 'exe' else 'app.py' }}</label>
-    <input type="file" name="file" accept="{{ '.exe' if mode == 'exe' else '.py' }}" required>
+    <input type="file" class="photo-file" name="file" accept="{{ '.exe' if mode == 'exe' else '.py' }}" required>
     <label>Файл version.json (из той же папки)</label>
-    <input type="file" name="meta" accept=".json,application/json" required><button>Установить</button></form>
+    <input type="file" class="photo-file" name="meta" accept=".json,application/json" required><button>Установить</button></form>
   <div class="box"><h2>Перенос на другой компьютер</h2>
     <p class="mute">Пакет: программа, пустой config.txt и инструкция. Заказы и файлы копируются отдельно из папки данных.</p>
     <form method="get" action="{{ url_for('portable_zip') }}"><button>⬇ Скачать пакет</button></form></div></div>
@@ -1288,7 +1287,7 @@ tick();
     <label>Имя / компания</label><input name="name" required><label>Телефон</label><input name="phone">
     <label>E-mail</label><input name="email">
     <label>Telegram (@ник или номер)</label><input name="telegram" placeholder="@username"><label>WhatsApp (номер)</label><input name="whatsapp" placeholder="+90 555 000 00 00"><label>Заметки</label><textarea name="notes" rows="3"></textarea>
-    <label>Фото клиента</label><input type="file" name="photo" accept="image/*" capture="environment">
+    <label>Фото клиента</label><input type="file" class="photo-file" name="photo" accept="image/*" capture="environment">
     <label class="chk"><input type="checkbox" name="regular"> Постоянный клиент</label><button>Добавить</button></form>
 </div>
 
@@ -1315,7 +1314,7 @@ tick();
   <div>
     <form class="box" method="post" action="{{ url_for('client_edit', cid=c.id) }}" enctype="multipart/form-data"><h2>Клиент №{{ c.id }}</h2>
       {{ cphoto(c, 'ph') }}{% if c.photo %}<label class="chk"><input type="checkbox" name="remove_photo"> Удалить фото</label>{% endif %}
-      <label>{{ 'Заменить фото' if c.photo else 'Фото клиента' }}</label><input type="file" name="photo" accept="image/*" capture="environment">
+      <label>{{ 'Заменить фото' if c.photo else 'Фото клиента' }}</label><input type="file" class="photo-file" name="photo" accept="image/*" capture="environment">
       <label>Имя / компания</label><input name="name" value="{{ c.name }}" required><label>Телефон</label><input name="phone" value="{{ c.phone or '' }}">
       <label>E-mail</label><input name="email" value="{{ c.email or '' }}">
       <label>Telegram (@ник или номер)</label><input name="telegram" value="{{ c.telegram or '' }}"><label>WhatsApp (номер)</label><input name="whatsapp" value="{{ c.whatsapp or '' }}">
@@ -1468,14 +1467,14 @@ tick();
     </div>
     <div id="newClientBlock">
     <label>Или новый клиент</label><input name="new_client" placeholder="Имя / компания" value="{{ draft.get('new_client','') }}"><input name="new_phone" placeholder="Телефон" style="margin-top:6px" value="{{ draft.get('new_phone','') }}">
-    <label>Фото нового клиента</label><input type="file" name="new_photo" accept="image/*" capture="environment">
+    <label>Фото нового клиента</label><input type="file" class="photo-file" name="new_photo" accept="image/*" capture="environment">
     <label class="chk"><input type="checkbox" name="new_regular" {{ 'checked' if draft.get('new_regular') }}> Постоянный клиент</label>
     </div>
     <label>Исполнитель</label><select name="assignee"><option value="">Не назначен</option>{% for e in execs %}<option value="{{ e.id }}" {{ 'selected' if draft.get('assignee')|string == e.id|string }}>{{ e.full_name }}</option>{% endfor %}</select>
     <label>Источник заказа</label><select name="source"><option value="">Не указан</option>{% for s in ORDER_SOURCES %}<option {{ 'selected' if draft.get('source') == s }}>{{ s }}</option>{% endfor %}</select>
     <label>Срок сдачи</label><input type="date" name="deadline" value="{{ draft.get('deadline') or new_deadline or '' }}">
     <label>Описание и требования</label><textarea name="description" rows="4">{{ draft.get('description','') }}</textarea>
-    <label>Прикрепить файлы (ТЗ, образцы)</label><input type="file" name="files" multiple><input type="file" name="files" accept="image/*" capture="environment" aria-label="Снять фото на телефон" style="margin-top:6px">
+    <label>Прикрепить файлы (ТЗ, образцы)</label><input type="file" class="photo-file" name="files" multiple><input type="file" class="photo-file" name="files" accept="image/*" capture="environment" aria-label="Снять фото на телефон" style="margin-top:6px">
     <button>Создать заказ</button></form>
 <script>
 (function(){
@@ -1707,7 +1706,7 @@ window.moveOrder=function(id,st){var f=new FormData();f.append('status',st);f.ap
     <div class="box"><h2>Приватный ключ</h2>
       <p class="path" style="margin:0 0 4px">{{ key_path or 'не найден' }}</p>
       <form method="post" action="{{ url_for('owner_keyfile') }}" enctype="multipart/form-data">
-        <label>Файл ключа (owner_private.pem)</label><input type="file" name="keyfile" required>
+        <label>Файл ключа (owner_private.pem)</label><input type="file" class="photo-file" name="keyfile" required>
         <label>Пароль приватного ключа</label><input type="password" name="password" required>
         <button>Загрузить</button></form>
       <p class="mute" style="margin-bottom:0">Файл сохранится в папку данных как owner_private.pem.</p></div>
@@ -2501,13 +2500,7 @@ poll();setInterval(poll,10000);document.addEventListener('visibilitychange',func
  if(e.key==='n' || e.key==='N'){ var nb=document.querySelector('.newbtn'); if(nb){ e.preventDefault(); nb.click() } }
  if(e.key==='Escape'){ document.querySelectorAll('dialog[open]').forEach(function(d){d.close()}) }
 });</script>
-<style>
-body.dark{--bg:#0b1220;--panel:#111827;--ink:#e5e7eb;--mute:#94a3b8;--line:#1f2937;--accent:#2dd4bf;--accent-2:#5eead4;--accent-ink:#042f2e;--warn:#f87171;--warn-bg:#450a0a;--soon:#fbbf24;--soon-bg:#422006;--shadow:0 1px 2px rgba(0,0,0,.4),0 4px 12px rgba(0,0,0,.3);--shadow-lg:0 8px 24px rgba(0,0,0,.5);--ring:0 0 0 3px rgba(45,212,191,.25);background:#0b1220;color:#e5e7eb}
-body.dark header{background:color-mix(in srgb,#111827 88%,transparent)}
-</style>
-<script>document.addEventListener('DOMContentLoaded',function(){var t=localStorage.getItem('theme');if(t==='dark')document.body.classList.add('dark')});
-function toggleTheme(){document.body.classList.toggle('dark');localStorage.setItem('theme',document.body.classList.contains('dark')?'dark':'light')}</script>
-<button class="themefab" onclick="toggleTheme()" style="position:fixed;bottom:12px;right:12px;z-index:999;padding:6px 10px;border-radius:8px;border:1px solid #ccc;background:#fff;cursor:pointer" title="Тёмная тема">🌙</button>
+<style>/* Тема оформления задана в общих стилях */</style>
 {% if anns is defined and anns %}<div class="box" id="notes" style="margin-top:12px">
   <h2>Замечания клиента на макетах</h2>
   {% for a in anns %}<div style="display:flex;gap:10px;align-items:flex-start;border-bottom:1px solid var(--line);padding:8px 0">
@@ -2752,7 +2745,8 @@ header h1{font-size:15px;font-weight:700;letter-spacing:-.02em;margin:0;white-sp
 header .app-ver{font-size:10.5px;color:var(--mute);white-space:nowrap;margin-top:3px}
 .tb-spacer{flex:1 1 auto;min-width:16px;align-self:stretch}
 header .me{margin-left:0;font-size:12px;color:var(--mute);white-space:nowrap}
-header .crumb{font-size:13px;padding-left:12px;border-left:1px solid rgba(255,255,255,.1);white-space:nowrap}
+header .crumb{font-size:13px;padding-left:12px;border-left:1px solid rgba(255,255,255,.1);white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+header .ib,header .me,.pfmenu{flex:none}
 .pywebview-drag-region{cursor:default;user-select:none;-webkit-user-select:none;-webkit-app-region:drag}
 .win-controls{display:none;align-items:center;gap:2px;margin-left:4px;padding-left:8px;border-left:1px solid rgba(255,255,255,.08);flex:none}
 html.is-app .win-controls{display:flex}
@@ -2761,10 +2755,9 @@ html.is-app .win-controls{display:flex}
 .wbtn:active{transform:none}
 .wbtn.close:hover{background:#e54848;color:#fff;box-shadow:0 0 16px rgba(229,72,72,.45)}
 .wbtn svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
-@media(min-width:901px){header{flex-wrap:nowrap}}
-@media(min-width:901px) and (max-width:1100px){header .me{display:none}}
-@media(max-width:900px){.tb-spacer{display:none}header .me{margin-left:auto}}
-@media(max-width:700px){.app-mark{width:26px;height:26px}header h1{font-size:14px}header .app-ver{display:none}}
+@media(min-width:861px){header{flex-wrap:nowrap}}
+@media(max-width:1120px){header .me{display:none}}
+@media(max-width:700px){.tb-spacer{display:none}.app-mark{width:26px;height:26px}header h1{font-size:14px}header .app-ver{display:none}}
 .rz-grip{display:none;position:fixed;z-index:9999;-webkit-user-select:none;user-select:none;touch-action:none}
 html.is-app .rz-grip{display:block}
 .rz-n{top:0;left:10px;right:10px;height:5px;cursor:ns-resize}
@@ -2775,6 +2768,21 @@ html.is-app .rz-grip{display:block}
 .rz-nw{top:0;left:0;width:12px;height:12px;cursor:nwse-resize}
 .rz-se{bottom:0;right:0;width:12px;height:12px;cursor:nwse-resize}
 .rz-sw{bottom:0;left:0;width:12px;height:12px;cursor:nesw-resize}
+/* Фильтры: поиск отдельной строкой, поля не обрезают текст */
+#filters>input[type=search]{flex:1 1 100%;max-width:none}
+#filters>.fmore{flex:1 1 100%}
+#filters>.fmore>button{margin-left:auto}
+#filters>.fmore input[name=tag]{flex:0 1 130px;min-width:110px}
+#filters>.fmore select{flex:1 1 180px;max-width:280px}
+.filters input[type=search]:not([type=checkbox]):not([type=radio]){flex:2 1 280px}
+.filters select{min-width:180px}
+@media(max-width:700px){.filters input[type=search]:not([type=checkbox]):not([type=radio]){flex:1 1 100%}.filters select{min-width:0}}
+/* Узкое окно программы (минимум 900 px): шапка помещается целиком */
+@media(max-width:1000px){header{gap:8px;padding-left:12px;padding-right:8px}header .crumb{padding-left:8px;font-size:12px}header .crumb a,header .crumb>span{display:none}header .pfbtn{padding:6px 10px}}
+/* Кнопка выбора файла в стиле программы */
+.photo-file{width:100%;max-width:100%;min-width:0;display:block;color:var(--mute);font-size:12.5px;padding:7px 8px}
+.photo-file::file-selector-button{margin-right:10px;padding:6px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.07);background:linear-gradient(180deg,#373c42,#282c30);color:var(--ink);font:inherit;font-weight:600;cursor:pointer;box-shadow:var(--raise)}
+.photo-file::file-selector-button:hover{background:linear-gradient(180deg,#3d434a,#2c3035);box-shadow:var(--raise),0 0 14px rgba(47,168,255,.18)}
 </style>
 {% if user and view not in ('login', 'setup') %}{% if user.role in ('manager', 'owner') %}{% if view != 'index' %}<a class="fab fab-a" href="{{ url_for('index', new=1) }}" aria-label="Новый заказ" title="Новый заказ">+</a>{% endif %}{% endif %}<nav class="mnav" id="mnav" aria-label="Быстрая навигация">
   <a href="{{ url_for('index') }}" class="{{ 'cur' if nav_key == 'index' }}">{{ ic('index') }}Заказы</a>
