@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.29.4"
+APP_VERSION = "3.29.7"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -1938,7 +1938,7 @@ def pwa_manifest():
         "description": "Заказы, клиенты, задачи и файлы студии", "lang": "ru",
         "start_url": "/", "scope": "/",
         "display": "standalone", "display_override": ["standalone"],
-        "background_color": "#232629", "theme_color": "#2fa8ff",
+        "background_color": "#050a16", "theme_color": "#4f8cff",
         "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
                   {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}],
         "shortcuts": [{"name": "Заказы", "url": "/"},

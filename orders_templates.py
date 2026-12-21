@@ -43,7 +43,7 @@ table{border-collapse:collapse;width:100%;margin:8px 0}th,td{border:1px solid #c
 
 PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="csrf" content="{{ csrf_token() }}"><title>{{ (section ~ ' — ') if section }}Панель заказов</title>
-<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#232629">
+<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#050a16">
 <link rel="icon" href="/icon-192.png" sizes="192x192" type="image/png">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default"><meta name="apple-mobile-web-app-title" content="Заказы">
 <link rel="apple-touch-icon" href="/icon-192.png">
@@ -523,7 +523,18 @@ table.cal td{max-height:96px;overflow:auto}
 <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
 <symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 4H6.5A1.5 1.5 0 0 0 5 5.5v13A1.5 1.5 0 0 0 6.5 20H10"/><path d="M14 8l4 4-4 4M18 12H9"/></symbol>
 </svg>{% endif %}
-{% if user %}<header>
+{% if user %}<aside class="rail" aria-label="Быстрая навигация">
+  <a class="rail__logo" href="{{ url_for('index') }}" title="Панель заказов" aria-label="Панель заказов"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg></a>
+  <a class="rail__btn{{ ' is-active' if nav_key == 'index' }}" href="{{ url_for('index') }}" title="Заказы" aria-label="Заказы">{{ ic('index') }}</a>
+  <a class="rail__btn{{ ' is-active' if nav_key == 'board_page' }}" href="{{ url_for('board_page') }}" title="Доска заказов" aria-label="Доска заказов">{{ ic('board') }}</a>
+  {% if user.role in ('manager', 'owner') %}<a class="rail__btn{{ ' is-active' if nav_key == 'clients' }}" href="{{ url_for('clients') }}" title="Клиенты" aria-label="Клиенты">{{ ic('clients') }}</a>{% endif %}
+  <a class="rail__btn{{ ' is-active' if nav_key == 'tasks_page' }}" href="{{ url_for('tasks_page') }}" title="Задачи" aria-label="Задачи">{{ ic('tasks') }}</a>
+  {% if has_perm('money') %}<a class="rail__btn{{ ' is-active' if nav_key == 'reports_page' }}" href="{{ url_for('reports_page') }}" title="Отчёты" aria-label="Отчёты">{{ ic('reports') }}</a>{% endif %}
+  <div class="rail__spacer"></div>
+  <a class="rail__btn" href="#" onclick="document.getElementById('burger').click();return false;" title="Все разделы" aria-label="Все разделы">{{ ic('menu') }}</a>
+  <span class="rail__av" title="{{ user.full_name }}">{{ (user.full_name or '?')[:1]|upper }}</span>
+</aside>
+<header>
 <button type="button" class="burger" id="burger" aria-label="Меню" aria-expanded="false" aria-controls="drawer" title="Меню (M)"><span></span><span></span><span></span></button>
 <script>window.UI_PREFS={{ ui_prefs|tojson }};function uiSave(k,v){try{localStorage.setItem('collapse:'+k,v)}catch(e){}try{var mt=document.querySelector('meta[name="csrf"]');fetch('/ui/prefs',{method:'POST',headers:{"Content-Type":"application/json","X-CSRF-Token":mt?mt.content:''},body:JSON.stringify({items:{[k]:v}})});}catch(e){}}</script>
 <h1><a href="{{ url_for('index') }}" style="color:inherit">Панель заказов</a></h1><span class="mute">v{{ APP_VERSION }}</span>
@@ -2733,6 +2744,96 @@ q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();
   body.bulk-on .fab{display:none}
   .alerts>summary .alnk{display:inline-block}
 }
+
+/* ===== Оформление в стиле референса: тёмно-синий, свечение, стекло ===== */
+:root, body.dark{--bg:#050a16;--panel:#111c38;--ink:#eaf0ff;--mute:#8fa0c4;--line:rgba(122,158,255,.16);--line-2:rgba(122,158,255,.09);--accent:#4f8cff;--accent-2:#2dd4e8;--accent-ink:#ffffff;--warn:#ff6b7a;--warn-bg:rgba(255,107,122,.14);--soon:#ffb454;--soon-bg:rgba(255,180,84,.14);--radius:18px;--radius-sm:12px;--shadow:0 18px 40px -26px rgba(0,0,0,.9),inset 0 1px 0 rgba(255,255,255,.045);--shadow-lg:0 28px 70px -24px rgba(0,0,0,.95),inset 0 1px 0 rgba(255,255,255,.05);--ring:0 0 0 3px rgba(79,140,255,.28);--raise:0 6px 18px -10px rgba(0,0,0,.8),inset 0 1px 0 rgba(255,255,255,.06);--in:inset 0 2px 8px rgba(0,0,0,.35);--glow:0 0 16px rgba(79,140,255,.45);--blue:linear-gradient(135deg,#4f8cff,#6a6bff)}
+html{color-scheme:dark}
+body{background:radial-gradient(900px 620px at 12% -10%,rgba(56,108,255,.38),transparent 60%),radial-gradient(760px 560px at 86% 8%,rgba(122,72,255,.26),transparent 62%),radial-gradient(820px 620px at 72% 108%,rgba(24,190,230,.18),transparent 60%),radial-gradient(600px 500px at 0% 100%,rgba(43,88,255,.18),transparent 65%),#050a16 fixed;color:var(--ink);font:400 14.5px/1.55 Inter,"Segoe UI",system-ui,-apple-system,sans-serif}
+::selection{background:rgba(79,140,255,.4)}
+::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-track{background:#070d1c}::-webkit-scrollbar-thumb{background:#24355c;border:2px solid #070d1c;border-radius:8px}::-webkit-scrollbar-thumb:hover{background:#33497a}
+a{color:var(--accent-2)}a:hover{color:#7fd9ff}
+header{background:linear-gradient(180deg,rgba(8,14,30,.9),rgba(8,14,30,.62));border-bottom:1px solid var(--line-2);box-shadow:0 12px 34px -20px rgba(0,0,0,.9);backdrop-filter:blur(16px) saturate(1.4);padding:10px 22px;gap:12px}
+header h1{font-size:16px;font-weight:700;letter-spacing:-.02em;line-height:1.1}header h1 a{color:var(--ink);text-shadow:0 0 22px rgba(79,140,255,.35)}header h1 a:hover{text-decoration:none;color:#fff}
+header .mute{font-size:11px;color:var(--mute)}
+.crumb{border-left:1px solid var(--line);padding-left:12px;font-size:13px;color:var(--mute)}.crumb b{color:var(--ink)}.crumb a{color:var(--accent-2)}
+main{max-width:1240px;padding:26px 28px 48px}
+.box,.dlg,.pfpanel,.taskpop,.pop,.fmenu-list,.calwrap,.order-sum{background:linear-gradient(180deg,rgba(20,34,68,.74),rgba(14,24,50,.74));border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);backdrop-filter:blur(14px)}
+.box{padding:20px;margin-bottom:16px}.box h2{font-size:15px;letter-spacing:.01em;font-weight:600;margin:0 0 14px;color:var(--ink)}
+.flash{background:rgba(79,140,255,.12);border:1px solid rgba(79,140,255,.28);border-left:3px solid var(--accent);color:#dbe8ff;border-radius:12px;box-shadow:var(--shadow)}
+.alert{border-radius:12px;border:1px solid transparent}.alert.late{background:var(--warn-bg);color:#ffa2ac;border-color:rgba(255,107,122,.28)}.alert.soon{background:var(--soon-bg);color:#ffd08f;border-color:rgba(255,180,84,.28)}
+.tabs{display:inline-flex;gap:4px;flex-wrap:wrap;padding:4px;border-radius:12px;border:1px solid var(--line-2);background:rgba(10,18,38,.62);margin:0 0 16px;width:auto;max-width:100%}
+.tab{border:0!important;background:transparent!important;box-shadow:none!important;color:var(--mute);border-radius:9px!important;padding:8px 13px!important;font-size:13px!important;font-weight:600;text-decoration:none}
+.tab:hover{color:var(--ink);background:rgba(120,160,255,.08)!important;text-decoration:none}
+.tab.on{color:#fff!important;background:linear-gradient(135deg,rgba(79,140,255,.95),rgba(106,107,255,.9))!important;box-shadow:0 6px 18px -8px rgba(79,140,255,.8)!important}.tab b{opacity:.75}
+button{background:var(--blue);color:#fff;border:0;border-radius:12px;padding:9px 16px;font-weight:600;box-shadow:0 8px 24px -8px rgba(79,140,255,.75),inset 0 1px 0 rgba(255,255,255,.22);transition:transform .12s,filter .2s,box-shadow .2s}
+button:hover{filter:brightness(1.07);box-shadow:0 10px 28px -8px rgba(79,140,255,.85),0 0 18px rgba(79,140,255,.25),inset 0 1px 0 rgba(255,255,255,.22)}button:active{transform:translateY(1px)}
+button.ghost,.pfbtn,.taskbtn,.tl,.ib,.dlg-x,.taskpin,.tclose,.collapse-btn,.burger{background:rgba(18,30,62,.72)!important;color:var(--ink)!important;border:1px solid var(--line)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.04)!important;border-radius:12px}
+button.ghost{color:#ff9aa4!important;padding:5px 12px;font-size:13px;font-weight:500}
+button.ghost:hover,.pfbtn:hover,.taskbtn:hover,.tl:hover,.ib:hover{background:rgba(30,48,92,.85)!important;border-color:rgba(122,158,255,.35)!important;box-shadow:0 0 16px -4px rgba(79,140,255,.45)!important}
+.pfbtn{border-radius:12px;padding:7px 12px;font-weight:600}.ib{border-radius:12px;width:38px;height:38px}.burger{border-radius:12px;width:40px;height:40px}.burger span{background:#cfdcff}
+input,select,textarea{background:rgba(11,19,40,.72);border:1px solid var(--line);border-radius:12px;color:var(--ink);box-shadow:inset 0 1px 0 rgba(255,255,255,.03)}
+input:hover,select:hover,textarea:hover{border-color:rgba(122,158,255,.35)}
+input:focus,select:focus,textarea:focus{outline:0;border-color:rgba(79,140,255,.8);box-shadow:0 0 0 3px rgba(79,140,255,.18),0 0 18px rgba(79,140,255,.18)}
+::placeholder{color:#6f80a6}
+table{width:100%;border-collapse:separate;border-spacing:0}
+th{background:rgba(13,23,46,.85);color:var(--mute);font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;border-bottom:1px solid var(--line);padding:11px 12px}
+td{border-bottom:1px solid var(--line-2);color:var(--ink);padding:11px 12px}tbody tr{transition:background .18s}tbody tr:hover{background:rgba(79,140,255,.06)}tbody tr[data-href]:hover{background:rgba(79,140,255,.08)}
+.client-group td{background:rgba(79,140,255,.06);border-top:1px solid var(--line)}
+.badge{background:rgba(79,140,255,.16);color:#cfe0ff;border-radius:99px;box-shadow:none;border:1px solid rgba(79,140,255,.22)}
+.badge.warn{background:rgba(255,107,122,.16);color:#ff97a2;border:1px solid rgba(255,107,122,.28);box-shadow:none}
+.badge.ok{background:rgba(47,224,138,.14);color:#4fe0a0;border:1px solid rgba(47,224,138,.26);box-shadow:none}
+.badge.portfolio{background:rgba(255,180,84,.16);color:#ffc46b;border:1px solid rgba(255,180,84,.28);box-shadow:none}
+.st{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:99px;font-size:11.5px;font-weight:600;line-height:1.2;border:1px solid rgba(79,140,255,.22);background:rgba(79,140,255,.12);color:#cfe0ff;white-space:nowrap}
+.st-Новый{color:#a9b8d8;border-color:rgba(122,158,255,.2);background:rgba(120,160,255,.08)}
+.st-В\\ работе{color:#8fb8ff;border-color:rgba(79,140,255,.32);background:rgba(79,140,255,.16)}
+.st-На\\ проверке{color:#ffc46b;border-color:rgba(255,180,84,.32);background:rgba(255,180,84,.14)}
+.st-Выполнен{color:#4fe0a0;border-color:rgba(47,224,138,.28);background:rgba(47,224,138,.14)}
+select.stsel{background:rgba(11,19,40,.72)!important}
+.kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin:0 0 16px}
+.kpi>div{position:relative;overflow:hidden;background:linear-gradient(180deg,rgba(20,34,68,.74),rgba(14,24,50,.74));border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);padding:16px 18px}
+.kpi>div::after{content:"";position:absolute;right:-40px;top:-50px;width:120px;height:120px;border-radius:50%;background:radial-gradient(circle,rgba(79,140,255,.22),transparent 70%);pointer-events:none}
+.kpi>div span{color:var(--mute);font-size:12px;font-weight:500}.kpi>div b{font-size:24px;letter-spacing:-.02em}
+.order-sum{padding:18px 20px}.order-sum h1{font-size:22px;letter-spacing:-.02em}
+.prog i,.barrow>i{background:linear-gradient(90deg,#4f8cff,#2dd4e8);box-shadow:0 0 12px rgba(79,140,255,.65)}
+.moneycards>div,.bulkbar,.bulkbar2{background:rgba(11,19,40,.55);border:1px solid var(--line);border-radius:12px}
+.fitem:hover,.fitem.picked{background:rgba(79,140,255,.08)}.fitem.picked{border-color:rgba(79,140,255,.55)}
+.fthumb{background:rgba(11,19,40,.55);border-color:var(--line)}
+.drop{border:2px dashed rgba(122,158,255,.28);border-radius:18px;background:rgba(79,140,255,.04)}
+.fsec.dragging .drop{border-color:var(--accent);box-shadow:inset 0 0 24px rgba(79,140,255,.16),0 0 18px rgba(79,140,255,.16)}
+.drawer{background:linear-gradient(180deg,rgba(18,30,60,.97),rgba(10,18,38,.97));border:1px solid var(--line);border-radius:18px;box-shadow:0 26px 64px -20px rgba(0,0,0,.95),0 0 0 1px rgba(255,255,255,.03);backdrop-filter:blur(18px)}
+.drawer a{border-radius:10px;color:var(--ink)}.drawer a:hover{background:rgba(120,160,255,.08)}
+.drawer a.cur{background:linear-gradient(135deg,rgba(79,140,255,.28),rgba(106,107,255,.2));color:#fff;box-shadow:inset 0 0 0 1px rgba(79,140,255,.4),0 0 18px rgba(79,140,255,.16)}
+.drawer .d-link{color:var(--ink);border-radius:10px}.drawer .d-link:hover{background:rgba(120,160,255,.08)}
+.d-ic{background:rgba(120,160,255,.08);border-radius:9px}.drawer a.cur .d-ic{background:linear-gradient(140deg,#4f8cff,#6a6bff);color:#fff;box-shadow:0 0 14px rgba(79,140,255,.5)}
+.d-sep{background:var(--line-2)}.d-qhead,.d-group>summary,.d-note,.d-foot,.d-compact{color:var(--mute)}.d-group>summary:hover{color:var(--ink)}.d-foot{border-top:1px solid var(--line-2)}.d-search{background:rgba(11,19,40,.72)}
+.pfpanel,.taskpop,.pop,.fmenu-list{background:linear-gradient(180deg,rgba(20,34,68,.98),rgba(12,22,46,.98));border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow-lg)}
+.pfpanel a:hover,.fmenu-list button:hover{background:rgba(79,140,255,.12)}.fmenu-list button{color:var(--ink)}.fmenu-list button.danger{color:#ff97a2}
+.hpill{background:rgba(18,30,62,.72);border:1px solid var(--line);box-shadow:var(--raise);color:var(--ink)}
+.hpill:hover{background:rgba(30,48,92,.85);box-shadow:var(--raise),0 0 18px rgba(79,140,255,.3)}
+.mnav{background:rgba(8,14,30,.93);border-top:1px solid var(--line);backdrop-filter:blur(16px)}.mnav a,.mnav button{color:var(--mute)}.mnav a.cur,.mnav button.cur{color:#fff}.mnav a.cur .ic,.mnav button.cur .ic{color:var(--accent)}.mnav-b{background:var(--warn)}
+.mquick{background:rgba(12,22,46,.95);border:1px solid var(--line);box-shadow:var(--shadow-lg)}.mquick button,.mquick a{background:rgba(18,30,62,.75);border:1px solid var(--line)}
+.fab{background:linear-gradient(135deg,#4f8cff,#6a6bff)!important;box-shadow:0 8px 24px -6px rgba(79,140,255,.75)!important;color:#fff!important}
+table.cal td{background:rgba(11,19,40,.55);border-color:var(--line-2)}
+.ev{background:rgba(79,140,255,.14);border-color:rgba(79,140,255,.3);color:#cfe0ff}
+.tk{background:rgba(255,180,84,.12);border-color:rgba(255,180,84,.3);color:#ffd08f}
+.dlg{color:var(--ink)}.dlg::backdrop{background:rgba(3,7,16,.7);backdrop-filter:blur(4px)}
+.tagchip{background:rgba(79,140,255,.1);border-color:rgba(122,158,255,.22);color:var(--mute)}.tagchip:hover{color:#fff;border-color:rgba(79,140,255,.5)}
+.chk input[type=checkbox]{background:rgba(11,19,40,.72);border-color:var(--line);box-shadow:inset 0 1px 3px rgba(0,0,0,.4)}
+.chk input[type=checkbox]:checked{background:rgba(79,140,255,.28);border-color:rgba(79,140,255,.6);box-shadow:0 0 14px rgba(79,140,255,.35)}
+.chk input[type=checkbox]:checked::after{background:linear-gradient(180deg,#8fb8ff,#4f8cff);box-shadow:0 0 10px rgba(79,140,255,.8)}
+.loadchip,.calnav{background:rgba(18,30,62,.72);border:1px solid var(--line);box-shadow:var(--raise)}
+.viewer{background:radial-gradient(900px 500px at 50% 0%,#0e1934,#050a16)}.v-bar{background:rgba(8,14,30,.85);border-bottom:1px solid var(--line)}.v-bar a,.v-bar button{background:rgba(18,30,62,.72);border-color:var(--line);color:var(--ink)}
+#cmdk-list a:hover{background:rgba(79,140,255,.12)}
+.path{color:var(--mute)}
+.themefab{display:none!important}#themedrawer{display:none!important}
+.rail{display:none}
+@media(min-width:901px){body:has(.rail){padding-left:66px}.drawer{left:80px}.rail{position:fixed;left:0;top:0;bottom:0;width:66px;z-index:35;display:flex;flex-direction:column;align-items:center;gap:8px;padding:14px 0;background:linear-gradient(180deg,rgba(12,20,42,.92),rgba(7,13,29,.96));border-right:1px solid var(--line-2);backdrop-filter:blur(14px)}
+.rail__logo{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;margin-bottom:8px;background:linear-gradient(145deg,#4f8cff,#6a6bff);box-shadow:0 0 24px rgba(79,140,255,.55),inset 0 1px 0 rgba(255,255,255,.35);text-decoration:none}.rail__logo svg{width:20px;height:20px;fill:none;stroke:#fff;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+.rail__btn{position:relative;width:40px;height:40px;border-radius:12px;display:grid;place-items:center;color:var(--mute);text-decoration:none;transition:.2s}.rail__btn .ic{width:19px;height:19px}.rail__btn:hover{color:var(--ink);background:rgba(120,160,255,.1)}
+.rail__btn.is-active{color:#fff;background:linear-gradient(160deg,rgba(79,140,255,.95),rgba(106,107,255,.9));box-shadow:0 0 26px rgba(79,140,255,.55),inset 0 1px 0 rgba(255,255,255,.35)}
+.rail__btn.is-active::before{content:"";position:absolute;left:-13px;top:50%;transform:translateY(-50%);width:3px;height:20px;border-radius:0 3px 3px 0;background:#7aa7ff;box-shadow:0 0 12px #7aa7ff}
+.rail__spacer{flex:1}.rail__av{width:34px;height:34px;border-radius:11px;display:grid;place-items:center;font:700 11px/1 Inter;color:#fff;background:linear-gradient(135deg,#22b8d6,#3f6dff);box-shadow:0 0 18px rgba(64,120,255,.4)}}
+@media(max-width:700px){header{padding:8px 12px;gap:8px}main{padding:14px 12px 84px}.box{padding:14px}.tabs{display:flex;flex-wrap:nowrap;overflow-x:auto}}
 </style>
 {% if user and view not in ('login', 'setup') %}{% if user.role in ('manager', 'owner') %}{% if view != 'index' %}<a class="fab fab-a" href="{{ url_for('index', new=1) }}" aria-label="Новый заказ" title="Новый заказ">+</a>{% endif %}{% endif %}<nav class="mnav" id="mnav" aria-label="Быстрая навигация">
   <a href="{{ url_for('index') }}" class="{{ 'cur' if nav_key == 'index' }}">{{ ic('index') }}Заказы</a>
@@ -2770,7 +2871,7 @@ APP_CSS = "\n".join(b.strip("\n") for b in _css_blocks) + "\n"
 PAGE = _CSS_RE.sub("", PAGE)
 _head_icon = '<link rel="apple-touch-icon" href="/icon-192.png">'
 assert PAGE.count(_head_icon) == 1
-PAGE = PAGE.replace(_head_icon, _head_icon + '\n<link rel="stylesheet" href="/static/app.css?v={{ APP_VERSION }}">')
+PAGE = PAGE.replace(_head_icon, _head_icon + '\n<link rel="stylesheet" href="/static/app.css?v={{ APP_VERSION }}-ui">')
 
 _JS_EXTRACT = {1, 9, 12, 15, 16, 17, 18, 21, 22, 23, 24, 25}
 _SCRIPT_TAG_RE = _re.compile(r"<script([^>]*)>(.*?)</script>", _re.S)
@@ -2788,4 +2889,4 @@ PAGE = _SCRIPT_TAG_RE.sub(_js_sub, PAGE)
 assert len(_js_out) == len(_JS_EXTRACT), f"извлечено скриптов: {len(_js_out)}"
 APP_JS = "\n".join(_js_out) + "\n"
 assert PAGE.count("</body>") == 1
-PAGE = PAGE.replace("</body>", '<script src="/static/app.js?v={{ APP_VERSION }}"></script>\n</body>')
+PAGE = PAGE.replace("</body>", '<script src="/static/app.js?v={{ APP_VERSION }}-ui"></script>\n</body>')
