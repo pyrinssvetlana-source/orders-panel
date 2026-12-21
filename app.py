@@ -134,7 +134,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.29.5"
+APP_VERSION = "3.29.6"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 10                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -1984,7 +1984,7 @@ def pwa_offline():
 @app.route("/sw.js")
 def pwa_sw():
     from flask import Response
-    js = """const CACHE='orders-v8';
+    js = """const CACHE='orders-v9';
 self.addEventListener('install',function(e){e.waitUntil(caches.open(CACHE).then(function(c){return c.addAll(['/offline','/manifest.webmanifest','/icon-192.png','/icon-512.png']);}));self.skipWaiting();});
 self.addEventListener('activate',function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k!==CACHE;}).map(function(k){return caches.delete(k);}));}));self.clients.claim();});
 function retry(u,t){return fetch(u).catch(function(){return new Promise(function(ok){setTimeout(ok,t);}).then(function(){return fetch(u);});});}
@@ -5694,7 +5694,9 @@ def order(oid):
     me = getattr(g, "user", None)
     if me and not can_view_all() and o["assignee_id"] != me["id"]: abort(403)
     sync_order(o)
-    files = db().execute("SELECT * FROM files WHERE order_id=? ORDER BY id DESC", (oid,)).fetchall()
+    files = [dict(r) for r in db().execute("SELECT * FROM files WHERE order_id=? ORDER BY id DESC", (oid,)).fetchall()]
+    for _f in files:
+        _f["folder"] = _f.get("folder") or ""
     ex = db().execute("SELECT full_name FROM users WHERE id=?", (o["assignee_id"],)).fetchone()
     _tasks = tasks_for(oid)
     msgs = db().execute("SELECT * FROM messages WHERE order_id=? ORDER BY id ASC", (oid,)).fetchall()

@@ -2044,7 +2044,7 @@ tick();setInterval(tick,1000);})();
         <button name="action" value="unpack" class="plain" onclick="return confirm('Распаковать выбранные ZIP-файлы в эту же папку? Сами архивы будут удалены.')" title="Распаковать выбранные ZIP-файлы">📦 Распаковать</button>{% endif %}
         {% if may_delete and not o.archived %}<button name="action" value="delete" class="ghost" onclick="return confirm('Удалить выбранные файлы?')">Удалить</button>{% endif %}
       </form>
-      {% for folder, fgroup in list|sort(attribute='folder')|groupby('folder') %}
+      {% for folder, fgroup in list|groupby('folder') %}
       {% set folder_name = folder if folder else '' %}
       <div class="fgroup" data-folder="{{ folder_name }}" style="margin-bottom:12px">
         <div class="fgroup-head" style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
