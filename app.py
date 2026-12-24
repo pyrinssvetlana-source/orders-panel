@@ -137,7 +137,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.29.11"
+APP_VERSION = "3.29.13"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -2179,13 +2179,13 @@ def update_target():
     return SELF
 
 def hand_over_to_installed():
-    """Копия, случайно запущенная из папки данных (%APPDATA%\\OrdersPanel), открывает
-    установленную программу из Local\\Programs\\OrdersPanel и закрывается."""
+    """Любая копия, кроме установленной (Local\\Programs\\OrdersPanel), открывает установленную
+    программу и закрывается: старая или перенесённая копия больше не работает.
+    Без установленной копии (переносной режим на другом компьютере) работает как раньше."""
     if not FROZEN or not INSTALL_EXE.is_file(): return False
     try:
         if os.path.normcase(str(SELF)) == os.path.normcase(str(INSTALL_EXE.resolve())): return False
-        if os.path.normcase(str(SELF.parent)) != os.path.normcase(str(APP_DATA.resolve())): return False
-        subprocess.Popen([str(INSTALL_EXE)], cwd=str(INSTALL_DIR))
+        subprocess.Popen([str(INSTALL_EXE)], cwd=str(INSTALL_DIR), creationflags=0x00000008)
     except OSError:
         return False
     return True
@@ -2392,8 +2392,9 @@ def _prepare_setup_update(p, old_exe, new_version):
     """Тихая установка после выхода и сторож: если новая версия не запустилась,
     он вернёт старый exe. !autostart,!desktopicon сохраняют выбор пользователя."""
     runner = UPDATE_TMP / "OrdersPanelSetup.exe"
-    runner.unlink(missing_ok=True)
-    shutil.move(str(p), runner)
+    if Path(p).resolve() != runner.resolve():     # скачанный установщик уже лежит под этим именем
+        runner.unlink(missing_ok=True)
+        shutil.move(str(p), runner)
     WATCHDOG.write_text(WATCHDOG_PS1, encoding="utf-8-sig")
     try: HEALTH.unlink(missing_ok=True)
     except OSError: pass

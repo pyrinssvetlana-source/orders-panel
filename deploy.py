@@ -32,6 +32,8 @@ INSTALL_DIR = LOCAL / "Programs" / "OrdersPanel"
 TARGET = INSTALL_DIR / "OrdersPanel.exe"
 HEALTH = ROAMING / "OrdersPanel" / "update_health.json"
 STRAY = ROAMING / "OrdersPanel" / "OrdersPanel.exe"
+DESKTOP_STRAYS = [Path.home() / "Desktop" / "OrdersPanel.exe",
+                  Path(os.environ.get("PUBLIC") or r"C:\Users\Public") / "Desktop" / "OrdersPanel.exe"]
 
 
 def app_version():
@@ -51,15 +53,16 @@ def stop_running():
 
 
 def hide_stray_copy():
-    """Копия из папки данных больше не должна запускаться."""
-    if not STRAY.is_file():
-        return
-    bak = STRAY.with_name(f"OrdersPanel_old_{time.strftime('%Y%m%d_%H%M%S')}.exe.bak")
-    try:
-        STRAY.replace(bak)
-        print("лишняя копия убрана:", bak)
-    except OSError as e:
-        print("не удалось убрать лишнюю копию:", e)
+    """Копии вне папки установки больше не должны запускаться."""
+    for stray in [STRAY] + DESKTOP_STRAYS:
+        if not stray.is_file():
+            continue
+        bak = stray.with_name(f"OrdersPanel_old_{time.strftime('%Y%m%d_%H%M%S')}.exe.bak")
+        try:
+            stray.replace(bak)
+            print("лишняя копия убрана:", bak)
+        except OSError as e:
+            print("не удалось убрать лишнюю копию:", e)
 
 
 def main():
