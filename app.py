@@ -40,6 +40,9 @@ BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resol
 
 APP_DATA = Path(os.environ.get("APPDATA") or (Path.home() / ".config")) / "OrdersPanel"
 INSTALLED = (BASE / "installed.flag").is_file()   # этот файл кладёт установщик
+# Одна рабочая копия: ярлык на рабочем столе и автозапуск Windows запускают exe отсюда.
+INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) / "Programs" / "OrdersPanel"
+INSTALL_EXE = INSTALL_DIR / "OrdersPanel.exe"
 # Установленная программа всегда хранит данные в %APPDATA%\OrdersPanel.
 # Портативный режим: если папка программы доступна для записи, данные лежат рядом с exe.
 if INSTALLED or not os.access(str(BASE), os.W_OK):
@@ -134,7 +137,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.29.10"
+APP_VERSION = "3.29.11"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -1154,7 +1157,7 @@ def apply_update(new_exe):
     snap = make_backup("before-update")
     if not snap:
         raise RuntimeError("не удалось создать снимок базы перед обновлением")
-    target = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
+    target = update_target().resolve()
     new_exe = Path(new_exe).resolve()
     # Без version.json и совпавшей контрольной суммы обновление не ставим.
     check_update_file(new_exe)
@@ -2169,6 +2172,23 @@ def user_delete(uid):
 FROZEN = getattr(sys, "frozen", False)           # True, если запущен собранный .exe
 SELF = Path(sys.executable if FROZEN else __file__).resolve()
 UPDATE_TMP, UPDATE_BAT = DATA_ROOT / "update_tmp", DATA_ROOT / "update.bat"
+
+def update_target():
+    """Куда ставить обновление: в установленную копию (Local\\Programs\\OrdersPanel), если она есть."""
+    if FROZEN and INSTALLED and INSTALL_EXE.is_file(): return INSTALL_EXE
+    return SELF
+
+def hand_over_to_installed():
+    """Копия, случайно запущенная из папки данных (%APPDATA%\\OrdersPanel), открывает
+    установленную программу из Local\\Programs\\OrdersPanel и закрывается."""
+    if not FROZEN or not INSTALL_EXE.is_file(): return False
+    try:
+        if os.path.normcase(str(SELF)) == os.path.normcase(str(INSTALL_EXE.resolve())): return False
+        if os.path.normcase(str(SELF.parent)) != os.path.normcase(str(APP_DATA.resolve())): return False
+        subprocess.Popen([str(INSTALL_EXE)], cwd=str(INSTALL_DIR))
+    except OSError:
+        return False
+    return True
 IS_URL = lambda x: bool(re.match(r"https?://", x))
 
 def update_source():
@@ -2379,9 +2399,10 @@ def _prepare_setup_update(p, old_exe, new_version):
     except OSError: pass
     args = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
             "/CLOSEAPPLICATIONS", '/MERGETASKS="!autostart,!desktopicon"',
+            f'/DIR="{INSTALL_DIR}"',
             f'/LOG="{DATA_ROOT / "install.log"}"']
     watch = (f'powershell -NoProfile -ExecutionPolicy Bypass -File "{WATCHDOG}" '
-             f'-Target "{SELF}" -Old "{old_exe}" -Health "{HEALTH}" -Version "{new_version}"')
+             f'-Target "{update_target()}" -Old "{old_exe}" -Health "{HEALTH}" -Version "{new_version}"')
     SETUP_BAT.write_text(
         "@echo off\r\nchcp 65001 >nul\r\ntimeout /t 2 /nobreak >nul\r\n"
         f'start "" /wait "{runner}" ' + " ".join(args) + "\r\n"
@@ -2404,10 +2425,11 @@ def install_update(p, meta=None):
     if FROZEN and key == "setup":                       # установленная копия: тихий установщик
         _prepare_setup_update(p, old_exe, str(meta.get("version") or "")); PENDING_SETUP = True
     elif FROZEN:                                        # exe нельзя заменить на ходу: меняет скрипт после выхода
-        new = SELF.with_name("OrdersPanel.new.exe"); new.unlink(missing_ok=True); shutil.move(str(p), new)
+        target = update_target()
+        new = target.with_name("OrdersPanel.new.exe"); new.unlink(missing_ok=True); shutil.move(str(p), new)
         UPDATE_BAT.write_text("@echo off\r\nchcp 65001 >nul\r\nset \"_MEIPASS2=\"\r\nset \"_PYI_APPLICATION_HOME_DIR=\"\r\nset \"_PYI_ARCHIVE_FILE=\"\r\nset \"_PYI_PARENT_PROCESS_LEVEL=\"\r\nset \"_PYI_SPLASH_IPC=\"\r\nset PYINSTALLER_RESET_ENVIRONMENT=1\r\nset n=0\r\n:w\r\nset /a n+=1\r\nif %n% gtr 90 exit /b 1\r\n"
-            f'timeout /t 1 >nul\r\nmove /Y "{new}" "{SELF}" >nul 2>&1\r\nif errorlevel 1 goto w\r\n'
-            f'start "" "{SELF}"\r\ndel "%~f0"\r\n', encoding="utf-8")
+            f'timeout /t 1 >nul\r\nmove /Y "{new}" "{target}" >nul 2>&1\r\nif errorlevel 1 goto w\r\n'
+            f'start "" "{target}"\r\ndel "%~f0"\r\n', encoding="utf-8")
     else:
         shutil.copy2(p, SELF); p.unlink(missing_ok=True)
         for fname, want_sha in update_extra_files(meta or {}).items():
@@ -9302,6 +9324,7 @@ def report_error(text):
 
 def main():
     global RUN_HOST, RUN_PORT
+    if hand_over_to_installed(): return                  # лишняя копия из папки данных не работает
     # без консоли (--noconsole) stdout/stderr отсутствуют - уводим их в файл
     if sys.stdout is None: sys.stdout = open(DATA_ROOT / "app.log", "a", encoding="utf-8")
     if sys.stderr is None: sys.stderr = sys.stdout
