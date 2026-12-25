@@ -134,7 +134,28 @@ class ClientCabinetTests(unittest.TestCase):
         data = r.get_json()
         self.assertEqual(data["display"], "standalone")
         self.assertIn(f"/c/{portal}", data["start_url"])
+        self.assertEqual(data["id"], data["start_url"])
+        self.assertEqual(data["scope"], data["start_url"])
         self.assertEqual(self.client.get("/c/нет-такого/manifest.webmanifest").status_code, 404)
+        # служебный скрипт и кнопка установки на телефон
+        r = self.client.get(f"/c/{portal}/sw.js")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("javascript", r.mimetype)
+        self.assertEqual(r.headers.get("Service-Worker-Allowed"), f"/c/{portal}")
+        self.assertIn("fetch", r.get_data(as_text=True))
+        self.assertEqual(self.client.get("/c/нет-такого/sw.js").status_code, 404)
+        html = self.client.get(f"/c/{portal}").get_data(as_text=True)
+        self.assertIn("Установить на телефон", html)
+        self.assertIn("beforeinstallprompt", html)
+        self.assertIn("serviceWorker", html)
+        self.assertIn(f"/c/{portal}/sw.js", html)
+        self.assertIn("manifest.webmanifest", html)
+        # страница заказа тоже подключает служебный скрипт
+        cid2 = self._client("Клиент SW")
+        portal2 = self._portal(cid2)
+        oid = self._order("Заказ SW", client_id=cid2, client="Клиент SW", amount=100)
+        html = self.client.get(f"/c/{portal2}/order/{oid}").get_data(as_text=True)
+        self.assertIn(f"/c/{portal2}/sw.js", html)
 
     # --- безопасность ---
     def test_cabinet_other_client_order_is_closed(self):

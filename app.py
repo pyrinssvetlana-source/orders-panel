@@ -137,7 +137,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.31.0"
+APP_VERSION = "3.31.1"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 10                                    # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -7450,6 +7450,7 @@ def client_portal_qr(cid):
 # --- личный кабинет клиента: веб-программа для телефона и компьютера ---
 PORTAL_CSS = """
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;color:#0f172a;background:#f1f5f4;line-height:1.5}
 a{color:#0f766e}
 .p-shell{max-width:860px;margin:0 auto;padding:0 14px 40px}
@@ -7542,7 +7543,24 @@ PORTAL_HOME_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8"
 {% endif %}
 <p class="p-foot">{{ studio }}{% if contacts %} · {{ contacts }}{% endif %}<br>
 Ссылка действует до {{ until_txt }}. Не передавайте её третьим лицам.</p>
-</div></body></html>"""
+<div class="p-card p-no-print" id="p-install-box" style="text-align:center" hidden>
+  <button class="p-btn" type="button" id="p-install" hidden>Установить на телефон</button>
+  <p class="p-meta" id="p-ios-hint" style="margin:6px 0 0" hidden>Чтобы установить программу на iPhone: нажмите «Поделиться» → «На экран „Домой“».</p>
+</div>
+</div>
+<script>
+(function(){
+  var box=document.getElementById('p-install-box'), btn=document.getElementById('p-install'),
+      hint=document.getElementById('p-ios-hint'), deferred=null;
+  var standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone;
+  window.addEventListener('beforeinstallprompt', function(e){ e.preventDefault(); deferred=e; if(box) box.hidden=false; if(btn) btn.hidden=false; });
+  if(btn) btn.addEventListener('click', function(){ if(!deferred) return; deferred.prompt(); deferred.userChoice.then(function(){ deferred=null; btn.hidden=true; }); });
+  window.addEventListener('appinstalled', function(){ if(btn) btn.hidden=true; if(box) box.hidden=true; });
+  if(!standalone && /iphone|ipad|ipod/i.test(navigator.userAgent) && hint){ if(box) box.hidden=false; hint.hidden=false; }
+  if('serviceWorker' in navigator){ navigator.serviceWorker.register({{ sw_url|tojson }}, {scope: {{ sw_scope|tojson }}}).catch(function(){}); }
+})();
+</script>
+</body></html>"""
 
 PORTAL_ORDER_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -7634,6 +7652,9 @@ document.querySelectorAll('.p-preview').forEach(function(box){
   });
 });
 </script>
+<script>
+if('serviceWorker' in navigator){ navigator.serviceWorker.register({{ sw_url|tojson }}, {scope: {{ sw_scope|tojson }}}).catch(function(){}); }
+</script>
 </body></html>"""
 
 def portal_client_or_404(token):
@@ -7671,12 +7692,36 @@ def portal_file_path(o, fid):
     if order_base(o).resolve() not in p.parents: abort(404)
     return r, p
 
+PORTAL_SW_JS = """const CACHE='client-portal-v1';
+self.addEventListener('install', function(){ self.skipWaiting(); });
+self.addEventListener('activate', function(e){ e.waitUntil(self.clients.claim()); });
+self.addEventListener('fetch', function(e){
+  var r = e.request;
+  if (r.method !== 'GET') return;
+  try { if (new URL(r.url).origin !== self.location.origin) return; } catch (err) { return; }
+  e.respondWith(fetch(r).catch(function(){
+    return new Response('Нет связи. Проверьте интернет и обновите страницу.',
+      {status: 503, headers: {'Content-Type': 'text/plain; charset=utf-8'}});
+  }));
+});
+"""
+
+@app.route("/c/<token>/sw.js")
+def client_portal_sw(token):
+    """Служебный скрипт кабинета: без него браузер не предлагает установку на телефон."""
+    portal_client_or_404(token)
+    resp = Response(PORTAL_SW_JS, mimetype="application/javascript")
+    resp.headers["Service-Worker-Allowed"] = f"/c/{token}"
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
 @app.route("/c/<token>/manifest.webmanifest")
 def client_portal_manifest(token):
-    """Манифест, чтобы кабинет открывался с экрана телефона как приложение."""
+    """Манифест, чтобы кабинет устанавливался на телефон как приложение."""
     portal_client_or_404(token)
     from flask import jsonify
     return jsonify({
+        "id": url_for("client_portal", token=token),
         "name": "Личный кабинет", "short_name": "Кабинет", "lang": "ru",
         "start_url": url_for("client_portal", token=token),
         "scope": url_for("client_portal", token=token),
@@ -7712,9 +7757,11 @@ def client_portal(token):
     studio = company_info().get("name") or "Студия"
     until = portal_until(c)
     until_txt = until.strftime("%d.%m.%Y") if until else "бессрочно"
+    sw_url = url_for("client_portal_sw", token=token)
     return render_template_string(PORTAL_HOME_HTML, token=token, c=c, cards=cards, total=total, paid=paid,
                                   debt=debt, recent=recent, studio=studio, contacts=portal_contacts(),
-                                  until_txt=until_txt, css=PORTAL_CSS)
+                                  until_txt=until_txt, css=PORTAL_CSS,
+                                  sw_url=sw_url, sw_scope=url_for("client_portal", token=token))
 
 @app.route("/c/<token>/order/<int:oid>")
 def portal_order(token, oid):
@@ -7743,7 +7790,9 @@ def portal_order(token, oid):
     return render_template_string(PORTAL_ORDER_HTML, token=token, c=c, o=o, amount=amount, paid=paid, debt=debt,
                                   results=results, materials=materials, msgs=msgs, amap=amap, payments=payments,
                                   quote_items=quote_items, quote_total=qtotal, quote_disc=qdisc,
-                                  studio=studio, css=PORTAL_CSS)
+                                  studio=studio, css=PORTAL_CSS,
+                                  sw_url=url_for("client_portal_sw", token=token),
+                                  sw_scope=url_for("client_portal", token=token))
 
 @app.route("/c/<token>/order/<int:oid>/pay")
 def portal_pay(token, oid):
