@@ -16,6 +16,24 @@ except Exception:
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import os
+
+# Защита реальных данных: тестовая база создаётся только во временной папке STORAGE_ROOT.
+_root = (os.environ.get("STORAGE_ROOT") or "").strip()
+if not _root:
+    raise SystemExit("ОТКАЗ: задайте STORAGE_ROOT на временную папку (например: export STORAGE_ROOT=$(mktemp -d)). "
+                     "Без этого тестовая база попала бы в рабочие данные.")
+_p = Path(_root)
+if not _p.is_absolute():
+    raise SystemExit("ОТКАЗ: STORAGE_ROOT должен быть абсолютным путём к временной папке.")
+if str(_p).replace("\\", "/").lower().startswith("j:/"):
+    raise SystemExit("ОТКАЗ: STORAGE_ROOT указывает на рабочий диск J: — тесты не должны менять реальные данные.")
+if (_p / "orders.db").exists() and not (_p / ".test_storage").exists():
+    raise SystemExit("ОТКАЗ: в STORAGE_ROOT уже есть база без маркера тестового хранилища — похоже на рабочие данные. "
+                     "Укажите пустую временную папку.")
+_p.mkdir(parents=True, exist_ok=True)
+(_p / ".test_storage").write_text("временное тестовое хранилище\n", encoding="utf-8")
+
 import app as appmod
 
 

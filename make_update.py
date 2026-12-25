@@ -22,7 +22,18 @@ if not ver_match:
 ver = ver_match.group(1)
 out = here / "updates"; out.mkdir(exist_ok=True)
 sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-m = {"version": ver, "notes": " ".join(sys.argv[1:]), "script": "app.py"}
+args = [a for a in sys.argv[1:] if a != "--no-sign"]
+allow_unsigned = "--no-sign" in sys.argv[1:]
+channel = "stable"
+notes_parts = []
+for a in args:
+    if a.startswith("--channel="):
+        channel = a.split("=", 1)[1].strip().lower() or "stable"
+    else:
+        notes_parts.append(a)
+if channel not in ("stable", "beta"):
+    raise SystemExit("канал обновлений может быть только stable или beta")
+m = {"version": ver, "notes": " ".join(notes_parts), "script": "app.py", "channel": channel}
 shutil.copy(here / "app.py", out / "app.py")
 m["script_sha256"] = sha(out / "app.py")
 
@@ -51,6 +62,7 @@ for field, name in (("exe", "OrdersPanel.exe"), ("setup", "OrdersPanelSetup.exe"
 # Пароль (если есть): переменная окружения ORDERS_PANEL_KEY_PASSWORD.
 priv_path = here / "keygen" / "keys" / "update_private.pem"
 priv_pw = os.environ.get("ORDERS_PANEL_KEY_PASSWORD", "")
+signed = False
 if priv_path.is_file():
     try:
         from cryptography.hazmat.primitives import serialization
@@ -59,11 +71,16 @@ if priv_path.is_file():
         raw = json.dumps({k: v for k, v in m.items() if k != "sig"},
                          ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         m["sig"] = base64.urlsafe_b64encode(priv.sign(raw)).rstrip(b"=").decode("ascii")
+        signed = True
         print("version.json подписан")
     except Exception as e:
         print(f"подпись не добавлена: {e}")
 else:
     print("подпись не добавлена: нет файла keygen/keys/update_private.pem")
+if not signed and not allow_unsigned:
+    raise SystemExit("ОШИБКА: version.json без подписи. Выпуск остановлен. "
+                     "Нужен keygen/keys/update_private.pem (в CI — секрет ORDERS_PANEL_KEY_PEM). "
+                     "Для локальной проверки без выпуска используйте --no-sign.")
 
 (out / "version.json").write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
 # копия рядом с exe: UPDATE_SOURCE=updates работает без абсолютных путей
@@ -73,4 +90,4 @@ if (here / "dist").is_dir():
     for name in ("app.py", "version.json") + tuple(extra_names) + tuple(m[k] for k in ("exe", "setup") if m.get(k)):
         shutil.copy2(out / name, also / name)
     print(f"копия рядом с программой: {also}")
-print(f"Готово: {out}  (версия {ver}). В config.txt укажите UPDATE_SOURCE=updates.")
+print(f"Готово: {out}  (версия {ver}, канал {channel}). В config.txt укажите UPDATE_SOURCE=updates.")

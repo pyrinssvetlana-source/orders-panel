@@ -19,6 +19,14 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt pyinstaller
 
+      - name: Run tests on temporary storage
+        shell: bash
+        run: |
+          export STORAGE_ROOT="$(cygpath -m "$RUNNER_TEMP/storage")"
+          mkdir -p "$STORAGE_ROOT"
+          python tests/seed_test_db.py
+          python -m unittest discover -s tests -p "test_*.py"
+
       - name: Build OrdersPanel.exe
         run: python -m PyInstaller --noconfirm --onefile --noconsole --log-level ERROR --distpath dist --workpath build_ci --specpath build_ci --collect-all webview --collect-all cryptography --name OrdersPanel app.py
 
@@ -51,9 +59,12 @@ jobs:
           ORDERS_PANEL_KEY_PASSWORD: ${{ secrets.ORDERS_PANEL_KEY_PASSWORD }}
         run: |
           $notes = git log -1 --pretty=%s
-          python make_update.py "$notes"
+          $channel = if ($env:ORDERS_PANEL_CHANNEL) { $env:ORDERS_PANEL_CHANNEL } else { "stable" }
+          python make_update.py "$notes" "--channel=$channel"
+          if ($LASTEXITCODE -ne 0) { throw "Сборка обновления не удалась" }
           $m = Get-Content updates/version.json -Raw | ConvertFrom-Json
-          if ($m.sig) { Write-Host "version.json подписан" } else { Write-Host "ВНИМАНИЕ: version.json без подписи" }
+          if (-not $m.sig) { throw "version.json без подписи — выпуск остановлен" }
+          Write-Host "version.json подписан, канал: $($m.channel)"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

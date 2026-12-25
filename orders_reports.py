@@ -3,7 +3,7 @@
 Чистый модуль: получает соединение с базой, ставку часа, функцию денег,
 ссылку на заказ и функцию экранирования из app.py.
 """
-from datetime import date
+from datetime import date, timedelta
 
 
 def build_reports_html(db, dfrom, dto, rate, money, order_url, escape):
@@ -146,5 +146,64 @@ def build_reports_html(db, dfrom, dto, rate, money, order_url, escape):
     for p in db.execute("SELECT p.*, o.title otitle FROM payments p JOIN orders o ON o.id=p.order_id ORDER BY p.id DESC LIMIT 15").fetchall():
         body += (f"<tr><td>{escape(p['created'] or '')}</td><td>№{p['order_id']} {escape(p['otitle'] or '')}</td>"
                  f"<td>{money(p['amount'])}</td><td>{escape(p['note'] or '')}</td></tr>")
+    body += "</table>"
+    return body
+
+MONTHS_RU = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
+
+def build_forecast_html(db, money, escape, today=None, rate=0):
+    """Прогноз на текущий месяц: поступления, прибыль и загрузка по неделям."""
+    today = today or date.today()
+    mstart = today.replace(day=1)
+    nstart = (mstart + timedelta(days=32)).replace(day=1)
+    days_in_month = (nstart - mstart).days
+    passed = (today - mstart).days + 1
+    remaining = days_in_month - passed
+    mtd = db.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE date(created) BETWEEN date(?) AND date(?)",
+                     (mstart.isoformat(), today.isoformat())).fetchone()[0] or 0
+    avg_start = today - timedelta(days=89)
+    avg90 = db.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE date(created) BETWEEN date(?) AND date(?)",
+                       (avg_start.isoformat(), today.isoformat())).fetchone()[0] or 0
+    daily_avg = float(avg90) / 90
+    forecast_pay = float(mtd) + daily_avg * remaining
+    # прибыль месяца: выполненные заказы минус себестоимость (время по ставке + расходы)
+    done = db.execute(
+        "SELECT o.amount, COALESCE(t.sec,0) sec, COALESCE(c.s,0) extra FROM orders o "
+        "LEFT JOIN (SELECT order_id, SUM(timer_seconds) sec FROM tasks GROUP BY order_id) t ON t.order_id=o.id "
+        "LEFT JOIN (SELECT order_id, SUM(amount) s FROM order_costs GROUP BY order_id) c ON c.order_id=o.id "
+        "WHERE o.archived=0 AND o.completed_at IS NOT NULL AND date(o.completed_at) BETWEEN date(?) AND date(?)",
+        (mstart.isoformat(), today.isoformat())).fetchall()
+    rev_done, prof_done = 0.0, 0.0
+    for r in done:
+        a = float(r["amount"] or 0)
+        cost = float(r["sec"] or 0) / 3600 * float(rate or 0) + float(r["extra"] or 0)
+        rev_done += a; prof_done += a - cost
+    prof_forecast = prof_done / passed * days_in_month if passed else 0.0
+    body = (f"<h2>Прогноз на {MONTHS_RU[today.month - 1]} {today.year}</h2><div class='kpi'>"
+            f"<div><span>Поступило с начала месяца</span><b>{money(mtd)}</b></div>"
+            f"<div><span>Ожидается за месяц</span><b>{money(forecast_pay)}</b></div>"
+            f"<div><span>Среднее поступление в день</span><b>{money(daily_avg)}</b></div>"
+            f"<div><span>Прибыль с начала месяца</span><b>{money(prof_done)}</b></div>"
+            f"<div><span>Прогноз прибыли за месяц</span><b>{money(prof_forecast)}</b></div></div>"
+            "<p class='mute'>Поступления — по среднему за последние 90 дней. Прибыль — по выполненным заказам "
+            "(сумма минус время по ставке часа и расходы). Это ориентир, а не гарантия.</p>")
+    body += ("<h2>Загрузка по неделям</h2><table><tr><th>Неделя</th><th>Заказов к сдаче</th>"
+             "<th>Сумма заказов</th><th>Задач к сроку</th></tr>")
+    active = db.execute("SELECT id, deadline, amount FROM orders WHERE archived=0 AND status<>'Выполнен' "
+                        "AND deadline IS NOT NULL AND deadline<>'' AND deadline>=? AND deadline<=?",
+                        (today.isoformat(), (today + timedelta(days=27)).isoformat())).fetchall()
+    tasks = db.execute("SELECT due FROM tasks WHERE status NOT IN ('Выполнена','Отменена') "
+                       "AND due IS NOT NULL AND due<>'' AND due>=? AND due<=?",
+                       (today.isoformat(), (today + timedelta(days=27)).isoformat())).fetchall()
+    for w in range(4):
+        ws = today + timedelta(days=w * 7)
+        we = ws + timedelta(days=6)
+        a, b = ws.isoformat(), we.isoformat()
+        w_orders = [o for o in active if a <= o["deadline"] <= b]
+        w_sum = sum(float(o["amount"] or 0) for o in w_orders)
+        w_tasks = [t for t in tasks if a <= t["due"] <= b]
+        label = f"{ws.strftime('%d.%m')}–{we.strftime('%d.%m')}"
+        body += (f"<tr><td>{label}</td><td>{len(w_orders)}</td><td>{money(w_sum)}</td>"
+                 f"<td>{len(w_tasks)}</td></tr>")
     body += "</table>"
     return body

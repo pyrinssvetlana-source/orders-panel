@@ -598,6 +598,7 @@ table.cal td{max-height:96px;overflow:auto}
     {{ navlink('users', url_for('users'), 'Сотрудники', 'users') }}
     {{ navlink('backups_page', url_for('backups_page'), 'Снимки', 'backups', '<span class="badge warn" title="Снимок давно не делался">!</span>' if nav_backup_warn else '') }}
     {% endif %}
+    {{ navlink('links_page', url_for('links_page'), 'Публичные ссылки', 'documents') }}
     {{ navlink('trash_page', url_for('trash_page'), 'Корзина', 'trash') }}
     {{ navlink('audit_page', url_for('audit_page'), 'Журнал', 'audit') }}
     {% if has_perm('settings') %}
@@ -954,6 +955,13 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
     <label class="chk"><input type="checkbox" name="IMAP_SSL" {{ 'checked' if st.get('IMAP_SSL','1') != '0' }}> Защищённое соединение (SSL)</label>
     <label class="chk"><input type="checkbox" name="clear_imap_pass"> Удалить сохранённый пароль IMAP</label>
     <label>Папка облачной копии снимков (полный путь)</label><input name="BACKUP_CLOUD_DIR" value="{{ st.get('BACKUP_CLOUD_DIR','') }}" placeholder="D:/Backup/Заказы">
+    <h2 style="margin-top:18px">Онлайн-оплата (ЮKassa)</h2>
+    <p class="mute">Если заполнено, клиент платит картой прямо на странице оплаты, а панель сама добавляет платёж в заказ после подтверждения ЮKassa. Данные: личный кабинет ЮKassa → Интеграция → Ключи API. Адрес уведомлений (webhook): <code>{{ url_for('yk_callback', _external=True) }}</code>, события payment.succeeded и payment.canceled.</p>
+    <div class="row"><div><label>ЮKassa: shopId</label><input name="YOOKASSA_SHOP_ID" value="{{ st.get('YOOKASSA_SHOP_ID','') }}" placeholder="123456"></div>
+      <div><label>ЮKassa: секретный ключ</label><input type="password" name="YOOKASSA_SECRET_KEY" value="" placeholder="{{ 'сохранён' if st.get('YOOKASSA_SECRET_KEY') else 'не задан' }}"></div></div>
+    <label class="chk"><input type="checkbox" name="clear_yookassa_key"> Удалить сохранённый ключ ЮKassa</label>
+    <label>Telegram: имя бота для подключения клиентов (@имя)</label><input name="TELEGRAM_BOT_USERNAME" value="{{ st.get('TELEGRAM_BOT_USERNAME','') }}" placeholder="my_orders_bot">
+    <p class="mute">Клиент откроет бота по ссылке из заказа и получит сообщения о статусе заказа в Telegram.</p>
     <label>Шаблон ссылки на оплату (необязательно)</label>
     <input name="PAY_LINK_TEMPLATE" value="{{ st.get('PAY_LINK_TEMPLATE','') }}" placeholder="https://pay.example.ru/?sum={sum}&order={order}">
     <p class="mute">Подстановки: {sum} — сумма, {order} — номер заказа, {no} — номер счёта, {title} — название. Если пусто, клиенту показывается страница «я оплатил» без кнопки провайдера.</p>
@@ -1038,6 +1046,11 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
   <label>Модель</label><input name="model" list="models" value="{{ ag.model }}" required><datalist id="models">{% for m in models %}<option value="{{ m }}">{% endfor %}</datalist>
   <label>Подпись / название студии (появится в портфолио)</label><input name="brand" value="{{ ag.brand }}">
   <label>Общие указания агенту</label><textarea name="brief" rows="4" placeholder="Например: деловой тон, без восклицательных знаков, всегда указывать, что работа выполнена на заказ">{{ ag.brief }}</textarea>
+  <h2 style="margin-top:18px">Фирменный стиль студии</h2>
+  <p class="mute">Применяется ко всем новым макетам и важнее стиля образца: цвета, шрифт и правила.</p>
+  <label>Фирменные цвета (HEX через запятую)</label><input name="brand_colors" value="{{ ag.brand_colors }}" placeholder="#0f766e, #f59e0b, #111827">
+  <label>Фирменный шрифт</label><select name="brand_font"><option value="" {{ 'selected' if not ag.brand_font }}>По стилю образца</option><option value="sans" {{ 'selected' if ag.brand_font == 'sans' }}>Гротеск (sans)</option><option value="serif" {{ 'selected' if ag.brand_font == 'serif' }}>Антиква (serif)</option></select>
+  <label>Фирменные правила (что всегда и что никогда)</label><textarea name="brand_rules" rows="4" placeholder="Например: логотип-подпись всегда внизу; не использовать красный; без восклицательных знаков">{{ ag.brand_rules }}</textarea>
   <div class="row"><div><label>Макс. страниц</label><input type="number" min="1" max="8" name="max_pages" value="{{ ag.max_pages }}"></div>
     <div><label>Макс. изображений</label><input type="number" min="1" max="20" name="max_images" value="{{ ag.max_images }}"></div>
     <div><label>Размер, px (длинная сторона)</label><input type="number" min="800" max="4000" name="long_side" value="{{ ag.long_side }}"></div>
@@ -1244,6 +1257,7 @@ tick();
   <p>Текущая версия: <b>{{ APP_VERSION }}</b> <span class="mute">({{ 'собранный .exe' if mode == 'exe' else 'скрипт app.py' }})</span></p>
   {% if not done %}
     {% if found %}<div class="alert soon">Найден файл обновления: версия <b>{{ found.version }}</b><br><span class="path">{{ found.path }}</span></div>
+      <form method="post" action="{{ url_for('update_preflight') }}" style="display:inline"><button class="ghost" style="color:var(--ink);margin-right:8px">Проверить на копии базы</button></form>
       <form method="post" action="{{ url_for('update_local') }}" onsubmit="return confirm('Установить найденное обновление? Программа перезапустится.')"><button>{{ 'Собрать и установить' if mode == 'exe' else 'Установить' }}</button></form>
       {% if mode == 'exe' %}<p class="mute">Программа сама соберёт новый exe. Нужен Python 3.8+ (лучше 3.12) на этом компьютере. Сборка занимает несколько минут, интернет нужен, если пакеты ещё не установлены.</p>{% endif %}
     {% else %}<p class="mute">Файл обновления не найден. Положите новый app.py в папку <span class="path">{{ base_dir }}/update</span> и обновите страницу: программа найдёт его сама.</p>{% endif %}
@@ -1252,9 +1266,15 @@ tick();
   {% else %}
     {% if src %}<p class="mute">Источник: {{ src }}</p><form method="post" action="{{ url_for('update_check') }}"><button>Проверить обновления</button></form>
     {% else %}<p class="mute">Источник обновлений не задан: добавьте строку UPDATE_SOURCE=адрес или папка в config.txt. Обновить можно и из файла справа.</p>{% endif %}
-    {% if info %}{% if info.newer %}<div class="alert soon" style="margin-top:12px">Доступна версия <b>{{ info.version }}</b>. {{ info.notes }}</div>
+    {% if info %}{% if info.newer %}<div class="alert soon" style="margin-top:12px">Доступна версия <b>{{ info.version }}</b>{% if info.channel == 'beta' %} <span class="st">бета</span>{% endif %}. {{ info.notes }}</div>
       <form method="post" action="{{ url_for('update_install') }}" onsubmit="return confirm('Установить обновление и перезапустить программу?')"><button>Скачать и установить</button></form>
+    {% elif info.blocked_channel %}<p style="margin-top:12px">Доступна бета-версия <b>{{ info.version }}</b>. {{ info.notes }}</p><p class="mute">Она выходит для канала «бета». Включите его ниже, если хотите ставить её раньше остальных.</p>
     {% else %}<p style="margin-top:12px">У вас последняя версия ({{ info.version }}).</p>{% endif %}{% endif %}
+    {% if last_info and last_info.notes %}<div class="box" style="margin-top:12px;box-shadow:none"><h2>Что нового в версии {{ last_info.version }}</h2><p style="margin:0">{{ last_info.notes }}</p></div>{% endif %}
+    <form method="post" action="{{ url_for('update_channel_set') }}" style="margin-top:12px"><h2>Канал обновлений</h2>
+      <label class="chk"><input type="radio" name="channel" value="stable" {{ 'checked' if channel != 'beta' }}> Стабильный — только проверенные версии</label>
+      <label class="chk"><input type="radio" name="channel" value="beta" {{ 'checked' if channel == 'beta' }}> Бета — новые версии раньше, возможны недоработки</label>
+      <button style="margin-top:8px">Сохранить канал</button><p class="mute">Сейчас: <b>{{ 'бета' if channel == 'beta' else 'стабильный' }}</b>.</p></form>
   {% endif %}</div>
   <form class="box" method="post" action="{{ url_for('update_auto') }}"><h2>Автообновление</h2>
     <p class="mute">Подходит установленной копии. Ночью (2–5 часов) программа сама поставит новую версию и перезапустится. Перед этим она делает снимок базы. Если новая версия не запустится, сторож вернёт прошлую.</p>
@@ -1596,6 +1616,10 @@ tick();
 {{ dash_html|safe }}
 {% elif view == 'reports' %}
 {{ rep_html|safe }}
+{% elif view == 'links' %}
+{{ links_html|safe }}
+{% elif view == 'integrity' %}
+{{ integrity_html|safe }}
 {% elif view == 'documents' %}
 {{ docs_html|safe }}
 {% elif view == 'workload' %}
@@ -1647,6 +1671,15 @@ tick();
 {% if followups %}<table><tr><th>Клиент</th><th>Телефон</th><th>Контакт</th></tr>
 {% for c in followups %}<tr><td><a href="{{ url_for('client', cid=c.id) }}"><b>{{ c.name }}</b></a></td><td class="mute">{{ c.phone or '—' }}</td><td class="mute">{{ c.next_contact|ru_date }}</td></tr>{% endfor %}</table>
 {% else %}<div class="empty">Напоминаний о контакте нет.</div>{% endif %}</div>
+<div class="box"><h2>Пора напомнить о повторном заказе</h2>
+<p class="mute">Клиенты, у которых заказ выполнен давно и нет нового. Напишите им — это самый дешёвый способ получить заказ.</p>
+{% if repeat %}<table><tr><th>Клиент</th><th>Заказ</th><th>Выполнен</th><th>Прошло</th><th></th></tr>
+{% for r in repeat %}<tr><td><a href="{{ url_for('client', cid=r.client_id) }}"><b>{{ r.client }}</b></a>{% if r.phone %}<div class="mute">{{ r.phone }}</div>{% endif %}</td>
+  <td><a href="{{ url_for('order', oid=r.order_id) }}#msg">№{{ r.order_id }} {{ r.title }}</a></td>
+  <td class="mute">{{ r.done|ru_date }}</td><td class="mute">{{ r.days }} дн.</td>
+  <td style="white-space:nowrap"><a href="{{ url_for('order', oid=r.order_id) }}#msg">Написать</a>
+  <form method="post" action="{{ url_for('repeat_snooze', oid=r.order_id) }}" style="display:inline;margin-left:8px"><button class="ghost" style="padding:3px 8px;font-size:12px">Скрыть</button></form></td></tr>{% endfor %}</table>
+{% else %}<div class="empty">Повторных поводов пока нет.</div>{% endif %}</div>
 {% elif view == 'board' %}
 <p class="mute" style="margin-top:0">Перетащите карточку в другой столбец — статус заказа изменится. На телефоне нажмите «Переместить» на карточке.</p>
 <div class="board">
@@ -1879,6 +1912,7 @@ window.moveOrder=function(id,st){var f=new FormData();f.append('status',st);f.ap
     <div class="taskpop" id="msgpop" role="dialog" aria-label="Сообщить клиенту" style="min-width:0;width:min(420px,calc(100vw - 24px))">
       <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px"><b style="flex:1">Сообщить клиенту</b><button type="button" class="tclose" id="msgclose" title="Закрыть">✕</button></div>
       <p class="mute" style="margin:0 0 8px;font-size:12px;overflow-wrap:anywhere">E-mail: {{ cl.email or 'не указан' }} · Telegram: {{ cl.telegram or '—' }} · WhatsApp: {{ cl.whatsapp or '—' }}{% if cl.telegram and not cl.telegram.lstrip('-').isdigit() %}<br>Чтобы бот отправлял сам, укажите в карточке клиента числовой chat_id вместо имени.{% endif %}</p>
+      {% if tg_link %}<p class="mute" style="margin:0 0 8px;font-size:12px">Клиент в Telegram? <a href="{{ tg_link }}" target="_blank" rel="noopener">Откройте бота по ссылке</a> — после этого статусы заказа будут приходить ему в Telegram автоматически.</p>{% endif %}
       {% if mgr %}
       <form method="post" action="{{ url_for('order_notify', oid=o.id) }}" style="margin:0" id="msgform">
         <label>Готовый текст</label>
@@ -2151,6 +2185,14 @@ tick();setInterval(tick,1000);})();
         <label>Что учесть (необязательно)</label><textarea name="note" rows="2" placeholder="Например: две страницы, акцент на фирменном стиле"></textarea>
         <label class="chk" style="margin-top:8px"><input type="checkbox" name="use_results" checked> Брать изображения из «Выполненных работ»</label>
         <label class="chk"><input type="checkbox" name="use_materials"> Брать изображения из «Материалов заказа»</label>
+        <p class="mute" style="margin:8px 0 2px">Форматы (можно несколько — каждый станет отдельным запросом к API):</p>
+        <div style="display:flex;gap:4px 14px;flex-wrap:wrap">
+          <label class="chk"><input type="checkbox" name="formats" value="sample" checked> Как образец</label>
+          <label class="chk"><input type="checkbox" name="formats" value="square"> Квадрат 1:1</label>
+          <label class="chk"><input type="checkbox" name="formats" value="story"> Сторис 9:16</label>
+          <label class="chk"><input type="checkbox" name="formats" value="cover"> Обложка 16:9</label>
+          <label class="chk"><input type="checkbox" name="formats" value="a4"> Лист A4</label>
+        </div>
         <button {{ 'disabled' if agent.active }}>Собрать портфолио</button>
         <p class="mute" style="margin-bottom:0">Готовые страницы (JPG) сохраняются в папку портфолио этого заказа. Изображения отправляются в Anthropic API для анализа.</p></form>
       {% endif %}
@@ -2202,6 +2244,7 @@ tick();setInterval(tick,1000);})();
       {% if pay_url %}<p class="mute" style="margin:6px 0 0">Ссылка на оплату: <input readonly value="{{ pay_url }}" onclick="this.select()" style="font-size:12px"></p>
       <p style="margin:8px 0 0"><img src="{{ url_for('pay_qr', token=pay_token) }}" alt="QR-код для оплаты" width="140" height="140" style="border:1px solid var(--line);border-radius:8px;background:#fff;padding:4px"></p>{% endif %}
       <form method="post" action="{{ url_for('order_pay_new', oid=o.id) }}" style="margin-top:6px" onsubmit="return confirm('Старая ссылка и QR-код перестанут работать. Выпустить новую?')"><span class="mute">Ссылка действует до {{ pay_until }}</span> <button class="ghost" style="margin:0 0 0 6px">Новая ссылка</button></form>
+      {% if yk_on %}<form method="post" action="{{ url_for('order_pay_check', oid=o.id) }}" style="margin-top:6px"><span class="mute">Онлайн-оплата ЮKassa подключена</span> <button class="ghost" style="margin:0 0 0 6px">Проверить оплату</button></form>{% endif %}
       <h2 style="margin-top:18px">Затраты и маржа</h2>
       {% if costs %}<table><tr><th>Затрата</th><th>Сумма</th><th></th></tr>
       {% for c in costs %}<tr><td>{{ c.title }}</td><td>{{ c.amount|money }}</td><td><form method="post" action="{{ url_for('cost_delete', cid=c.id) }}"><button class="ghost">✕</button></form></td></tr>{% endfor %}</table>{% endif %}

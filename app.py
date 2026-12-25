@@ -137,9 +137,9 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.29.13"
+APP_VERSION = "3.30.0"
 APP_STARTED = datetime.now()
-SCHEMA_VERSION = 9                                     # версия схемы БД (см. MIGRATIONS)
+SCHEMA_VERSION = 10                                    # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
     2: "3.10: документы, деньги, безопасность",
@@ -150,6 +150,7 @@ MIGRATIONS = {
     7: "3.17.3: режим только чтения, архив диагностики",
     8: "3.23: шаблоны заказов с задачами и позициями, аудит изменений",
     9: "3.25: чек-лист готовности, теги, версии КП, CRM-карточка, сводка, шаблоны документов",
+    10: "3.30: онлайн-оплата, Telegram клиента, срок ссылок, проверка целостности",
 }
 SOON_ARCHIVE_DAYS = 7                                # за сколько дней показывать «Скоро в архив»
 
@@ -961,6 +962,13 @@ def init_db():
             at TEXT, who TEXT, kind TEXT, discount REAL DEFAULT 0,
             items_json TEXT, base REAL DEFAULT 0, total REAL DEFAULT 0, note TEXT);
         CREATE INDEX IF NOT EXISTS idx_qrev_order ON quote_revisions(order_id);
+        CREATE TABLE IF NOT EXISTS online_payments(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, provider TEXT, payment_id TEXT UNIQUE,
+            amount REAL, status TEXT, created TEXT, paid_at TEXT, url TEXT, kind TEXT);
+        CREATE INDEX IF NOT EXISTS idx_online_pay_order ON online_payments(order_id);
+        CREATE TABLE IF NOT EXISTS client_tg_links(
+            order_id INTEGER NOT NULL, client_id INTEGER, chat_id TEXT NOT NULL, created TEXT,
+            PRIMARY KEY(order_id, chat_id));
         """)
         try:
             c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS orders_fts USING fts5(title, body, tokenize='unicode61')")
@@ -1008,6 +1016,10 @@ def init_db():
                 c.execute(f"ALTER TABLE orders ADD COLUMN {col} {typ}")
         if "portal_token" not in [r[1] for r in c.execute("PRAGMA table_info(clients)")]:
             c.execute("ALTER TABLE clients ADD COLUMN portal_token TEXT")
+        if "portal_token_at" not in [r[1] for r in c.execute("PRAGMA table_info(clients)")]:
+            c.execute("ALTER TABLE clients ADD COLUMN portal_token_at TEXT")
+        c.execute("UPDATE clients SET portal_token_at=? WHERE portal_token IS NOT NULL AND portal_token<>'' "
+                  "AND (portal_token_at IS NULL OR portal_token_at='')", (iso_now(),))
         if "preflight" not in [r[1] for r in c.execute("PRAGMA table_info(files)")]:
             c.execute("ALTER TABLE files ADD COLUMN preflight TEXT")
         if "source" not in [r[1] for r in c.execute("PRAGMA table_info(orders)")]:
@@ -1727,6 +1739,7 @@ SECTIONS = {"index": "Заказы", "dashboard": "Дашборд", "tasks_page"
             "documents_page": "Документы и долги", "workload_page": "Загрузка сотрудников", "search_page": "Поиск",
             "import_page": "Импорт и выгрузка", "pay_page": "Оплата",
             "owner_page": "Владелец", "owner_keyfile": "Владелец", "owner_keygen": "Владелец",
+            "links_page": "Публичные ссылки", "integrity_page": "Целостность файлов",
             "owner_readonly": "Владелец", "owner_verify": "Владелец", "settings_license_page": "Лицензии"}
 
 @app.context_processor
@@ -2283,7 +2296,12 @@ def check_update():
     verify_update_meta(m)
     update_extra_files(m)                     # проверяем имена модулей ещё до скачивания
     v = str(m.get("version", "0") or "0")
-    return {"loc": loc, "m": m, "version": v, "newer": vtuple(v) > vtuple(APP_VERSION), "notes": m.get("notes", "")}
+    ch = str(m.get("channel") or "stable").strip().lower()
+    if ch not in ("stable", "beta"): ch = "stable"
+    newer = vtuple(v) > vtuple(APP_VERSION)
+    blocked = newer and ch == "beta" and update_channel() != "beta"
+    return {"loc": loc, "m": m, "version": v, "newer": newer and not blocked,
+            "notes": m.get("notes", ""), "channel": ch, "blocked_channel": blocked}
 
 UPDATE_CHECK = {"next": 0.0, "info": None, "busy": False}
 UPDATE_EVERY, UPDATE_RETRY = 6 * 3600, 30 * 60   # при успехе — раз в 6 часов, после ошибки — через 30 минут
@@ -2307,6 +2325,28 @@ def remote_update_check():
 def update_notice():
     """Сведения о новой версии для плашки на главной странице или None."""
     with UPDATE_LOCK: return UPDATE_CHECK["info"]
+
+def update_channel():
+    """Канал обновлений: stable (по умолчанию) или beta."""
+    ch = str(cfg("UPDATE_CHANNEL", "stable") or "stable").strip().lower()
+    return "beta" if ch == "beta" else "stable"
+
+LAST_UPDATE_FILE = DATA_ROOT / "last_update.json"
+
+def save_update_notes(meta):
+    """Запоминает, что нового в установленной версии, для меню «Обновление»."""
+    try:
+        LAST_UPDATE_FILE.write_text(json.dumps({"version": str(meta.get("version") or APP_VERSION),
+            "notes": str(meta.get("notes") or ""), "at": iso_now()}, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+def last_update_info():
+    try:
+        d = json.loads(LAST_UPDATE_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
 
 def auto_update_loop():
     """Раз в 30 минут. Ночью (2–5 часов) сама ставит обновление, если включено автообновление."""
@@ -2420,6 +2460,7 @@ def install_update(p, meta=None):
     if not snap:
         raise RuntimeError("не удалось создать снимок базы перед обновлением")
     log.info("Снимок перед обновлением: %s", snap.name)
+    save_update_notes(meta or {})
     bk = DATA_ROOT / "backup"; bk.mkdir(exist_ok=True)       # копия текущей версии на случай отката
     old_exe = bk / f"{SELF.stem}_v{APP_VERSION}_{datetime.now():%Y%m%d_%H%M%S}{SELF.suffix}"
     shutil.copy2(SELF, old_exe)
@@ -2558,6 +2599,58 @@ def run_build(src):
         BUILD.update(state="error", error=str(e)); blog("ОШИБКА: " + str(e))
     finally: shutil.rmtree(work, ignore_errors=True)
 
+def preflight_update(p, meta=None):
+    """Проверка обновления на копии базы: рабочие данные не трогаются. -> (ok, сообщение)."""
+    import tempfile
+    try:
+        check_update_file(p, meta)
+        with tempfile.TemporaryDirectory(prefix="op_preflight_") as td:
+            tdp = Path(td)
+            dbcopy = tdp / "orders.db"
+            if DB_PATH.exists():
+                orders_backup._db_snapshot(DB_PATH, dbcopy)
+            con = sqlite3.connect(dbcopy) if dbcopy.exists() else None
+            n = 0
+            if con is not None:
+                try:
+                    if con.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                        return False, "копия базы не прошла проверку целостности"
+                    n = con.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+                except sqlite3.Error:
+                    n = 0
+                finally:
+                    con.close()
+            if p.suffix.lower() == ".py":
+                verify_source(p)
+                script = tdp / "app_new.py"
+                shutil.copy2(p, script)
+                code = ("import importlib.util; spec=importlib.util.spec_from_file_location('app_new', r'%s'); "
+                        "m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.init_db(); "
+                        "print('ok', m.APP_VERSION)" % str(script))
+                env = {k: v for k, v in os.environ.items() if k not in ("_MEIPASS2",)}
+                env.update({"STORAGE_ROOT": str(tdp), "LICENSE_DISABLED": "1", "PYTHONIOENCODING": "utf-8"})
+                r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180,
+                                   encoding="utf-8", errors="replace", env=env)
+                if r.returncode != 0 or "ok " not in (r.stdout or ""):
+                    err = ((r.stderr or r.stdout or "") or "").strip().splitlines()
+                    return False, "Новая версия не прошла проверку на копии базы: " + (err[-1] if err else "неизвестная ошибка")
+                return True, (f"Проверка на копии базы пройдена: заказов в копии — {n}, "
+                              f"новая версия запускается, рабочие данные не затронуты")
+            verify_update(p)
+            return True, f"Подпись проверена, копия базы целая (заказов — {n}). Рабочие данные не затронуты"
+    except Exception as e:
+        return False, f"Проверка не пройдена: {e}"
+
+@app.route("/update/preflight", methods=["POST"])
+@manager_only
+def update_preflight():
+    f = find_update_file()
+    if not f: flash("Файл обновления в папке программы не найден"); return redirect(url_for("update_page"))
+    ok, msg = preflight_update(f["path"])
+    audit("update_preflight", "system", 0, note=msg[:300])
+    flash(msg)
+    return redirect(url_for("update_page"))
+
 @app.route("/update/local", methods=["POST"])
 @manager_only
 def update_local():
@@ -2647,8 +2740,22 @@ def portable_zip():
 
 def update_view(**kw):
     return render("update", mode="exe" if FROZEN else "script", src=update_source(),
-                  found=safe_find(), base_dir=BASE,
+                  found=safe_find(), base_dir=BASE, channel=update_channel(),
+                  last_info=last_update_info(),
                   auto=cfg("AUTO_UPDATE", "0") == "1", installed=INSTALLED, **kw)
+
+@app.route("/update/channel", methods=["POST"])
+@manager_only
+def update_channel_set():
+    ch = request.form.get("channel", "stable")
+    ch = "beta" if ch == "beta" else "stable"
+    st = load_settings(); st["UPDATE_CHANNEL"] = ch; save_settings(st)
+    if ch == "stable":
+        with UPDATE_LOCK:
+            info = UPDATE_CHECK.get("info")
+            if info and info.get("channel") == "beta": UPDATE_CHECK["info"] = None
+    flash("Канал обновлений: " + ("бета (новые версии раньше остальных)" if ch == "beta" else "стабильный"))
+    return redirect(url_for("update_page"))
 
 @app.route("/update/auto", methods=["POST"])
 @manager_only
@@ -2731,12 +2838,205 @@ def maybe_vacuum():
         log.warning("Сжатие базы не выполнено: %s", e)
         return False
 
+def integrity_check(fix=False):
+    """Проверка целостности хранилища: база, папки заказов, файлы, последний снимок.
+    fix=True безопасно исправляет: создаёт папки, убирает записи о пропавших файлах,
+    регистрирует файлы без записи, делает новый снимок при проблеме. -> отчёт-словарь."""
+    issues, fixed = [], []
+    res = {"ok": True, "issues": issues, "fixed": fixed, "checked": 0, "at": iso_now()}
+    try:
+        qc = db().execute("PRAGMA quick_check(1)").fetchone()[0]
+    except sqlite3.Error as e:
+        qc = f"ошибка: {e}"
+    if qc != "ok":
+        issues.append(f"База данных повреждена: {qc}")
+    rows_orders = db().execute("SELECT * FROM orders").fetchall()
+    for o in rows_orders:
+        res["checked"] += 1
+        base = order_base(o)
+        if not base.exists():
+            msg = f"Заказ №{o['id']} «{o['title']}»: нет папки заказа"
+            if fix and not o["archived"]:
+                try:
+                    base.mkdir(parents=True, exist_ok=True); fixed.append(msg + " — папка создана")
+                except OSError as e:
+                    issues.append(msg + f" (не удалось создать: {e})")
+            else:
+                issues.append(msg)
+            continue
+        known = set()
+        for r in db().execute("SELECT id, kind, name FROM files WHERE order_id=?", (o["id"],)).fetchall():
+            if r["kind"] not in KINDS: continue
+            known.add((r["kind"], r["name"]))
+            if not (base / KINDS[r["kind"]] / r["name"]).is_file():
+                msg = f"Заказ №{o['id']}: в базе есть файл «{r['name']}», а на диске его нет"
+                if fix:
+                    db().execute("DELETE FROM file_versions WHERE file_id=?", (r["id"],))
+                    db().execute("DELETE FROM files WHERE id=?", (r["id"],))
+                    fixed.append(msg + " — запись удалена из базы")
+                else:
+                    issues.append(msg)
+        for kind, sub in KINDS.items():
+            d = base / sub
+            if not d.is_dir(): continue
+            try: entries = [p for p in d.iterdir() if p.is_file() and not p.name.startswith(".")]
+            except OSError: continue
+            for p in entries:
+                if (kind, p.name) in known: continue
+                msg = f"Заказ №{o['id']}: файл «{p.name}» в папке «{sub}» не записан в базе"
+                if fix:
+                    try:
+                        db().execute("INSERT INTO files(order_id,kind,name,size,uploaded) VALUES(?,?,?,?,?)",
+                                     (o["id"], kind, p.name, p.stat().st_size, now()))
+                        fixed.append(msg + " — запись добавлена")
+                    except (sqlite3.Error, OSError) as e:
+                        issues.append(msg + f" (не удалось: {e})")
+                else:
+                    issues.append(msg)
+    if fix:
+        try: db().commit()
+        except sqlite3.Error: pass
+    try: zips = sorted(BACKUP_DIR.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError: zips = []
+    if not zips:
+        msg = "Нет ни одного резервного снимка"
+        if fix:
+            snap = make_backup("nightly")
+            if snap: fixed.append(msg + f" — создан снимок {snap.name}")
+            else: issues.append(msg + " (создать не удалось)")
+        else:
+            issues.append(msg)
+    else:
+        ok_b, why = orders_backup.verify_backup(zips[0])
+        if not ok_b:
+            msg = f"Последний снимок {zips[0].name} не прошёл проверку: {why}"
+            if fix:
+                snap = make_backup("repair")
+                if snap: fixed.append(msg + f" — создан новый снимок {snap.name}")
+                else: issues.append(msg + " (новый снимок создать не удалось)")
+            else:
+                issues.append(msg)
+    res["ok"] = not issues
+    try: kv_set("integrity_report", json.dumps(res, ensure_ascii=False))
+    except Exception: pass
+    return res
+
+def integrity_notify(res):
+    """Уведомить руководителей о проблемах или исправлениях после ночной проверки."""
+    if res["ok"] and not res["fixed"]: return
+    title = ("Проверка хранилища: найдены проблемы" if not res["ok"] else
+             "Проверка хранилища: проблемы исправлены")
+    body = "; ".join((res["issues"] + res["fixed"])[:5])[:500]
+    try:
+        for u in db().execute("SELECT id FROM users WHERE role IN ('manager','owner')").fetchall():
+            db().execute("DELETE FROM notifications WHERE user_id=? AND kind='integrity'", (u["id"],))
+            db().execute("INSERT INTO notifications(user_id,kind,entity,entity_id,title,body,link,created,read) VALUES(?,?,?,?,?,?,?,?,0)",
+                         (u["id"], "integrity", "system", 0, title, body, "/integrity", iso_now()))
+        db().commit()
+    except sqlite3.Error as e:
+        log.warning("Не удалось записать уведомление о целостности: %s", e)
+
+@app.route("/integrity", methods=["GET", "POST"])
+@manager_only
+def integrity_page():
+    if request.method == "POST":
+        fix = request.form.get("action") == "fix"
+        res = integrity_check(fix=fix)
+        audit("integrity", "system", 0, note=("исправление" if fix else "проверка")
+              + f": проблем {len(res['issues'])}, исправлено {len(res['fixed'])}")
+        if res["ok"] and not res["fixed"]: flash("Проверка пройдена: всё в порядке")
+        elif res["ok"]: flash(f"Исправлено: {len(res['fixed'])}")
+        else: flash(f"Найдено проблем: {len(res['issues'])}")
+        return redirect(url_for("integrity_page"))
+    rep = None
+    raw = kv_get("integrity_report", "")
+    if raw:
+        try: rep = json.loads(raw)
+        except ValueError: rep = None
+    e = _html.escape
+    b = ("<p class='mute'>Проверяет базу данных, папки заказов, записи о файлах и последний резервный снимок. "
+         "Ночью проверка запускается сама и исправляет то, что можно исправить безопасно.</p>"
+         "<form method='post' style='display:flex;gap:8px;flex-wrap:wrap'>"
+         "<button name='action' value='check' class='ghost' style='color:var(--ink);margin:0'>Проверить</button>"
+         "<button name='action' value='fix'>Проверить и исправить</button></form>")
+    if rep:
+        b += (f"<p class='mute' style='margin-top:12px'>Последняя проверка: {e(str(rep.get('at', '')))} · "
+              f"проверено заказов: {rep.get('checked', 0)}</p>")
+        if rep.get("issues"):
+            b += "<h2>Проблемы</h2><ul>" + "".join(f"<li>{e(x)}</li>" for x in rep["issues"]) + "</ul>"
+        else:
+            b += "<div class='alert soon' style='margin-top:12px'>Проблем не найдено.</div>"
+        if rep.get("fixed"):
+            b += "<h2>Исправлено</h2><ul>" + "".join(f"<li>{e(x)}</li>" for x in rep["fixed"]) + "</ul>"
+    else:
+        b += "<p class='empty' style='margin-top:12px'>Проверка ещё не запускалась.</p>"
+    return render("integrity", integrity_html=b)
+
+def _repeat_snooze():
+    try:
+        data = json.loads(kv_get("repeat_snooze", "{}"))
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+def repeat_reminders():
+    """Клиенты, у которых давно был выполнен заказ и нет нового: повод напомнить о повторном заказе."""
+    try: days = max(7, int(cfg("REPEAT_ORDER_DAYS", "60") or 60))
+    except (TypeError, ValueError): days = 60
+    today = date.today()
+    snooze = _repeat_snooze()
+    rows = db().execute(
+        "SELECT o.id, o.client_id, o.title, o.completed_at, o.created_iso, "
+        "COALESCE(c.name, NULLIF(o.client,''), 'Без клиента') cname, c.phone, c.email "
+        "FROM orders o LEFT JOIN clients c ON c.id=o.client_id "
+        "WHERE o.archived=0 AND o.status='Выполнен' AND o.client_id IS NOT NULL "
+        "ORDER BY COALESCE(o.completed_at, o.created_iso) DESC").fetchall()
+    out, seen = [], set()
+    for r in rows:
+        cid = r["client_id"]
+        if cid in seen: continue
+        seen.add(cid)                      # самый свежий выполненный заказ клиента
+        if db().execute("SELECT 1 FROM orders WHERE client_id=? AND archived=0 AND status<>'Выполнен' LIMIT 1", (cid,)).fetchone():
+            continue                       # есть заказ в работе — напоминать не нужно
+        base = (r["completed_at"] or r["created_iso"] or "")[:10]
+        try: d = date.fromisoformat(base)
+        except ValueError: continue
+        ago = (today - d).days
+        if ago < days or ago > 730: continue
+        until = snooze.get(str(r["id"]))
+        if until and until >= today.isoformat(): continue
+        out.append({"order_id": r["id"], "client_id": cid, "client": r["cname"], "title": r["title"],
+                    "done": d.isoformat(), "days": ago, "phone": r["phone"] or "", "email": r["email"] or ""})
+    out.sort(key=lambda x: x["days"], reverse=True)
+    return out[:20]
+
+@app.route("/repeat/<int:oid>/snooze", methods=["POST"])
+@manager_only
+def repeat_snooze(oid):
+    get_order(oid)
+    try: days = max(7, int(cfg("REPEAT_SNOOZE_DAYS", "60") or 60))
+    except (TypeError, ValueError): days = 60
+    sn = _repeat_snooze()
+    sn[str(oid)] = (date.today() + timedelta(days=days)).isoformat()
+    kv_set("repeat_snooze", json.dumps(sn, ensure_ascii=False))
+    flash(f"Напоминание скрыто. Вернётся через {days} дн.")
+    return redirect(url_for("today_page"))
+
 def maintenance_loop():
-    """Раз в сутки чистит старые журналы и при необходимости сжимает базу."""
+    """Раз в сутки чистит старые журналы, сжимает базу и проверяет целостность хранилища."""
     while True:
         time.sleep(24 * 3600)
-        cleanup_old_logs()
-        maybe_vacuum()
+        try:
+            with app.app_context():
+                cleanup_old_logs()
+                maybe_vacuum()
+                res = integrity_check(fix=True)
+                integrity_notify(res)
+                if res["issues"] or res["fixed"]:
+                    log.info("Ночная проверка хранилища: проблем %d, исправлено %d",
+                             len(res["issues"]), len(res["fixed"]))
+        except Exception as e:
+            log.warning("Ночная проверка хранилища не выполнена: %s", e)
 
 def audit(action, entity, entity_id=None, old=None, new=None, note=None):
     try:
@@ -2942,15 +3242,42 @@ def order_keep(oid):
 AGENT_DIR = "Агент"
 AGENT_MODELS = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2")
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+# Готовые форматы для пакетной сборки портфолио: ключ -> (подпись, ширина, высота)
+AGENT_FORMATS = {"sample": ("Как образец", 0, 0), "square": ("Квадрат 1:1", 1080, 1080),
+                 "story": ("Сторис 9:16", 1080, 1920), "cover": ("Обложка 16:9", 1280, 720),
+                 "a4": ("Лист A4", 2480, 3508)}
 
 def agent_key(): return os.environ.get("ANTHROPIC_API_KEY") or load_settings().get("ANTHROPIC_API_KEY", "")
 def mask_key(k): return "•" * 8 + k[-4:] if len(k) > 8 else "•" * len(k)
 
 def agent_cfg():
     return {"model": kv_get("agent_model", AGENT_MODELS[0]), "brand": kv_get("agent_brand", ""), "brief": kv_get("agent_brief", ""),
+            "brand_colors": kv_get("agent_colors", ""), "brand_font": kv_get("agent_font", ""),
+            "brand_rules": kv_get("agent_rules", ""),
             "max_pages": int(kv_get("agent_max_pages", "3")), "max_images": int(kv_get("agent_max_images", "10")),
             "long_side": int(kv_get("agent_long_side", "2000")),
             "limit_month": int(kv_get("agent_limit_month", "0") or 0)}
+
+def normalize_colors(raw):
+    """Список фирменных цветов: #rrggbb через запятую или пробел. Некорректные значения отбрасываются."""
+    out = []
+    for c in re.split(r"[\s,;]+", str(raw or "")):
+        c = c.strip()
+        if re.fullmatch(r"#?[0-9a-fA-F]{6}", c):
+            c = "#" + c.lstrip("#").lower()
+            if c not in out: out.append(c)
+    return ",".join(out[:8])
+
+def agent_brand_prompt(cf):
+    """Правила фирменного стиля студии для задания агенту."""
+    lines = []
+    if cf["brand_colors"]:
+        lines.append("ФИРМЕННЫЕ ЦВЕТА СТУДИИ (используй именно их для фона, акцентов и текста): " + cf["brand_colors"])
+    if cf["brand_font"]:
+        lines.append("ФИРМЕННЫЙ ШРИФТ: " + ("антиква (serif)" if cf["brand_font"] == "serif" else "гротеск (sans)"))
+    if cf["brand_rules"]:
+        lines.append("ФИРМЕННЫЕ ПРАВИЛА (обязательны, важнее стиля образца):\n" + cf["brand_rules"])
+    return "\n".join(lines)
 
 def claude_call(system, content, tool=None, max_tokens=4096, timeout=240):
     """Запрос к Claude API (Messages). С tool возвращает структурированный ввод инструмента. -> (результат, (токены_вх, токены_исх))"""
@@ -3200,45 +3527,63 @@ def agent_worker(run_id):
         step("Читаю материалы заказа...")
         items, texts = gather_sources(o, opts, cf["max_images"])
         if not items: raise RuntimeError("нет изображений: загрузите фото в блок «Исходники для портфолио» (или отметьте «Готовые работы»)")
-        W, H = canvas_size(sample, cf["long_side"])
-        head = [f"Заказ №{o['id']}: {o['title']}", f"Клиент: {o['client'] or 'не указан'}", f"Статус: {o['status']}",
-                f"Описание и требования заказа:\n{o['description'] or '(не заполнено)'}",
-                f"Размер страницы: {W}x{H}px (пропорции {W / H:.3f}). Чтобы элемент был квадратным, h = w * {W / H:.3f}. "
-                f"Размер шрифта size — доля высоты страницы (0.02 мелкий текст, 0.05 заголовок). Максимум страниц: {cf['max_pages']}."]
-        if cf["brand"]: head.append(f"Подпись/студия, которую нужно указать в портфолио: {cf['brand']}")
-        if cf["brief"]: head.append(f"Общие указания студии:\n{cf['brief']}")
-        if r["note"]: head.append(f"Пожелания к этому портфолио:\n{r['note']}")
-        content = [{"type": "text", "text": "\n\n".join(head)}]
-        if sample is not None:
-            content.append({"type": "text", "text": f"ОБРАЗЕЦ СТИЛЯ «{sample['name']}». Стилевой профиль (JSON):\n{sample['style'] or '(не изучен)'}"
-                                                    + (f"\nЗаметки владельца образца: {sample['notes']}" if sample["notes"] else "")})
-            content.append(img_block(load_img(sample_path(sample)), 1568))
-        if r["parent_id"]:
-            par = db().execute("SELECT * FROM agent_runs WHERE id=?", (r["parent_id"],)).fetchone()
-            content.append({"type": "text", "text": "ДОРАБОТКА. Предыдущий макет (JSON):\n" + (par["spec"] or "") + "\nВнеси правки по пожеланиям выше и верни полный обновлённый макет."})
-            for n, fid in enumerate(json.loads(par["outputs"] or "[]")[:3], 1):
-                f = db().execute("SELECT name FROM files WHERE id=?", (fid,)).fetchone()
-                if f and (kind_dir(o, "portfolio") / f["name"]).exists():
-                    content += [{"type": "text", "text": f"Предыдущий результат, страница {n}:"}, img_block(load_img(kind_dir(o, "portfolio") / f["name"]), 1100)]
+        fmts = [f for f in (opts.get("formats") or ["sample"]) if f in AGENT_FORMATS] or ["sample"]
+        base_content = None
+        out_dir, logs, ids, sets = kind_dir(o, "portfolio"), [], [], []
+        total_in, total_out, comments = 0, 0, []
         imgs = {}
         for n, (label, p) in enumerate(items, 1):
             im = load_img(p); imgs[f"img{n}"] = im
-            content += [{"type": "text", "text": f"img{n} — {label}, файл «{p.name}», {im.width}x{im.height}px (пропорции {im.width / im.height:.2f})"}, img_block(im)]
-        for name, t in texts: content.append({"type": "text", "text": f"Текстовый материал «{name}»:\n{t}"})
-        step("Агент изучает материалы и проектирует макет...")
-        spec, use = claude_call(BUILD_SYSTEM, content, BUILD_TOOL, 8000)
-        if not spec.get("pages"): raise RuntimeError("агент не вернул ни одной страницы")
-        step("Рисую страницы...")
-        out_dir, logs, ids = kind_dir(o, "portfolio"), [], []
-        for i, page in enumerate(spec["pages"][:cf["max_pages"]], 1):
-            path = unique_path(out_dir, f"Портфолио_{clean(o['title'], 30)}_{i}.jpg")
-            render_page(page, imgs, W, H, logs.append).save(path, "JPEG", quality=93, optimize=True)
-            cur = db().execute("INSERT INTO files(order_id,kind,name,size,uploaded) VALUES(?,?,?,?,?)",
-                               (o["id"], "portfolio", path.name, path.stat().st_size, now())); ids.append(cur.lastrowid)
-        db().commit(); touch(o["id"])
-        comment = (spec.get("comment") or "") + (f" ({'; '.join(logs)})" if logs else "")
+        brand_block = agent_brand_prompt(cf)
+        for fmt in fmts:
+            flabel, fw, fh = AGENT_FORMATS[fmt]
+            if fmt == "sample" or not fw or not fh:
+                W, H = canvas_size(sample, cf["long_side"]); flabel = "формат образца" if sample is not None else "стандартный"
+            else:
+                k = cf["long_side"] / max(fw, fh); W, H = max(200, int(fw * k)), max(200, int(fh * k))
+            head = [f"Заказ №{o['id']}: {o['title']}", f"Клиент: {o['client'] or 'не указан'}", f"Статус: {o['status']}",
+                    f"Описание и требования заказа:\n{o['description'] or '(не заполнено)'}",
+                    f"Формат: {flabel}. Размер страницы: {W}x{H}px (пропорции {W / H:.3f}). Чтобы элемент был квадратным, h = w * {W / H:.3f}. "
+                    f"Размер шрифта size — доля высоты страницы (0.02 мелкий текст, 0.05 заголовок). Максимум страниц: {cf['max_pages']}."]
+            if cf["brand"]: head.append(f"Подпись/студия, которую нужно указать в портфолио: {cf['brand']}")
+            if cf["brief"]: head.append(f"Общие указания студии:\n{cf['brief']}")
+            if brand_block: head.append(brand_block)
+            if r["note"]: head.append(f"Пожелания к этому портфолио:\n{r['note']}")
+            content = [{"type": "text", "text": "\n\n".join(head)}]
+            if sample is not None:
+                content.append({"type": "text", "text": f"ОБРАЗЕЦ СТИЛЯ «{sample['name']}». Стилевой профиль (JSON):\n{sample['style'] or '(не изучен)'}"
+                                                        + (f"\nЗаметки владельца образца: {sample['notes']}" if sample["notes"] else "")})
+                content.append(img_block(load_img(sample_path(sample)), 1568))
+            if r["parent_id"]:
+                par = db().execute("SELECT * FROM agent_runs WHERE id=?", (r["parent_id"],)).fetchone()
+                content.append({"type": "text", "text": "ДОРАБОТКА. Предыдущий макет (JSON):\n" + (par["spec"] or "") + "\nВнеси правки по пожеланиям выше и верни полный обновлённый макет."})
+                for n, fid in enumerate(json.loads(par["outputs"] or "[]")[:3], 1):
+                    f = db().execute("SELECT name FROM files WHERE id=?", (fid,)).fetchone()
+                    if f and (kind_dir(o, "portfolio") / f["name"]).exists():
+                        content += [{"type": "text", "text": f"Предыдущий результат, страница {n}:"}, img_block(load_img(kind_dir(o, "portfolio") / f["name"]), 1100)]
+            for n, (label, p) in enumerate(items, 1):
+                im = imgs[f"img{n}"]
+                content += [{"type": "text", "text": f"img{n} — {label}, файл «{p.name}», {im.width}x{im.height}px (пропорции {im.width / im.height:.2f})"}, img_block(im)]
+            for name, t in texts: content.append({"type": "text", "text": f"Текстовый материал «{name}»:\n{t}"})
+            step(f"Агент проектирует макет: {flabel}..." if len(fmts) > 1 else "Агент изучает материалы и проектирует макет...")
+            spec, use = claude_call(BUILD_SYSTEM, content, BUILD_TOOL, 8000)
+            total_in += use[0]; total_out += use[1]
+            if not spec.get("pages"): raise RuntimeError("агент не вернул ни одной страницы")
+            step("Рисую страницы...")
+            prefix = "Портфолио" if fmt == "sample" else f"Портфолио_{fmt}"
+            for i, page in enumerate(spec["pages"][:cf["max_pages"]], 1):
+                path = unique_path(out_dir, f"{prefix}_{clean(o['title'], 30)}_{i}.jpg")
+                render_page(page, imgs, W, H, logs.append).save(path, "JPEG", quality=93, optimize=True)
+                cur = db().execute("INSERT INTO files(order_id,kind,name,size,uploaded) VALUES(?,?,?,?,?)",
+                                   (o["id"], "portfolio", path.name, path.stat().st_size, now())); ids.append(cur.lastrowid)
+            db().commit()
+            comments.append(((flabel + ": ") if len(fmts) > 1 else "") + (spec.get("comment") or ""))
+            sets.append({"format": fmt, "label": flabel, "size": [W, H], "spec": spec})
+        touch(o["id"])
+        comment = " ".join(x for x in comments if x) + (f" ({'; '.join(logs)})" if logs else "")
         db().execute("UPDATE agent_runs SET status='done', step='Готово', spec=?, outputs=?, comment=?, tokens_in=?, tokens_out=? WHERE id=?",
-                     (json.dumps(spec, ensure_ascii=False), json.dumps(ids), comment, use[0], use[1], run_id))
+                     (json.dumps({"sets": sets} if len(sets) > 1 else (sets[0]["spec"] if sets else {}), ensure_ascii=False),
+                      json.dumps(ids), comment, total_in, total_out, run_id))
     except Exception as e:
         db().execute("UPDATE agent_runs SET status='error', error=?, step='Ошибка' WHERE id=?", (str(e)[:600], run_id))
     db().commit()
@@ -3285,7 +3630,9 @@ def agent_run(oid):
     if not ok: return back
     f = request.form
     sid = int(f["sample_id"]) if f.get("sample_id", "").isdigit() else None
-    try: start_run(o, sid, f.get("note", "").strip(), {"use_results": bool(f.get("use_results")), "use_materials": bool(f.get("use_materials"))})
+    formats = [x for x in f.getlist("formats") if x in AGENT_FORMATS] or ["sample"]
+    try: start_run(o, sid, f.get("note", "").strip(), {"use_results": bool(f.get("use_results")),
+                   "use_materials": bool(f.get("use_materials")), "formats": formats})
     except ValueError as e: flash(str(e))
     return back
 
@@ -3333,7 +3680,7 @@ def agent_page():
     except ImportError: has_pil = False
     runs = db().execute("SELECT COUNT(*), COALESCE(SUM(tokens_in),0), COALESCE(SUM(tokens_out),0) FROM agent_runs WHERE status='done'").fetchone()
     mruns, mtokens = agent_month_usage()
-    return render("agent", ag=agent_cfg(), key_mask=mask_key(key) if key else "", key_env=bool(os.environ.get("ANTHROPIC_API_KEY")),
+    return render("agent", ag=agent_cfg(), formats=AGENT_FORMATS, key_mask=mask_key(key) if key else "", key_env=bool(os.environ.get("ANTHROPIC_API_KEY")),
                   samples=samples, models=AGENT_MODELS, studying=any(x["status"] == "studying" for x in samples), has_pil=has_pil,
                   usage={"runs": runs[0], "tin": runs[1], "tout": runs[2], "limit": agent_cfg()["limit_month"],
                          "month_runs": mruns, "month_tokens": mtokens})
@@ -3355,6 +3702,9 @@ def agent_settings_save():
     try: save_settings(st)
     except OSError as e: flash(f"Не удалось сохранить ключ: {e}"); return back
     kv_set("agent_model", model); kv_set("agent_brand", f.get("brand", "").strip()); kv_set("agent_brief", f.get("brief", "").strip())
+    kv_set("agent_colors", normalize_colors(f.get("brand_colors", "")))
+    kv_set("agent_font", f.get("brand_font", "").strip() if f.get("brand_font") in ("sans", "serif") else "")
+    kv_set("agent_rules", f.get("brand_rules", "").strip()[:2000])
     kv_set("agent_max_pages", mp); kv_set("agent_max_images", mi); kv_set("agent_long_side", ls)
     kv_set("agent_limit_month", limit)
     flash("Настройки агента сохранены"); return back
@@ -4945,7 +5295,7 @@ def settings_phone_tunnel():
 @manager_only
 def settings_notify():
     st = load_settings()
-    for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_FROM", "SMTP_TO", "BACKUP_CLOUD_DIR", "HOURLY_RATE",
+    for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_BOT_USERNAME", "YOOKASSA_SHOP_ID", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_FROM", "SMTP_TO", "BACKUP_CLOUD_DIR", "HOURLY_RATE",
               "COMPANY_NAME", "COMPANY_INN", "COMPANY_ADDRESS", "COMPANY_PHONE", "COMPANY_EMAIL", "COMPANY_BANK", "COMPANY_SIGN", "QUOTE_TERMS", "SESSION_HOURS",
               "PAY_LINK_TEMPLATE", "AUTO_NOTIFY_STATUSES", "IMAP_HOST", "IMAP_PORT", "IMAP_USER",
               "IMAP_FOLDER", "IMAP_INTERVAL", "REPLY_REMIND_DAYS", "DIGEST_TIME", "REMIND_TIME"):
@@ -4966,6 +5316,9 @@ def settings_notify():
     ipw = (request.form.get("IMAP_PASS") or "").strip()
     if ipw: st["IMAP_PASS"] = ipw
     if request.form.get("clear_imap_pass"): st.pop("IMAP_PASS", None)
+    yk = (request.form.get("YOOKASSA_SECRET_KEY") or "").strip()
+    if yk: st["YOOKASSA_SECRET_KEY"] = yk
+    if request.form.get("clear_yookassa_key"): st.pop("YOOKASSA_SECRET_KEY", None)
     try:
         save_settings(st); flash("Настройки уведомлений сохранены")
         tok = (st.get("TELEGRAM_BOT_TOKEN") or "").strip()
@@ -5657,7 +6010,8 @@ def order(oid):
                   audit_rows=db().execute("SELECT * FROM audit WHERE entity='order' AND entity_id=? ORDER BY id DESC LIMIT 60", (oid,)).fetchall(),
                   outbox=outbox, feed=feed, msgs=msgs,
                   notify_texts=message_templates(o), notify_url=session.pop("notify_url", ""),
-                  pay_url=pay_link_url(o, order_debt(o)), pay_token=pt,
+                  tg_link=tg_link_url(o) if not o["archived"] else "",
+                  pay_url=pay_link_url(o, order_debt(o)), pay_token=pt, yk_on=yookassa_configured(),
                   pay_until=pay_until)
 
 @app.route("/order/<int:oid>/edit", methods=["POST"])
@@ -6286,10 +6640,10 @@ def client_order_or_404(token):
     if not o or share_state(o) != "ok" or not share_authorized(token, o): abort(404)
     return o
 
-def log_share(o, action):
+def log_share(o, action, token=None):
     try:
         db().execute("INSERT INTO share_access(order_id,token,at,ip,action) VALUES(?,?,?,?,?)",
-                     (o["id"], o["share_token"], iso_now(), request.remote_addr, action)); db().commit()
+                     (o["id"], token or o["share_token"], iso_now(), request.remote_addr, action)); db().commit()
     except Exception:
         pass
 
@@ -6331,6 +6685,140 @@ def share_log(oid):
         f"<tr><td>{_html.escape(r['at'] or '')}</td><td>{_html.escape(r['ip'] or '')}</td><td>{_html.escape(r['action'] or '')}</td></tr>" for r in rows) + "</table>"
     if not rows: body = "<p class='mute'>Открытий пока не было.</p>"
     return simple_page(f"Журнал доступа к заказу №{oid}", body)
+
+@app.route("/order/<int:oid>/share/action", methods=["POST"])
+@manager_only
+def share_action(oid):
+    """Управление ссылкой заказа из раздела «Публичные ссылки»."""
+    o = get_order(oid)
+    act = (request.form.get("action") or "").strip()
+    if act == "revoke":
+        db().execute("UPDATE orders SET share_revoked=1 WHERE id=?", (oid,)); msg = "Ссылка заказа отключена"
+    elif act == "enable":
+        db().execute("UPDATE orders SET share_revoked=0 WHERE id=?", (oid,)); msg = "Ссылка заказа снова работает"
+    elif act == "extend":
+        exp = (date.today() + timedelta(days=30)).isoformat()
+        db().execute("UPDATE orders SET share_expires=?, share_revoked=0 WHERE id=?", (exp, oid)); msg = f"Ссылка заказа продлена до {fmt_date(exp)}"
+    elif act == "rotate":
+        tok = secrets.token_urlsafe(16)
+        db().execute("UPDATE orders SET share_token=?, share_expires=NULL, share_revoked=0, share_pin_hash=NULL WHERE id=?", (tok, oid))
+        msg = "Выпущена новая ссылка заказа. Старая и код доступа больше не действуют"
+    else:
+        flash("Неизвестное действие"); return redirect(url_for("links_page"))
+    db().commit(); audit("share_" + act, "order", oid, note=msg)
+    flash(msg)
+    return redirect(url_for("links_page"))
+
+@app.route("/links/portal/<int:cid>", methods=["POST"])
+@manager_only
+def portal_link_action(cid):
+    c = get_client(cid)
+    act = (request.form.get("action") or "").strip()
+    if act == "rotate":
+        ensure_portal_token(cid, refresh=True); msg = "Новая ссылка кабинета выпущена. Старая больше не действует"
+        audit("portal_new", "client", cid, note="из раздела ссылок")
+    elif act == "revoke":
+        db().execute("UPDATE clients SET portal_token=NULL, portal_token_at=NULL WHERE id=?", (cid,)); db().commit()
+        msg = "Ссылка кабинета отключена"; audit("portal_revoke", "client", cid)
+    else:
+        flash("Неизвестное действие"); return redirect(url_for("links_page"))
+    flash(msg)
+    return redirect(url_for("links_page"))
+
+@app.route("/links")
+@manager_only
+def links_page():
+    """Все публичные ссылки: заказы, оплата, личный кабинет, журнал открытий."""
+    e = _html.escape
+    today = date.today()
+    opens = {}
+    for r in db().execute("SELECT order_id, action, COUNT(*) n FROM share_access WHERE order_id IS NOT NULL GROUP BY order_id, action"):
+        opens[(r["order_id"], r["action"])] = r["n"]
+    orders = db().execute("SELECT * FROM orders WHERE (share_token IS NOT NULL AND share_token<>'') "
+                          "OR (pay_token IS NOT NULL AND pay_token<>'') ORDER BY id DESC").fetchall()
+    sh_rows, pay_rows = [], []
+    for o in orders:
+        if (o["share_token"] or "").strip():
+            state = share_state(o)
+            until = o["share_expires"] or "без срока"
+            if o["share_expires"]:
+                try: until = fmt_date(o["share_expires"])
+                except Exception: pass
+            sh_rows.append((o, state, until, bool(o["share_pin_hash"]),
+                            opens.get((o["id"], "open"), 0), opens.get((o["id"], "download"), 0)))
+        if (o["pay_token"] or "").strip():
+            pstate = "expired" if pay_token_expired(o) else "ok"
+            pay_rows.append((o, pstate, pay_token_until(o), opens.get((o["id"], "pay_open"), 0),
+                             opens.get((o["id"], "pay_report"), 0)))
+    portals = []
+    for c in db().execute("SELECT * FROM clients WHERE portal_token IS NOT NULL AND portal_token<>'' ORDER BY name").fetchall():
+        until = portal_until(c)
+        portals.append((c, portal_state(c), fmt_date(until.isoformat()) if until else "—",
+                        db().execute("SELECT COUNT(*) FROM share_access WHERE token=? AND action='portal_open'", (c["portal_token"],)).fetchone()[0]))
+    STATE_LABEL = {"ok": "работает", "expired": "срок истёк", "revoked": "отключена"}
+    b = ("<p class='mute'>Все ссылки, которые открываются без входа в панель: для клиента, для оплаты и личный кабинет. "
+         "Здесь их можно отключить, продлить или выпустить новые, а также посмотреть, кто и когда их открывал.</p>"
+         "<div class='box'><h2>Ссылки для клиента (заказ)</h2>")
+    if sh_rows:
+        b += ("<div class='wrap'><table><tr><th>Заказ</th><th>Состояние</th><th>Действует до</th><th>Код</th>"
+              "<th>Открытий</th><th>Скачиваний</th><th>Действия</th></tr>")
+        for o, state, until, has_pin, n_open, n_dl in sh_rows:
+            b += (f"<tr><td><a href='{url_for('order', oid=o['id'])}'>№{o['id']} {e(o['title'])}</a></td>"
+                  f"<td><span class='st'>{STATE_LABEL.get(state, state)}</span></td><td class='mute'>{e(str(until))}</td>"
+                  f"<td>{'да' if has_pin else '—'}</td><td>{n_open}</td><td>{n_dl}</td><td style='white-space:nowrap'>"
+                  f"<form method='post' action='{url_for('share_action', oid=o['id'])}' style='display:inline'><input type='hidden' name='action' value='extend'><button class='ghost' style='padding:3px 8px;font-size:12px'>+30 дней</button></form> "
+                  f"<form method='post' action='{url_for('share_action', oid=o['id'])}' style='display:inline'><input type='hidden' name='action' value='{'enable' if state == 'revoked' else 'revoke'}'><button class='ghost' style='padding:3px 8px;font-size:12px'>{'Включить' if state == 'revoked' else 'Отключить'}</button></form> "
+                  f"<form method='post' action='{url_for('share_action', oid=o['id'])}' style='display:inline' onsubmit=\"return confirm('Старая ссылка и код перестанут работать. Выпустить новую?')\"><input type='hidden' name='action' value='rotate'><button class='ghost' style='padding:3px 8px;font-size:12px'>Новая</button></form>"
+                  f" <a href='{url_for('share_log', oid=o['id'])}' style='font-size:12px'>журнал</a></td></tr>")
+        b += "</table></div>"
+    else:
+        b += "<p class='empty'>Ссылок для клиентов пока нет.</p>"
+    b += "</div><div class='box'><h2>Ссылки на оплату</h2>"
+    if pay_rows:
+        b += ("<div class='wrap'><table><tr><th>Заказ</th><th>Состояние</th><th>Действует до</th>"
+              "<th>Открытий</th><th>Сообщений «я оплатил»</th><th>Действия</th></tr>")
+        for o, state, until, n_open, n_rep in pay_rows:
+            b += (f"<tr><td><a href='{url_for('order', oid=o['id'])}#paybox-{o['id']}'>№{o['id']} {e(o['title'])}</a></td>"
+                  f"<td><span class='st'>{STATE_LABEL.get(state, state)}</span></td><td class='mute'>{e(str(until))}</td>"
+                  f"<td>{n_open}</td><td>{n_rep}</td><td>"
+                  f"<form method='post' action='{url_for('order_pay_new', oid=o['id'])}' style='display:inline' onsubmit=\"return confirm('Старая ссылка на оплату перестанет работать. Выпустить новую?')\">"
+                  f"<button class='ghost' style='padding:3px 8px;font-size:12px'>Новая ссылка</button></form></td></tr>")
+        b += "</table></div>"
+    else:
+        b += "<p class='empty'>Ссылок на оплату пока нет.</p>"
+    b += "</div><div class='box'><h2>Личные кабинеты клиентов</h2>"
+    if portals:
+        b += ("<div class='wrap'><table><tr><th>Клиент</th><th>Состояние</th><th>Действует до</th>"
+              "<th>Открытий</th><th>Действия</th></tr>")
+        for c, state, until, n_open in portals:
+            b += (f"<tr><td><a href='{url_for('client', cid=c['id'])}'>{e(c['name'])}</a></td>"
+                  f"<td><span class='st'>{STATE_LABEL.get(state, state)}</span></td><td class='mute'>{e(str(until))}</td>"
+                  f"<td>{n_open}</td><td style='white-space:nowrap'>"
+                  f"<form method='post' action='{url_for('portal_link_action', cid=c['id'])}' style='display:inline' onsubmit=\"return confirm('Старая ссылка кабинета перестанет работать. Выпустить новую?')\">"
+                  f"<input type='hidden' name='action' value='rotate'><button class='ghost' style='padding:3px 8px;font-size:12px'>Новый токен</button></form> "
+                  f"<form method='post' action='{url_for('portal_link_action', cid=c['id'])}' style='display:inline' onsubmit=\"return confirm('Отключить ссылку кабинета?')\">"
+                  f"<input type='hidden' name='action' value='revoke'><button class='ghost' style='padding:3px 8px;font-size:12px'>Отключить</button></form></td></tr>")
+        b += "</table></div>"
+    else:
+        b += "<p class='empty'>Личных кабинетов пока нет.</p>"
+    b += "</div><div class='box'><h2>Журнал открытий (последние 100)</h2>"
+    ACT = {"open": "открыта ссылка заказа", "download": "скачан файл", "pay_open": "открыта страница оплаты",
+           "pay_report": "клиент сообщил об оплате", "portal_open": "открыт личный кабинет"}
+    logs = db().execute("SELECT a.*, o.title otitle, c.name cname FROM share_access a "
+                        "LEFT JOIN orders o ON o.id=a.order_id LEFT JOIN clients c ON c.portal_token=a.token "
+                        "WHERE a.action NOT IN ('open','download') OR a.order_id IS NOT NULL ORDER BY a.id DESC LIMIT 100").fetchall()
+    if logs:
+        b += "<div class='wrap'><table><tr><th>Когда</th><th>Кто открыл (IP)</th><th>Что</th><th>Объект</th></tr>"
+        for r in logs:
+            obj = (f"заказ №{r['order_id']} {e(r['otitle'] or '')}" if r["order_id"] else
+                   (f"кабинет: {e(r['cname'])}" if r["cname"] else "—"))
+            b += (f"<tr><td class='mute' style='white-space:nowrap'>{e(r['at'] or '')}</td><td class='mute'>{e(r['ip'] or '')}</td>"
+                  f"<td>{e(ACT.get(r['action'], r['action'] or ''))}</td><td>{obj}</td></tr>")
+        b += "</table></div>"
+    else:
+        b += "<p class='empty'>Открытий пока не было.</p>"
+    b += "</div>"
+    return render("links", links_html=b)
 
 # --- замечания клиента на макете ---
 @app.route("/s/<token>/f/<int:fid>/raw")
@@ -6674,6 +7162,98 @@ def service_delete(sid):
     db().execute("DELETE FROM services WHERE id=?", (sid,)); db().commit()
     return redirect(url_for("services_page"))
 
+QUOTE_STOPWORDS = {"нужен", "нужно", "нужна", "сделать", "заказ", "клиент", "также", "чтобы", "этого", "этот", "эта", "для", "под", "при", "или", "как", "что", "если", "можно", "надо", "будет", "свой", "свою", "свои", "прошу", "хочу", "хотим", "надо", "очень", "пожалуйста"}
+
+def brief_keywords(text):
+    """Значимые слова заявки для поиска похожих заказов и услуг."""
+    out = set()
+    for w in re.findall(r"[a-zа-яё0-9]+", str(text or "").lower()):
+        if len(w) >= 4 and w not in QUOTE_STOPWORDS:
+            out.add(w[:6])
+    return out
+
+QUOTE_DRAFT_TOOL = {"name": "save_quote_items", "description": "Черновик позиций коммерческого предложения",
+    "input_schema": {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {
+        "name": {"type": "string"}, "qty": {"type": "number"}, "price": {"type": "number"}},
+        "required": ["name", "qty", "price"]}}, "comment": {"type": "string"}},
+        "required": ["items"]}}
+
+def ai_quote_items(o):
+    """Черновик позиций через Claude по описанию заказа и списку услуг. -> список (имя, кол-во, цена)."""
+    services = db().execute("SELECT name, price, unit FROM services WHERE active=1 ORDER BY id").fetchall()
+    svc = "; ".join(f"{s['name']} — {float(s['price'] or 0):.0f} ₽/{s['unit'] or 'шт'}" for s in services) or "нет"
+    text = (f"Заявка: {o['title']}\nОписание: {o['description'] or '(пусто)'}\n\nПрайс-лист услуг студии: {svc}\n\n"
+            "Составь черновик позиций КП для этого заказа: только работы, которые нужны по описанию; цены бери из прайса, "
+            "если подходящей услуги нет — предложи разумную цену 0. Кол-во — число. Не добавляй лишнего. Верни вызов инструмента.")
+    res, _ = claude_call("Ты — менеджер дизайн-студии. Составляешь смету по заявке клиента. Пиши по-русски.",
+                         [{"type": "text", "text": text}], QUOTE_DRAFT_TOOL, 1500, timeout=90)
+    out = []
+    for it in (res.get("items") or [])[:30]:
+        name = str(it.get("name") or "").strip()[:200]
+        if not name: continue
+        try: qty = max(0.01, float(it.get("qty") or 1))
+        except (TypeError, ValueError): qty = 1.0
+        try: price = max(0.0, float(it.get("price") or 0))
+        except (TypeError, ValueError): price = 0.0
+        out.append((name, round(qty, 2), round(price, 2)))
+    return out
+
+def draft_quote_from_brief(o, use_ai=False):
+    """Черновик КП по брифу: похожие прошлые заказы + совпадения с услугами (и ИИ по желанию). -> (позиции, источник)."""
+    if use_ai and agent_key():
+        try:
+            items = ai_quote_items(o)
+            if items: return items, "ИИ по описанию заявки"
+        except Exception as e:
+            log.info("ИИ-черновик КП не удался: %s", e)
+    words = brief_keywords(f"{o['title']} {o['description'] or ''}")
+    proposals, source = [], ""
+    best, best_score = None, 0
+    for r in db().execute("SELECT o.id, o.title, o.description FROM orders o WHERE o.id<>? AND EXISTS "
+                          "(SELECT 1 FROM quote_items q WHERE q.order_id=o.id) ORDER BY o.id DESC LIMIT 300", (o["id"],)).fetchall():
+        score = len(words & brief_keywords(f"{r['title']} {r['description'] or ''}"))
+        if score > best_score: best_score, best = score, r
+    if best and best_score >= 1:
+        for it in db().execute("SELECT name, qty, price FROM quote_items WHERE order_id=? ORDER BY id", (best["id"],)).fetchall():
+            proposals.append((it["name"], float(it["qty"] or 1), float(it["price"] or 0)))
+        source = f"похожий заказ №{best['id']} «{best['title']}»"
+    have = {p[0].strip().lower() for p in proposals}
+    for s in db().execute("SELECT * FROM services WHERE active=1 ORDER BY id").fetchall():
+        sw = brief_keywords(s["name"])
+        if sw and (sw & words) and s["name"].strip().lower() not in have:
+            proposals.append((s["name"], 1.0, float(s["price"] or 0)))
+            have.add(s["name"].strip().lower())
+            if not source: source = "совпадения с услугами"
+    return proposals, source or "совпадения с услугами"
+
+@app.route("/order/<int:oid>/quote/from_brief", methods=["POST"])
+@manager_only
+def quote_from_brief(oid):
+    o = get_order(oid)
+    if o["archived"]:
+        flash("Заказ в архиве. Сначала восстановите его.")
+        return redirect(url_for("quote_page", oid=oid))
+    use_ai = bool(request.form.get("ai"))
+    if use_ai and not agent_key():
+        flash("ИИ-агент не подключён: черновик собран без ИИ")
+        use_ai = False
+    items, source = draft_quote_from_brief(o, use_ai)
+    if not items:
+        flash("Не удалось подобрать позиции: в заявке мало слов для совпадений, а в прошлых КП и услугах ничего не нашлось")
+        return redirect(url_for("quote_page", oid=oid))
+    if request.form.get("replace"):
+        db().execute("DELETE FROM quote_items WHERE order_id=?", (oid,))
+    existing = {r["name"].strip().lower() for r in db().execute("SELECT name FROM quote_items WHERE order_id=?", (oid,)).fetchall()}
+    added = 0
+    for name, qty, price in items:
+        if name.strip().lower() in existing: continue
+        db().execute("INSERT INTO quote_items(order_id,name,qty,price) VALUES(?,?,?,?)", (oid, name, qty, price))
+        existing.add(name.strip().lower()); added += 1
+    db().commit(); touch(oid)
+    audit("quote_draft", "order", oid, note=f"{source}: добавлено {added}")
+    flash(f"Черновик КП ({source}): добавлено позиций — {added}. Проверьте цены и количество.")
+    return redirect(url_for("quote_page", oid=oid))
+
 @app.route("/order/<int:oid>/quote")
 @manager_only
 def quote_page(oid):
@@ -6725,8 +7305,13 @@ def quote_page(oid):
              "<select name='service_id' aria-label='Услуга'>"
              + "".join(f"<option value='{s['id']}'>{e(s['name'])} — {money(s['price'])}</option>" for s in services)
              + "</select><input name='qty' value='1' inputmode='decimal' aria-label='Кол-во' style='max-width:110px'>"
-             "<button style='flex:none'>Добавить позицию</button></form></div>"
-             "<div class='box'><h2>Настройки документа</h2>"
+             "<button style='flex:none'>Добавить позицию</button></form>")
+    body += (f"<form method='post' action='{url_for('quote_from_brief', oid=oid)}' style='margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center'>"
+             "<button class='ghost' style='color:var(--ink);margin:0'>📝 Черновик КП по заявке</button>"
+             "<label class='chk' style='margin:0'><input type='checkbox' name='replace'> заменить позиции</label>"
+             + ("<label class='chk' style='margin:0'><input type='checkbox' name='ai'> уточнить через ИИ</label>" if agent_key() else "")
+             + "<span class='mute' style='font-size:12px'>берёт позиции из похожих заказов и услуг по словам заявки</span></form></div>")
+    body += ("<div class='box'><h2>Настройки документа</h2>"
              f"<form method='post' action='{url_for('quote_settings', oid=oid)}' class='row'>"
              "<select name='kind' aria-label='Тип документа'><option>КП</option>"
              + ("<option selected>Счёт</option>" if kind == "Счёт" else "<option>Счёт</option>") + "</select>"
@@ -6812,24 +7397,55 @@ def brief_page():
     return simple_page("Оставить заявку", body, "form{max-width:560px}label{display:block;margin:12px 0 4px;color:#64748b;font-size:14px}input,textarea,button{width:100%;padding:9px;box-sizing:border-box}button{margin-top:14px;background:#0f766e;color:#fff;border:0;border-radius:6px;cursor:pointer}")
 
 # --- портал клиента ---
-def ensure_portal_token(cid):
+def portal_token_days():
+    try: days = int(cfg("PORTAL_LINK_DAYS", "180"))
+    except (TypeError, ValueError): days = 180
+    return days if days >= 1 else 180
+
+def portal_until(c):
+    at = _parse_iso((c["portal_token_at"] if "portal_token_at" in c.keys() else "") or "")
+    if at is None: return None
+    return (at + timedelta(days=portal_token_days())).date()
+
+def portal_state(c):
+    """Состояние ссылки личного кабинета: none / ok / expired."""
+    if not str(c["portal_token"] or ""): return "none"
+    until = portal_until(c)
+    if until and until < date.today(): return "expired"
+    return "ok"
+
+def ensure_portal_token(cid, refresh=False):
     c = get_client(cid)
     tok = c["portal_token"]
-    if not tok:
+    if refresh or not tok:
         tok = secrets.token_urlsafe(16)
-        db().execute("UPDATE clients SET portal_token=? WHERE id=?", (tok, cid)); db().commit()
+        db().execute("UPDATE clients SET portal_token=?, portal_token_at=? WHERE id=?", (tok, iso_now(), cid))
+        db().commit()
+    elif not (c["portal_token_at"] if "portal_token_at" in c.keys() else ""):
+        db().execute("UPDATE clients SET portal_token_at=? WHERE id=?", (iso_now(), cid)); db().commit()
     return tok
 
 @app.route("/client/<int:cid>/portal", methods=["POST"])
 @manager_only
 def client_portal_create(cid):
-    ensure_portal_token(cid)
+    """Кнопка «Обновить ссылку»: старая ссылка ломается, новая действует portal_token_days дней."""
+    get_client(cid)
+    ensure_portal_token(cid, refresh=True)
+    audit("portal_new", "client", cid, note="выпущена новая ссылка кабинета")
+    flash("Ссылка кабинета обновлена. Старая ссылка больше не действует.")
     return redirect(url_for("client", cid=cid, portal=1))
 
 @app.route("/c/<token>")
 def client_portal(token):
     c = db().execute("SELECT * FROM clients WHERE portal_token=?", (token,)).fetchone()
     if not c: abort(404)
+    try:
+        db().execute("INSERT INTO share_access(order_id,token,at,ip,action) VALUES(?,?,?,?,?)",
+                     (None, token, iso_now(), request.remote_addr, "portal_open")); db().commit()
+    except sqlite3.Error:
+        pass
+    if portal_state(c) == "expired":
+        return simple_page("Ссылка устарела", "<p>Срок ссылки на личный кабинет истёк. Попросите студию прислать новую.</p>")
     rows = db().execute("SELECT * FROM orders WHERE client_id=? AND archived=0 ORDER BY id DESC", (c["id"],)).fetchall()
     if not rows:
         return simple_page("Личный кабинет", f"<p class='mute'>{_html.escape(c['name'])}: заказов пока нет.</p>")
@@ -7351,6 +7967,7 @@ def reports_page():
     dfrom, dto = _period_args()
     body = orders_reports.build_reports_html(db(), dfrom, dto, hourly_rate(), money,
                                               lambda oid: url_for("order", oid=oid), _html.escape)
+    body += orders_reports.build_forecast_html(db(), money, _html.escape, rate=hourly_rate())
     return render("reports", rep_html=body)
 
 def csv_response(rows, header, name):
@@ -7878,11 +8495,11 @@ def imap_loop():
         time.sleep(minutes * 60)
 
 def telegram_send(chat_id, text, token=None):
-    """Отправка клиенту в Telegram через бота. Нужен числовой chat_id клиента."""
-    token = (token or load_settings().get("TELEGRAM_BOT_TOKEN") or "").strip()
+    """Отправка в Telegram через бота. -> (успех, текст ошибки). Нужен числовой chat_id."""
+    token = (token or cfg("TELEGRAM_BOT_TOKEN", "") or load_settings().get("TELEGRAM_BOT_TOKEN") or "").strip()
     chat_id = (chat_id or "").strip()
     if not token: return False, "не задан токен бота (Настройки → Уведомления)"
-    if not re.fullmatch(r"-?\d{5,20}", chat_id): return False, "у клиента не указан числовой chat_id"
+    if not re.fullmatch(r"-?\d{5,20}", chat_id): return False, "не указан числовой chat_id"
     try:
         from urllib.request import Request, urlopen
         from urllib.parse import urlencode
@@ -7893,6 +8510,42 @@ def telegram_send(chat_id, text, token=None):
         return False, j.get("description") or "Telegram вернул ошибку"
     except Exception as e:
         return False, str(e)[:300]
+
+def tg_code(o):
+    """Короткий код привязки чата клиента к заказу (защищает от чужих /start)."""
+    key = app.secret_key if isinstance(app.secret_key, bytes) else str(app.secret_key).encode("utf-8")
+    return hmac.new(key, f"tg:{o['id']}:{o['share_token'] or ''}".encode("utf-8"), hashlib.sha256).hexdigest()[:10]
+
+def tg_link_url(o):
+    """Ссылка «Открыть бота» для клиента, если задано имя бота и есть ссылка заказа."""
+    user = (load_settings().get("TELEGRAM_BOT_USERNAME") or cfg("TELEGRAM_BOT_USERNAME", "") or "").strip().lstrip("@")
+    if not user or not re.fullmatch(r"[A-Za-z0-9_]{3,64}", user): return ""
+    tok = ensure_share_token(o["id"])
+    if not tok: return ""
+    oo = db().execute("SELECT * FROM orders WHERE id=?", (o["id"],)).fetchone()
+    return f"https://t.me/{user}?start=o{oo['id']}-{tg_code(oo)}"
+
+def client_tg_start(msg):
+    """Обрабатывает /start o<id>-<код> от клиента: привязывает чат к заказу. True, если сообщение наше."""
+    text = (msg.get("text") or "").strip()
+    m = re.fullmatch(r"/start(?:@\w+)?\s+o(\d+)-([0-9a-f]{6,32})", text)
+    if not m: return False
+    chat = str((msg.get("chat") or {}).get("id") or "")
+    oid = int(m.group(1))
+    o = db().execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+    if not chat or not o or not hmac.compare_digest(m.group(2), tg_code(o)):
+        telegram_send(chat, "Ссылка для подключения устарела или неверна. Попросите студию прислать новую.")
+        return True
+    db().execute("INSERT OR IGNORE INTO client_tg_links(order_id,client_id,chat_id,created) VALUES(?,?,?,?)",
+                 (oid, o["client_id"], chat, iso_now())); db().commit()
+    link = url_for("client_view", token=ensure_share_token(oid), _external=True)
+    telegram_send(chat, f"Здравствуйте! Вы подключены к заказу №{oid} «{o['title']}». "
+                        f"Сюда будут приходить сообщения о его статусе. Файлы и согласование: {link}")
+    audit("tg_link", "order", oid, note=f"чат {chat}")
+    return True
+
+def tg_order_chats(oid):
+    return [r["chat_id"] for r in db().execute("SELECT chat_id FROM client_tg_links WHERE order_id=? ORDER BY created", (oid,)).fetchall()]
 
 def client_notify(o, event, text, channel="email", subject="", to=""):
     cl = get_client(o["client_id"]) if o["client_id"] else None
@@ -7974,8 +8627,12 @@ def order_notify(oid):
         return redirect(url_for("order", oid=oid) + "#msg")
     cl = get_client(o["client_id"]) if o["client_id"] else None
     val = (cl["telegram"] if channel == "tg" else cl["whatsapp"]) if cl else ""
-    if channel == "tg" and re.fullmatch(r"-?\d{5,20}", (val or "").strip()):
-        ok2, err2 = telegram_send(val, text)
+    tg_chat = val if (channel == "tg" and re.fullmatch(r"-?\d{5,20}", (val or "").strip())) else ""
+    if channel == "tg" and not tg_chat:
+        linked = tg_order_chats(oid)
+        tg_chat = linked[0] if linked else ""
+    if channel == "tg" and tg_chat:
+        ok2, err2 = telegram_send(tg_chat, text)
         if ok2:
             db().execute("INSERT INTO client_outbox(order_id,client_id,channel,event,status,error,created,who,subject,body) VALUES(?,?,?,?,?,?,?,?,?,?)",
                          (o["id"], o["client_id"], channel, event, "ok", None, iso_now(), actor(), subject, text)); db().commit()
@@ -8019,8 +8676,12 @@ def outbox_resend(oid, mid):
         return redirect(url_for("order", oid=oid) + "#msg")
     cl = get_client(o["client_id"]) if o["client_id"] else None
     val = (cl["telegram"] if channel == "tg" else cl["whatsapp"]) if cl else ""
-    if channel == "tg" and re.fullmatch(r"-?\d{5,20}", (val or "").strip()):
-        ok2, err2 = telegram_send(val, body)
+    tg_chat = val if (channel == "tg" and re.fullmatch(r"-?\d{5,20}", (val or "").strip())) else ""
+    if channel == "tg" and not tg_chat:
+        linked = tg_order_chats(oid)
+        tg_chat = linked[0] if linked else ""
+    if channel == "tg" and tg_chat:
+        ok2, err2 = telegram_send(tg_chat, body)
         if ok2:
             db().execute("INSERT INTO client_outbox(order_id,client_id,channel,event,status,error,created,who,subject,body) VALUES(?,?,?,?,?,?,?,?,?,?)",
                          (o["id"], o["client_id"], channel, m["event"], "ok", None, iso_now(), actor(), m["subject"], body)); db().commit()
@@ -8188,6 +8849,7 @@ def today_page():
     return render("today", orders=orders, tasks=tasks, today=date.today().isoformat(),
                   soon=(date.today() + timedelta(days=7)).isoformat(), awaiting=awaiting_replies(), reply_days=rdays,
                   followups=followup_clients() if is_mgr() else [],
+                  repeat=repeat_reminders() if is_mgr() else [],
                   names={u["id"]: u["full_name"] for u in db().execute("SELECT id, full_name FROM users")})
 
 @app.route("/board")
@@ -8453,6 +9115,8 @@ def intake_webhook(token):
         data = request.form.to_dict()
     msg = data.get("message") or data.get("edited_message") or {}     # формат Telegram update
     if isinstance(msg, dict) and msg:
+        if client_tg_start(msg):                        # клиент открыл бота по ссылке из заказа
+            return {"ok": True, "client_link": True}
         if telegram_command(msg):                       # команды бота: /today, /tasks, /done, /status
             return {"ok": True, "command": True}
         frm = msg.get("from") or {}
@@ -8560,11 +9224,161 @@ def pay_qr(token):
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
+# --- онлайн-оплата через ЮKassa (автоматическое подтверждение) ---
+def yookassa_configured():
+    shop = (load_settings().get("YOOKASSA_SHOP_ID") or cfg("YOOKASSA_SHOP_ID", "") or "").strip()
+    key = (load_settings().get("YOOKASSA_SECRET_KEY") or cfg("YOOKASSA_SECRET_KEY", "") or "").strip()
+    return bool(shop and key)
+
+def yk_http(method, path, payload=None):
+    """Запрос к API ЮKassa. Возвращает словарь ответа. Ошибку поднимает наружу."""
+    from urllib.request import Request, urlopen
+    from urllib.error import HTTPError
+    shop = (load_settings().get("YOOKASSA_SHOP_ID") or cfg("YOOKASSA_SHOP_ID", "") or "").strip()
+    key = (load_settings().get("YOOKASSA_SECRET_KEY") or cfg("YOOKASSA_SECRET_KEY", "") or "").strip()
+    base = (cfg("YOOKASSA_API_URL", "https://api.yookassa.ru/v3") or "https://api.yookassa.ru/v3").rstrip("/")
+    url = base + path
+    headers = {"Authorization": "Basic " + base64.b64encode(f"{shop}:{key}".encode("utf-8")).decode("ascii"),
+               "Content-Type": "application/json", "Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Idempotence-Key"] = secrets.token_hex(12)
+    req = Request(url, data=data, method=method, headers=headers)
+    try:
+        with urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except HTTPError as e:
+        try: desc = json.loads(e.read().decode("utf-8")).get("description") or ""
+        except Exception: desc = ""
+        raise RuntimeError(f"ЮKassa ответила ошибкой {e.code}: {desc or e.reason}")
+
+def yk_create_payment(o, amount, return_url):
+    """Создаёт платёж в ЮKassa, сохраняет его и возвращает адрес страницы оплаты."""
+    payload = {"amount": {"value": f"{float(amount):.2f}", "currency": "RUB"},
+               "capture": True, "description": f"Заказ №{o['id']} {o['title'] or ''}".strip()[:128],
+               "confirmation": {"type": "redirect", "return_url": return_url},
+               "metadata": {"order_id": str(o["id"])}}
+    res = yk_http("POST", "/payments", payload)
+    pid = str(res.get("id") or "")
+    conf = res.get("confirmation") or {}
+    url = str(conf.get("confirmation_url") or conf.get("url") or "")
+    if not pid or not url:
+        raise RuntimeError("ЮKassa не вернула ссылку на оплату")
+    db().execute("INSERT INTO online_payments(order_id,provider,payment_id,amount,status,created,url,kind) "
+                 "VALUES(?,?,?,?,?,?,?,?)", (o["id"], "yookassa", pid, float(amount), str(res.get("status") or "pending"),
+                 iso_now(), url, "redirect"))
+    db().commit()
+    audit("pay_online_new", "order", o["id"], None, amount, note=f"ЮKassa {pid}")
+    return url, pid
+
+def online_payment_apply(row, status):
+    """Применяет статус платежа. При succeeded добавляет оплату в заказ ровно один раз."""
+    status = str(status or "")
+    if status == "succeeded":
+        if row["status"] != "succeeded":
+            exists = db().execute("SELECT 1 FROM payments WHERE order_id=? AND note LIKE ?",
+                                  (row["order_id"], f"%{row['payment_id']}%")).fetchone()
+            if not exists:
+                db().execute("INSERT INTO payments(order_id,amount,note,who,created) VALUES(?,?,?,?,?)",
+                             (row["order_id"], float(row["amount"] or 0),
+                              f"онлайн: ЮKassa {row['payment_id']}", "ЮKassa", iso_now()))
+                audit("payment_online", "order", row["order_id"], None, float(row["amount"] or 0),
+                      note=f"ЮKassa {row['payment_id']}")
+                o = db().execute("SELECT * FROM orders WHERE id=?", (row["order_id"],)).fetchone()
+                if o: push(f"💳 Оплата {money(row['amount'])} через ЮKassa по заказу №{o['id']} «{o['title']}»")
+            db().execute("UPDATE online_payments SET status='succeeded', paid_at=? WHERE id=?", (iso_now(), row["id"]))
+            db().commit()
+            touch(row["order_id"])
+            return True
+        return False
+    db().execute("UPDATE online_payments SET status=? WHERE id=? AND status<>'succeeded'", (status, row["id"],))
+    db().commit()
+    return False
+
+def yk_sync_payments(oid=None):
+    """Проверяет незавершённые онлайн-платежи через API. -> (изменено, ошибки)."""
+    if not yookassa_configured(): return 0, ["ЮKassa не настроена"]
+    sql = "SELECT * FROM online_payments WHERE provider='yookassa' AND status IN ('pending','waiting_for_capture')"
+    args = []
+    if oid is not None:
+        sql += " AND order_id=?"; args.append(oid)
+    changed, errors = 0, []
+    for row in db().execute(sql, args).fetchall():
+        try:
+            res = yk_http("GET", "/payments/" + str(row["payment_id"]))
+            if online_payment_apply(row, res.get("status")):
+                changed += 1
+        except Exception as e:
+            errors.append(str(e)[:200])
+    return changed, errors
+
+@app.route("/pay/yookassa/callback", methods=["GET", "POST"])
+def yk_callback():
+    """Уведомление ЮKassa. Телу запроса не доверяем: статус перепроверяется через API."""
+    if request.method == "GET":
+        return {"ok": True, "hint": "webhook ЮKassa: payment.succeeded / payment.canceled"}
+    if not rate_limit("yk_cb", 120, 600):
+        return {"ok": False}, 429
+    data = request.get_json(silent=True) or {}
+    obj = data.get("object") or {}
+    pid = str(obj.get("id") or "")
+    if not pid:
+        return {"ok": False, "error": "нет id платежа"}, 400
+    row = db().execute("SELECT * FROM online_payments WHERE provider='yookassa' AND payment_id=?", (pid,)).fetchone()
+    if not row:
+        return {"ok": True, "ignored": True}
+    try:
+        if not yookassa_configured(): raise RuntimeError("ЮKassa не настроена")
+        res = yk_http("GET", "/payments/" + pid)
+        online_payment_apply(row, res.get("status"))
+    except Exception as e:
+        log.warning("ЮKassa callback: %s", e)
+        return {"ok": False, "error": str(e)[:200]}, 502
+    return {"ok": True}
+
+@app.route("/pay/<token>/yookassa", methods=["POST"])
+def pay_yk_start(token):
+    o = db().execute("SELECT * FROM orders WHERE pay_token=?", (token,)).fetchone() or abort(404)
+    if pay_token_expired(o):
+        return simple_page("Ссылка устарела", "<p>Срок ссылки на оплату истёк. Попросите студию прислать новую ссылку.</p>")
+    if not yookassa_configured():
+        return simple_page("Оплата", "<p>Онлайн-оплата пока не подключена.</p>")
+    amount = order_debt(o) or float(o["amount"] or 0)
+    if amount <= 0:
+        return simple_page("Оплата", "<p>Заказ уже оплачен. Спасибо!</p>")
+    if not rate_limit("pay_yk", 15, 600):
+        return simple_page("Оплата", "<p>Слишком много попыток. Попробуйте позже.</p>")
+    back = url_for("pay_page", token=token, _external=True) + "?check=1"
+    try:
+        url, _pid = yk_create_payment(o, amount, back)
+    except Exception as e:
+        log.warning("ЮKassa: %s", e)
+        return simple_page("Оплата", f"<p>Не удалось начать онлайн-оплату: {_html.escape(str(e))}</p>"
+                                     f"<p><a href='{url_for('pay_page', token=token)}'>Назад</a></p>")
+    return redirect(url)
+
+@app.route("/order/<int:oid>/pay_check", methods=["POST"])
+@manager_only
+def order_pay_check(oid):
+    get_order(oid)
+    changed, errors = yk_sync_payments(oid)
+    if changed: flash(f"Онлайн-оплата подтверждена: {changed} платеж(ей) добавлено в заказ")
+    elif errors: flash("Не удалось проверить оплату: " + "; ".join(errors[:2]))
+    else: flash("Новых подтверждённых онлайн-платежей нет")
+    return redirect(url_for("order", oid=oid) + "#paybox-" + str(oid))
+
 @app.route("/pay/<token>")
 def pay_page(token):
     o = db().execute("SELECT * FROM orders WHERE pay_token=?", (token,)).fetchone() or abort(404)
     if pay_token_expired(o):
         return simple_page("Ссылка устарела", "<p>Срок ссылки на оплату истёк. Попросите студию прислать новую ссылку.</p>")
+    log_share(o, "pay_open", o["pay_token"])
+    if yookassa_configured() and (request.args.get("check") or db().execute(
+            "SELECT 1 FROM online_payments WHERE order_id=? AND status IN ('pending','waiting_for_capture')",
+            (o["id"],)).fetchone()):
+        try: yk_sync_payments(o["id"]); o = db().execute("SELECT * FROM orders WHERE id=?", (o["id"],)).fetchone()
+        except Exception: pass
     amount = order_debt(o) or float(o["amount"] or 0)
     link = pay_link_url(o, amount)
     cl = get_client(o["client_id"]) if o["client_id"] else None
@@ -8573,6 +9387,10 @@ def pay_page(token):
             f"<p>К оплате: <b style='font-size:22px'>{money(amount)}</b>"
             + (f" <span class='mute'>(оплачено {money(paid)} из {money(o['amount'] or 0)})</span>" if paid else "")
             + "</p>")
+    if yookassa_configured() and amount > 0:
+        body += (f"<form method='post' action='{url_for('pay_yk_start', token=token)}' style='margin:14px 0'>"
+                 f"<button class='paybtn' style='border:0;cursor:pointer;font:inherit;font-weight:600'>Оплатить картой {money(amount)}</button>"
+                 "<p class='mute' style='margin:6px 0 0'>Оплата через ЮKassa. Подтверждение придёт автоматически.</p></form>")
     if link:
         body += f"<p><a class='paybtn' href='{_html.escape(link, quote=True)}'>Оплатить онлайн</a></p>"
         body += (f"<p style='text-align:center'><img src='{url_for('pay_qr', token=token)}' "
@@ -8611,6 +9429,7 @@ def pay_report(token):
         db().commit()
         audit("payment_online", "order", o["id"], None, amount, note="клиент сообщил об оплате")
         push(f"💳 Клиент сообщил об оплате {money(amount)} по заказу №{o['id']} «{o['title']}»")
+    log_share(o, "pay_report", o["pay_token"])
     return simple_page("Спасибо", f"<p>Спасибо! Мы получили сообщение об оплате {money(amount)}. "
                                     f"Студия свяжется с вами, если понадобится уточнение.</p>")
 
@@ -9096,11 +9915,10 @@ def auto_debt_reminders():
         except Exception: pass
 
 def auto_notify_order(o, old, new):
-    """Письмо клиенту при смене статуса (только если включено в настройках)."""
+    """Сообщение клиенту при смене статуса: почта и привязанный Telegram (если включено в настройках)."""
     on, statuses = auto_notify_enabled()
     if not on or not new or new == old or new not in statuses: return
     cl = get_client(o["client_id"]) if o["client_id"] else None
-    if not cl or not (cl["email"] or "").strip(): return
     tpl = message_templates(o)
     if new == "На проверке":
         text = tpl.get("approve") or ""
@@ -9110,21 +9928,19 @@ def auto_notify_order(o, old, new):
         text = ""
     if not text:
         text = f"Здравствуйте! Статус заказа №{o['id']} «{o['title']}»: {new}."
+    for chat in tg_order_chats(o["id"]):
+        try:
+            ok, err = telegram_send(chat, text)
+            db().execute("INSERT INTO client_outbox(order_id,client_id,channel,event,status,error,created,who,subject,body) "
+                         "VALUES(?,?,?,?,?,?,?,?,?,?)", (o["id"], o["client_id"], "tg", "auto:" + new,
+                         "ok" if ok else "error", err, iso_now(), "автоматически",
+                         f"Заказ №{o['id']}: {o['title']}", text)); db().commit()
+        except Exception: pass
+    if not cl or not (cl["email"] or "").strip(): return
     try: client_notify(o, "auto:" + new, text, "email")
     except Exception: pass
 
 # --- команды Telegram-бота (через тот же вебхук) ---
-def telegram_send(chat_id, text):
-    token = cfg("TELEGRAM_BOT_TOKEN", "")
-    if not token or not chat_id: return False
-    try:
-        from urllib.parse import urlencode
-        from urllib.request import Request, urlopen
-        data = urlencode({"chat_id": chat_id, "text": text[:4000]}).encode()
-        urlopen(Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data), timeout=15).read()
-        return True
-    except Exception:
-        return False
 
 def telegram_command(msg):
     """Команды из Telegram. Обрабатываются только для chat_id из настроек."""
@@ -9420,12 +10236,42 @@ def main():
         os._exit(0)
 
 
+def self_check_cli():
+    """python app.py --self-check: проверка базы и последнего снимка без запуска сервера."""
+    print(f"OrdersPanel {APP_VERSION}")
+    print(f"Хранилище: {STORAGE_ROOT}")
+    ok = True
+    try:
+        init_db()
+        with app.app_context():
+            qc = db().execute("PRAGMA quick_check(1)").fetchone()[0]
+            print("База данных:", "целая" if qc == "ok" else f"ошибка: {qc}")
+            ok = ok and qc == "ok"
+            if qc == "ok":
+                print("Заказов в базе:", db().execute("SELECT COUNT(*) FROM orders").fetchone()[0])
+    except Exception as e:
+        print("База данных: ошибка —", e); ok = False
+    try:
+        zips = sorted(BACKUP_DIR.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True) if BACKUP_DIR.exists() else []
+    except OSError:
+        zips = []
+    if zips:
+        v, why = orders_backup.verify_backup(zips[0])
+        print("Последний снимок:", zips[0].name, "—", "целый" if v else f"ошибка: {why}")
+        ok = ok and v
+    else:
+        print("Последний снимок: снимков нет")
+    print("Итог:", "всё в порядке" if ok else "есть проблемы")
+    return 0 if ok else 1
+
 orders_archive.configure(db=db, kv_get=kv_get, kv_set=kv_set, iso_now=iso_now, actor=actor,
                          audit=audit, storage_root=STORAGE_ROOT, order_base=order_base,
                          resolve_root=resolve_root, parse_iso=parse_iso)
 
 if __name__ == "__main__":
     try:
+        if "--self-check" in sys.argv:
+            sys.exit(self_check_cli())
         main()
     except Exception:
         import traceback; report_error(traceback.format_exc())
