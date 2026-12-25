@@ -208,12 +208,47 @@ class ClientCabinetTests(unittest.TestCase):
         src = self._file(oid, "source", "секрет.txt", b"secret")
         html = self.client.get(f"/c/{portal}/order/{oid}").get_data(as_text=True)
         self.assertIn("готово.png", html)
-        self.assertIn("материалы.txt", html)
+        self.assertNotIn("материалы.txt", html)
         self.assertNotIn("секрет.txt", html)
         self.assertEqual(self.client.get(f"/c/{portal}/order/{oid}/f/{res}").status_code, 200)
-        self.assertEqual(self.client.get(f"/c/{portal}/order/{oid}/f/{mat}").status_code, 200)
-        self.assertEqual(self.client.get(f"/c/{portal}/order/{oid}/f/{src}").status_code, 404)
-        self.assertEqual(self.client.get(f"/c/{portal}/order/{oid}/f/{src}/raw").status_code, 404)
+        for x in (mat, src):
+            self.assertEqual(self.client.get(f"/c/{portal}/order/{oid}/f/{x}").status_code, 404)
+            self.assertEqual(self.client.get(f"/c/{portal}/order/{oid}/f/{x}/raw").status_code, 404)
+            self.assertEqual(self.client.post(f"/c/{portal}/order/{oid}/file/{x}/approve").status_code, 404)
+            self.assertEqual(self.client.post(f"/c/{portal}/order/{oid}/file/{x}/reject").status_code, 404)
+            self.assertEqual(self.client.post(f"/c/{portal}/order/{oid}/annotate/{x}", data={"text": "x"}).status_code, 404)
+
+    def test_share_link_shows_only_ready_works(self):
+        oid = self._order("Заказ ссылки ", client="Клиент ссылки")
+        with appmod.app.app_context():
+            tok = appmod.ensure_share_token(oid)
+        res = self._file(oid, "result", "готово.png", b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+        mat = self._file(oid, "material", "материалы.txt", b"mat")
+        src = self._file(oid, "source", "исходник.txt", b"src")
+        html = self.client.get(f"/s/{tok}").get_data(as_text=True)
+        self.assertIn("готово.png", html)
+        self.assertNotIn("материалы.txt", html)
+        self.assertNotIn("исходник.txt", html)
+        self.assertEqual(self.client.get(f"/s/{tok}/f/{res}").status_code, 200)
+        for x in (mat, src):
+            self.assertEqual(self.client.get(f"/s/{tok}/f/{x}").status_code, 404)
+            self.assertEqual(self.client.get(f"/s/{tok}/f/{x}/raw").status_code, 404)
+            self.assertEqual(self.client.post(f"/s/{tok}/file/{x}/approve").status_code, 404)
+            self.assertEqual(self.client.post(f"/s/{tok}/file/{x}/reject").status_code, 404)
+            self.assertEqual(self.client.post(f"/s/{tok}/annotate/{x}", data={"text": "x"}).status_code, 404)
+
+    def test_client_card_hides_expired_portal_link(self):
+        cid = self._client("Клиент истёкшей ссылки")
+        portal = self._portal(cid)
+        old = (date.today() - timedelta(days=400)).strftime("%Y-%m-%d %H:%M:%S")
+        with appmod.app.app_context():
+            appmod.db().execute("UPDATE clients SET portal_token_at=? WHERE id=?", (old, cid)); appmod.db().commit()
+        html = self.client.get(f"/client/{cid}?portal=1").get_data(as_text=True)
+        self.assertNotIn(f"/c/{portal}", html)
+        self.assertIn("Срок последней ссылки истёк", html)
+        with appmod.app.app_context():
+            tok = appmod.db().execute("SELECT portal_token FROM clients WHERE id=?", (cid,)).fetchone()[0]
+        self.assertEqual(tok, portal)
 
     # --- сообщения и готовые работы ---
     def test_cabinet_messages_and_work_review(self):

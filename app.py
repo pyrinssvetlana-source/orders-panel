@@ -137,7 +137,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.31.3"
+APP_VERSION = "3.32.0"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 10                                    # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -1536,7 +1536,7 @@ def client_view(token):
                 "<input name='pin' type='password' required autofocus style='padding:9px;width:200px'> "
                 "<button>Открыть</button></form>")
         return simple_page("Заказ защищён кодом", body)
-    files = db().execute("SELECT * FROM files WHERE order_id=? ORDER BY id DESC", (o["id"],)).fetchall()
+    files = db().execute("SELECT * FROM files WHERE order_id=? AND kind='result' ORDER BY id DESC", (o["id"],)).fetchall()
     msgs = db().execute("SELECT * FROM messages WHERE order_id=? ORDER BY id ASC", (o["id"],)).fetchall()
     anns = db().execute("SELECT * FROM annotations WHERE order_id=? ORDER BY id", (o["id"],)).fetchall()
     amap = {}
@@ -1637,8 +1637,9 @@ document.querySelectorAll('.preview').forEach(function(box){
 
 
 def client_file_path(o, fid):
-    """Файл заказа для клиентской ссылки: без проверки роли и без get_order."""
+    """Файл заказа для клиентской ссылки: только готовые работы, без проверки роли и без get_order."""
     r = db().execute("SELECT * FROM files WHERE id=? AND order_id=?", (fid, o["id"])).fetchone() or abort(404)
+    if r["kind"] != "result": abort(404)
     p = (kind_dir(o, r["kind"]) / r["name"]).resolve()
     if order_base(o).resolve() not in p.parents: abort(404)
     return r, p
@@ -5605,7 +5606,14 @@ def client(cid):
     clean_photos()
     c = get_client(cid)
     orders = db().execute("SELECT * FROM orders WHERE client_id=? ORDER BY id DESC", (cid,)).fetchall()
-    portal_url = (public_base() + url_for("client_portal", token=ensure_portal_token(cid))) if request.args.get("portal") else None
+    pstate = portal_state(c)
+    portal_url = None
+    if request.args.get("portal") and pstate == "ok":
+        portal_url = public_base() + url_for("client_portal", token=c["portal_token"])
+    elif request.args.get("portal") and pstate == "none":
+        # первая выдача ссылки: токен ещё не создан, создаём именно при этой кнопке
+        portal_url = public_base() + url_for("client_portal", token=ensure_portal_token(cid))
+        pstate = "ok"
     paid = float(db().execute("SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN orders o ON o.id=p.order_id "
                               "WHERE o.client_id=?", (cid,)).fetchone()[0] or 0)
     amount = sum(float(o["amount"] or 0) for o in orders)
@@ -5641,7 +5649,7 @@ def client(cid):
                        url_for("order", oid=m["order_id"])))
     events.sort(key=lambda x: _feed_key(x[0]), reverse=True)
     merge_targets = [x for x in all_clients() if x["id"] != cid]
-    return render("client", c=c, orders=orders, portal_url=portal_url, stats=stats,
+    return render("client", c=c, orders=orders, portal_url=portal_url, portal_state=pstate, stats=stats,
                   timeline=events[:60], ltv=paid, repeat=len(orders) >= 2, merge_targets=merge_targets,
                   follow_due=bool((c["next_contact"] or "").strip() and c["next_contact"] <= date.today().isoformat()),
                   rec_from=date.today().replace(month=1, day=1).isoformat())
@@ -6428,7 +6436,7 @@ def reject_file(fid):
 @app.route("/s/<token>/file/<int:fid>/approve", methods=["POST"])
 def client_approve_file(token, fid):
     o = client_order_or_404(token)
-    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=?", (fid, o["id"])).fetchone()
+    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='result'", (fid, o["id"])).fetchone()
     if not r: abort(404)
     db().execute("UPDATE files SET approval='approved' WHERE id=?", (fid,))
     db().commit(); touch(o["id"])
@@ -6439,7 +6447,7 @@ def client_approve_file(token, fid):
 @app.route("/s/<token>/file/<int:fid>/reject", methods=["POST"])
 def client_reject_file(token, fid):
     o = client_order_or_404(token)
-    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=?", (fid, o["id"])).fetchone()
+    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='result'", (fid, o["id"])).fetchone()
     if not r: abort(404)
     db().execute("UPDATE files SET approval='rejected' WHERE id=?", (fid,))
     db().commit(); touch(o["id"])
@@ -6831,7 +6839,7 @@ def client_file_raw(token, fid):
 @app.route("/s/<token>/annotate/<int:fid>", methods=["POST"])
 def client_annotate(token, fid):
     o = client_order_or_404(token)
-    f = db().execute("SELECT * FROM files WHERE id=? AND order_id=?", (fid, o["id"])).fetchone() or abort(404)
+    f = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='result'", (fid, o["id"])).fetchone() or abort(404)
     if not rate_limit("annotate", 30, 600):
         return simple_page("Замечание", "<p>Слишком много замечаний. Попробуйте через несколько минут.</p>"), 429
     text = (request.form.get("text") or "").strip()[:1000]
@@ -7656,10 +7664,6 @@ PORTAL_ORDER_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8
 </div>{% endfor %}
 </div>
 {% else %}<div class="p-card"><p class="p-empty">Готовых работ пока нет.</p></div>{% endif %}
-{% if materials %}
-<h2 style="font-size:17px;margin:18px 6px 0">Материалы</h2>
-<div class="p-card">{% for f in materials %}<div class="p-file" style="display:flex;justify-content:space-between;gap:10px;align-items:center"><a class="p-fname" href="{{ url_for('portal_file', token=token, oid=o.id, fid=f.id) }}">{{ f.name }}</a><span class="p-meta" style="white-space:nowrap">{{ (f.size or 0)//1024 }} КБ</span></div>{% endfor %}</div>
-{% endif %}
 <h2 style="font-size:17px;margin:18px 6px 0" id="chat">Обсуждение</h2>
 <div class="p-card">
   <div class="p-chat">
@@ -7742,9 +7746,9 @@ def portal_client_order_or_404(c, oid):
     return o
 
 def portal_file_path(o, fid):
-    """Файл заказа, который видит клиент в кабинете: готовые работы и материалы."""
+    """Файл заказа для клиента в кабинете: только готовые работы."""
     r = db().execute("SELECT * FROM files WHERE id=? AND order_id=?", (fid, o["id"])).fetchone() or abort(404)
-    if r["kind"] not in ("result", "material"): abort(404)
+    if r["kind"] != "result": abort(404)
     p = (order_base(o) / KINDS[r["kind"]] / r["name"]).resolve()
     if order_base(o).resolve() not in p.parents: abort(404)
     return r, p
@@ -7844,10 +7848,9 @@ def portal_order(token, oid):
     amount = float(o["amount"] or 0)
     paid = order_paid(oid)
     debt = order_debt(o)
-    files = db().execute("SELECT * FROM files WHERE order_id=? AND kind IN ('result','material') "
-                         "ORDER BY CASE kind WHEN 'result' THEN 0 ELSE 1 END, id DESC", (oid,)).fetchall()
-    results = [f for f in files if f["kind"] == "result"]
-    materials = [f for f in files if f["kind"] == "material"]
+    files = db().execute("SELECT * FROM files WHERE order_id=? AND kind='result' ORDER BY id DESC", (oid,)).fetchall()
+    results = files
+    materials = []
     msgs = db().execute("SELECT * FROM messages WHERE order_id=? ORDER BY id ASC", (oid,)).fetchall()
     anns = db().execute("SELECT * FROM annotations WHERE order_id=? ORDER BY id", (oid,)).fetchall()
     amap = {}
@@ -7860,7 +7863,7 @@ def portal_order(token, oid):
     studio = company_info().get("name") or "Студия"
     pending_n = sum(1 for f in results if (f["approval"] or "pending") == "pending")
     return render_template_string(PORTAL_ORDER_HTML, token=token, c=c, o=o, amount=amount, paid=paid, debt=debt,
-                                  results=results, materials=materials, msgs=msgs, amap=amap, payments=payments,
+                                  results=results, msgs=msgs, amap=amap, payments=payments,
                                   pending_n=pending_n,
                                   quote_items=quote_items, quote_total=qtotal, quote_disc=qdisc,
                                   studio=studio, css=PORTAL_CSS,
@@ -7903,7 +7906,7 @@ def portal_file_approve(token, oid, fid):
     if portal_state(c) == "expired":
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
-    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind IN ('result','material')",
+    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='result'",
                      (fid, oid)).fetchone() or abort(404)
     db().execute("UPDATE files SET approval='approved' WHERE id=?", (fid,)); db().commit(); touch(oid)
     portal_log(c, "approve", oid)
@@ -7917,7 +7920,7 @@ def portal_file_reject(token, oid, fid):
     if portal_state(c) == "expired":
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
-    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind IN ('result','material')",
+    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='result'",
                      (fid, oid)).fetchone() or abort(404)
     db().execute("UPDATE files SET approval='rejected' WHERE id=?", (fid,)); db().commit(); touch(oid)
     portal_log(c, "reject", oid)
@@ -7931,7 +7934,7 @@ def portal_annotate(token, oid, fid):
     if portal_state(c) == "expired":
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
-    f = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind IN ('result','material')",
+    f = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='result'",
                      (fid, oid)).fetchone() or abort(404)
     if not rate_limit("portal_note", 30, 600):
         flash("Слишком много замечаний. Попробуйте через несколько минут.")
