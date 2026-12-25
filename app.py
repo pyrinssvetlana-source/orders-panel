@@ -137,7 +137,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.31.2"
+APP_VERSION = "3.31.3"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 10                                    # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -1333,7 +1333,7 @@ def ensure_share_token(oid):
 def share_order(oid):
     o = get_order(oid)
     tok = ensure_share_token(oid)
-    url = url_for("client_view", token=tok, _external=True)
+    url = public_base() + url_for("client_view", token=tok)
     return redirect(url_for("order", oid=oid, shared=1))
 
 
@@ -4522,17 +4522,18 @@ def settings_general_page():
 @manager_only
 def settings_notifications_page():
     return render("settings_notifications", st=load_settings(),
-                  intake_url=url_for("intake_webhook", token=intake_token(), _external=True))
+                  intake_url=public_base() + url_for("intake_webhook", token=intake_token()),
+                  yk_webhook=public_base() + url_for("yk_callback"))
 
 @app.route("/settings/docs", methods=["GET"])
 @manager_only
 def settings_docs_page():
-    return render("settings_docs", st=load_settings())
+    return render("settings_docs", st=load_settings(), yk_webhook=public_base() + url_for("yk_callback"))
 
 @app.route("/settings/intake")
 @manager_only
 def settings_intake_page():
-    return render("settings_intake", intake_url=url_for("intake_webhook", token=intake_token(), _external=True))
+    return render("settings_intake", intake_url=public_base() + url_for("intake_webhook", token=intake_token()))
 
 @app.route("/backups")
 @manager_only
@@ -5604,7 +5605,7 @@ def client(cid):
     clean_photos()
     c = get_client(cid)
     orders = db().execute("SELECT * FROM orders WHERE client_id=? ORDER BY id DESC", (cid,)).fetchall()
-    portal_url = (portal_public_base() + url_for("client_portal", token=ensure_portal_token(cid))) if request.args.get("portal") else None
+    portal_url = (public_base() + url_for("client_portal", token=ensure_portal_token(cid))) if request.args.get("portal") else None
     paid = float(db().execute("SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN orders o ON o.id=p.order_id "
                               "WHERE o.client_id=?", (cid,)).fetchone()[0] or 0)
     amount = sum(float(o["amount"] or 0) for o in orders)
@@ -6001,7 +6002,7 @@ def order(oid):
                   portfolio=[x for x in files if x["kind"] == "portfolio"],
                   results=[x for x in files if x["kind"] == "result"], can_delete_result=is_mgr() or o["status"] != "Выполнен",
                   tasks=_tasks, task_files_map={t["id"]: task_files(t["id"]) for t in _tasks}, fsig=files_signature(oid),
-                  share_url=url_for("client_view", token=ensure_share_token(oid), _external=True),
+                  share_url=public_base() + url_for("client_view", token=ensure_share_token(oid)),
                   paid=order_paid(oid), payments=db().execute("SELECT * FROM payments WHERE order_id=? ORDER BY id DESC", (oid,)).fetchall(),
                   seconds=order_seconds(oid), rate=hourly_rate(),
                   anns=db().execute("SELECT a.*, f.name fname FROM annotations a JOIN files f ON f.id=a.file_id WHERE a.order_id=? ORDER BY a.id", (oid,)).fetchall(),
@@ -7416,11 +7417,11 @@ def portal_state(c):
 
 _PUBLIC_BASE_CACHE = {"url": "", "at": 0.0}
 
-def portal_public_base():
-    """Адрес программы для ссылки с телефона.
+def public_base():
+    """Адрес программы для ссылок клиенту (с телефона и из интернета).
 
-    Если карточку или QR открыли на компьютере (127.0.0.1), берём адрес HTTPS-туннеля,
-    иначе ссылка с телефона не откроется. Если туннель не включён — текущий адрес."""
+    Если страницу открыли на компьютере (127.0.0.1), берём адрес HTTPS-туннеля,
+    иначе ссылка у клиента не откроется. Если туннель не включён — текущий адрес."""
     host = (request.host or "").split(":")[0].lower()
     if host in ("127.0.0.1", "localhost") and not app.config.get("TESTING"):
         with _TUNNEL_LOCK:
@@ -7463,7 +7464,7 @@ def client_portal_qr(cid):
     """QR-код ссылки кабинета, чтобы клиент открыл программу на телефоне."""
     get_client(cid)
     tok = ensure_portal_token(cid)
-    data = qr_png(portal_public_base() + url_for("client_portal", token=tok))
+    data = qr_png(public_base() + url_for("client_portal", token=tok))
     if not data: abort(404)
     resp = send_file(io.BytesIO(data), mimetype="image/png")
     resp.headers["Cache-Control"] = "no-store"
@@ -9053,7 +9054,7 @@ def client_tg_start(msg):
         return True
     db().execute("INSERT OR IGNORE INTO client_tg_links(order_id,client_id,chat_id,created) VALUES(?,?,?,?)",
                  (oid, o["client_id"], chat, iso_now())); db().commit()
-    link = url_for("client_view", token=ensure_share_token(oid), _external=True)
+    link = public_base() + url_for("client_view", token=ensure_share_token(oid))
     telegram_send(chat, f"Здравствуйте! Вы подключены к заказу №{oid} «{o['title']}». "
                         f"Сюда будут приходить сообщения о его статусе. Файлы и согласование: {link}")
     audit("tg_link", "order", oid, note=f"чат {chat}")
@@ -9100,7 +9101,7 @@ def _fill_tpl(t, vals):
 
 def message_templates(o):
     """Готовые тексты для клиента. Меняются в Настройки → Шаблоны сообщений."""
-    link = url_for("client_view", token=ensure_share_token(o["id"]), _external=True)
+    link = public_base() + url_for("client_view", token=ensure_share_token(o["id"]))
     cl = get_client(o["client_id"]) if o["client_id"] else None
     hi = (cl["name"] if cl else (o["client"] or "")) or "Здравствуйте"
     vals = {"id": o["id"], "title": o["title"], "link": link, "hi": hi,
@@ -9864,7 +9865,7 @@ def pay_yk_start(token):
         return simple_page("Оплата", "<p>Заказ уже оплачен. Спасибо!</p>")
     if not rate_limit("pay_yk", 15, 600):
         return simple_page("Оплата", "<p>Слишком много попыток. Попробуйте позже.</p>")
-    back = url_for("pay_page", token=token, _external=True) + "?check=1"
+    back = public_base() + url_for("pay_page", token=token) + "?check=1"
     try:
         url, _pid = yk_create_payment(o, amount, back)
     except Exception as e:

@@ -956,7 +956,7 @@ b.onclick=async()=>{const r=await window.pywebview.api.pick_folder();if(r)docume
     <label class="chk"><input type="checkbox" name="clear_imap_pass"> Удалить сохранённый пароль IMAP</label>
     <label>Папка облачной копии снимков (полный путь)</label><input name="BACKUP_CLOUD_DIR" value="{{ st.get('BACKUP_CLOUD_DIR','') }}" placeholder="D:/Backup/Заказы">
     <h2 style="margin-top:18px">Онлайн-оплата (ЮKassa)</h2>
-    <p class="mute">Если заполнено, клиент платит картой прямо на странице оплаты, а панель сама добавляет платёж в заказ после подтверждения ЮKassa. Данные: личный кабинет ЮKassa → Интеграция → Ключи API. Адрес уведомлений (webhook): <code>{{ url_for('yk_callback', _external=True) }}</code>, события payment.succeeded и payment.canceled.</p>
+    <p class="mute">Если заполнено, клиент платит картой прямо на странице оплаты, а панель сама добавляет платёж в заказ после подтверждения ЮKassa. Данные: личный кабинет ЮKassa → Интеграция → Ключи API. Адрес уведомлений (webhook): <code>{{ yk_webhook or url_for('yk_callback') }}</code>, события payment.succeeded и payment.canceled.</p>
     <div class="row"><div><label>ЮKassa: shopId</label><input name="YOOKASSA_SHOP_ID" value="{{ st.get('YOOKASSA_SHOP_ID','') }}" placeholder="123456"></div>
       <div><label>ЮKassa: секретный ключ</label><input type="password" name="YOOKASSA_SECRET_KEY" value="" placeholder="{{ 'сохранён' if st.get('YOOKASSA_SECRET_KEY') else 'не задан' }}"></div></div>
     <label class="chk"><input type="checkbox" name="clear_yookassa_key"> Удалить сохранённый ключ ЮKassa</label>

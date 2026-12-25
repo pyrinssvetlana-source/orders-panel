@@ -338,6 +338,19 @@ class ClientCabinetTests(unittest.TestCase):
         html = self.client.get(f"/client/{cid}?portal=1").get_data(as_text=True)
         self.assertIn("http://localhost/c/", html)
 
+    def test_public_links_use_base_host(self):
+        cid = self._client("Клиент ссылок 2")
+        self._portal(cid)
+        oid = self._order("Заказ ссылок", client_id=cid, client="Клиент ссылок 2", amount=100)
+        html = self.client.get(f"/order/{oid}").get_data(as_text=True)
+        self.assertIn("http://localhost/s/", html)
+        self.assertNotIn("http://127.0.0.1", html)
+        with appmod.app.test_request_context("/"):
+            texts = appmod.message_templates(appmod.get_order(oid))
+        self.assertIn("http://localhost/s/", " ".join(texts.values()))
+        html = self.client.get("/settings/notifications").get_data(as_text=True)
+        self.assertIn("http://localhost/pay/yookassa/callback", html)
+
     # --- ссылка для менеджера ---
     def test_client_card_shows_qr_code(self):
         cid = self._client("Клиент QR")
