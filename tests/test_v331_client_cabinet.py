@@ -136,6 +136,10 @@ class ClientCabinetTests(unittest.TestCase):
         self.assertIn(f"/c/{portal}", data["start_url"])
         self.assertEqual(data["id"], data["start_url"])
         self.assertEqual(data["scope"], data["start_url"])
+        self.assertTrue(data["name"] == "Личный кабинет" or data["name"].endswith(" — Личный кабинет"))
+        self.assertTrue(data["short_name"])
+        self.assertEqual(data["display_override"], ["standalone"])
+        self.assertTrue(data["description"])
         self.assertEqual(self.client.get("/c/нет-такого/manifest.webmanifest").status_code, 404)
         # служебный скрипт и кнопка установки на телефон
         r = self.client.get(f"/c/{portal}/sw.js")
@@ -143,6 +147,7 @@ class ClientCabinetTests(unittest.TestCase):
         self.assertIn("javascript", r.mimetype)
         self.assertEqual(r.headers.get("Service-Worker-Allowed"), f"/c/{portal}")
         self.assertIn("fetch", r.get_data(as_text=True))
+        self.assertIn("Нет связи", r.get_data(as_text=True))
         self.assertEqual(self.client.get("/c/нет-такого/sw.js").status_code, 404)
         html = self.client.get(f"/c/{portal}").get_data(as_text=True)
         self.assertIn("Установить на телефон", html)
@@ -156,6 +161,8 @@ class ClientCabinetTests(unittest.TestCase):
         oid = self._order("Заказ SW", client_id=cid2, client="Клиент SW", amount=100)
         html = self.client.get(f"/c/{portal2}/order/{oid}").get_data(as_text=True)
         self.assertIn(f"/c/{portal2}/sw.js", html)
+        self.assertIn("manifest.webmanifest", html)
+        self.assertIn("apple-touch-icon", html)
 
     # --- безопасность ---
     def test_cabinet_other_client_order_is_closed(self):
@@ -271,11 +278,14 @@ class ClientCabinetTests(unittest.TestCase):
         with appmod.app.app_context():
             pt = appmod.db().execute("SELECT pay_token FROM orders WHERE id=?", (oid,)).fetchone()[0]
         self.assertTrue(pt)
-        self.assertEqual(r.headers["Location"], f"/pay/{pt}")
+        self.assertTrue(r.headers["Location"].startswith(f"/pay/{pt}"))
         page = self.client.get(f"/pay/{pt}")
         self.assertEqual(page.status_code, 200)
-        self.assertIn("К оплате", page.get_data(as_text=True))
-        self.assertIn("1 000,00", page.get_data(as_text=True))
+        html = page.get_data(as_text=True)
+        self.assertIn("К оплате", html)
+        self.assertIn("1 000,00", html)
+        self.assertIn("Вернуться в личный кабинет", html)
+        self.assertIn(f"/c/{portal}", html)
         # заказ уже оплачен — кнопка ведёт обратно в кабинет
         self._payment(oid, 1000)
         r = self.client.get(f"/c/{portal}/order/{oid}/pay", follow_redirects=True)
@@ -289,6 +299,44 @@ class ClientCabinetTests(unittest.TestCase):
         html = self.client.get(f"/c/{portal}/order/{oid}").get_data(as_text=True)
         self.assertNotIn(f"/c/{portal}/order/{oid}/pay", html)
         self.assertIn("Заказ оплачен", html)
+
+    def test_cabinet_pending_review_counter(self):
+        cid = self._client("Клиент проверки")
+        portal = self._portal(cid)
+        oid = self._order("Заказ проверки", client_id=cid, client="Клиент проверки", amount=100)
+        fid = self._file(oid, "result", "вариант.png", b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+        self._file(oid, "result", "старый.png", b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+        html = self.client.get(f"/c/{portal}").get_data(as_text=True)
+        self.assertIn("Ждут вашего одобрения: 2", html)
+        html = self.client.get(f"/c/{portal}/order/{oid}").get_data(as_text=True)
+        self.assertIn("ждут вашего решения: 2", html)
+        self.assertIn("Отклонить файл?", html)
+        self.assertIn("p-scroll", html)
+        # после одобрения счётчик уменьшается
+        self.client.post(f"/c/{portal}/order/{oid}/file/{fid}/approve")
+        html = self.client.get(f"/c/{portal}").get_data(as_text=True)
+        self.assertIn("Ждут вашего одобрения: 1", html)
+
+    def test_pay_page_has_cabinet_link_only_when_portal_works(self):
+        cid = self._client("Клиент оплаты 2")
+        portal = self._portal(cid)
+        oid = self._order("Заказ оплаты 2", client_id=cid, client="Клиент оплаты 2", amount=500)
+        with appmod.app.app_context():
+            o = appmod.db().execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+            pt = appmod.ensure_pay_token(o)
+        html = self.client.get(f"/pay/{pt}").get_data(as_text=True)
+        self.assertIn(f"/c/{portal}", html)
+        old = (date.today() - timedelta(days=400)).strftime("%Y-%m-%d %H:%M:%S")
+        with appmod.app.app_context():
+            appmod.db().execute("UPDATE clients SET portal_token_at=? WHERE id=?", (old, cid)); appmod.db().commit()
+        html = self.client.get(f"/pay/{pt}").get_data(as_text=True)
+        self.assertNotIn("Вернуться в личный кабинет", html)
+
+    def test_cabinet_links_use_request_host_in_tests(self):
+        cid = self._client("Клиент ссылки")
+        self._portal(cid)
+        html = self.client.get(f"/client/{cid}?portal=1").get_data(as_text=True)
+        self.assertIn("http://localhost/c/", html)
 
     # --- ссылка для менеджера ---
     def test_client_card_shows_qr_code(self):

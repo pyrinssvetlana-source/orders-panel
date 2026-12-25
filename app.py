@@ -137,7 +137,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.31.1"
+APP_VERSION = "3.31.2"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 10                                    # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -5604,7 +5604,7 @@ def client(cid):
     clean_photos()
     c = get_client(cid)
     orders = db().execute("SELECT * FROM orders WHERE client_id=? ORDER BY id DESC", (cid,)).fetchall()
-    portal_url = url_for("client_portal", token=ensure_portal_token(cid), _external=True) if request.args.get("portal") else None
+    portal_url = (portal_public_base() + url_for("client_portal", token=ensure_portal_token(cid))) if request.args.get("portal") else None
     paid = float(db().execute("SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN orders o ON o.id=p.order_id "
                               "WHERE o.client_id=?", (cid,)).fetchone()[0] or 0)
     amount = sum(float(o["amount"] or 0) for o in orders)
@@ -7414,6 +7414,28 @@ def portal_state(c):
     if until and until < date.today(): return "expired"
     return "ok"
 
+_PUBLIC_BASE_CACHE = {"url": "", "at": 0.0}
+
+def portal_public_base():
+    """Адрес программы для ссылки с телефона.
+
+    Если карточку или QR открыли на компьютере (127.0.0.1), берём адрес HTTPS-туннеля,
+    иначе ссылка с телефона не откроется. Если туннель не включён — текущий адрес."""
+    host = (request.host or "").split(":")[0].lower()
+    if host in ("127.0.0.1", "localhost") and not app.config.get("TESTING"):
+        with _TUNNEL_LOCK:
+            proc, url = _TUNNEL["proc"], _TUNNEL["url"]
+        if proc is not None and proc.poll() is None and url:
+            return url.rstrip("/")
+        now = time.time()
+        if _PUBLIC_BASE_CACHE["url"] and now - _PUBLIC_BASE_CACHE["at"] < 60:
+            return _PUBLIC_BASE_CACHE["url"]
+        d = tunnel_file_read()
+        if d and _tunnel_url_ok_bg(d["url"], 3):
+            _PUBLIC_BASE_CACHE.update(url=d["url"].rstrip("/"), at=now)
+            return _PUBLIC_BASE_CACHE["url"]
+    return request.url_root.rstrip("/")
+
 def ensure_portal_token(cid, refresh=False):
     c = get_client(cid)
     tok = c["portal_token"]
@@ -7441,7 +7463,7 @@ def client_portal_qr(cid):
     """QR-код ссылки кабинета, чтобы клиент открыл программу на телефоне."""
     get_client(cid)
     tok = ensure_portal_token(cid)
-    data = qr_png(url_for("client_portal", token=tok, _external=True))
+    data = qr_png(portal_public_base() + url_for("client_portal", token=tok))
     if not data: abort(404)
     resp = send_file(io.BytesIO(data), mimetype="image/png")
     resp.headers["Cache-Control"] = "no-store"
@@ -7502,8 +7524,14 @@ textarea{resize:vertical}
 """
 
 PORTAL_HOME_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0f766e">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="{{ studio }}">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="manifest" href="{{ url_for('client_portal_manifest', token=token) }}">
 <title>{{ studio }} — Личный кабинет</title><style>{{ css|safe }}</style></head><body>
 <header class="p-top"><div class="p-shell"><h1>{{ studio }}</h1><span class="p-sub">Личный кабинет · {{ c.name }}</span></div></header>
@@ -7525,7 +7553,7 @@ PORTAL_HOME_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8"
     <div class="p-stat"><span>Оплачено</span><b>{{ o.paid|money }}</b></div>
     <div class="p-stat"><span>Остаток</span><b>{{ o.debt|money }}</b></div>
   </div>
-  <p class="p-meta" style="margin-top:8px">Готовые работы: {{ o.results }} · Сообщений: {{ o.msgs }}{% if o.last_msg %} · {{ o.last_msg }}{% endif %}</p>
+  <p class="p-meta" style="margin-top:8px">Готовые работы: {{ o.results }}{% if o.pending %} · <span class="p-badge pending">Ждут вашего одобрения: {{ o.pending }}</span>{% endif %} · Сообщений: {{ o.msgs }}{% if o.last_msg %} · {{ o.last_msg }}{% endif %}</p>
   <div class="p-row">
     <a class="p-btn" href="{{ url_for('portal_order', token=token, oid=o.id) }}">Открыть заказ</a>
     {% if o.debt > 0 %}<a class="p-btn ghost" href="{{ url_for('portal_pay', token=token, oid=o.id) }}">Оплатить</a>{% endif %}
@@ -7558,13 +7586,21 @@ PORTAL_HOME_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8"
   window.addEventListener('appinstalled', function(){ if(btn) btn.hidden=true; if(box) box.hidden=true; });
   if(!standalone && /iphone|ipad|ipod/i.test(navigator.userAgent) && hint){ if(box) box.hidden=false; hint.hidden=false; }
   if('serviceWorker' in navigator){ navigator.serviceWorker.register({{ sw_url|tojson }}, {scope: {{ sw_scope|tojson }}}).catch(function(){}); }
+  setInterval(function(){ if(document.visibilityState !== 'visible') return; location.reload(); }, 60000);
 })();
 </script>
 </body></html>"""
 
 PORTAL_ORDER_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0f766e">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="{{ studio }}">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="manifest" href="{{ url_for('client_portal_manifest', token=token) }}">
 <title>Заказ №{{ o.id }} — {{ studio }}</title><style>{{ css|safe }}</style></head><body>
 <header class="p-top"><div class="p-shell"><h1>Заказ №{{ o.id }}</h1><span class="p-sub"><a href="{{ url_for('client_portal', token=token) }}">← В личный кабинет</a></span></div></header>
 <div class="p-shell">
@@ -7591,7 +7627,7 @@ PORTAL_ORDER_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8
   <p class="p-meta" style="border-top:1px solid #e2e8f0;padding-top:6px;margin-top:8px">Итого: <b style="color:#0f172a">{{ quote_total|money }}</b>{% if quote_disc %} · скидка {{ quote_disc|round(2) }}%{% endif %}</p>
 </div>
 {% endif %}
-<h2 style="font-size:17px;margin:18px 6px 0" id="files">Готовые работы</h2>
+<h2 style="font-size:17px;margin:18px 6px 0" id="files">Готовые работы{% if pending_n %} <span class="p-badge pending">ждут вашего решения: {{ pending_n }}</span>{% endif %}</h2>
 {% if results %}
 <div class="p-card">
 {% for f in results %}{% set ap = f.approval or 'pending' %}{% set is_img = f.name.lower().endswith(('.jpg','.jpeg','.png','.webp','.gif','.bmp')) %}
@@ -7602,7 +7638,7 @@ PORTAL_ORDER_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8
   {% if ap == 'pending' and not o.archived %}
   <div class="p-row">
     <form method="post" action="{{ url_for('portal_file_approve', token=token, oid=o.id, fid=f.id) }}"><button class="p-btn small">✓ Одобрить</button></form>
-    <form method="post" action="{{ url_for('portal_file_reject', token=token, oid=o.id, fid=f.id) }}"><button class="p-btn small ghost">✗ Отклонить</button></form>
+    <form method="post" action="{{ url_for('portal_file_reject', token=token, oid=o.id, fid=f.id) }}" onsubmit="return confirm('Отклонить файл? Напишите, что поправить, в замечании или в чате.')"><button class="p-btn small ghost">✗ Отклонить</button></form>
   </div>{% endif %}
   {% if is_img %}
   <div class="p-preview">
@@ -7653,6 +7689,21 @@ document.querySelectorAll('.p-preview').forEach(function(box){
 });
 </script>
 <script>
+(function(){
+  var chat = document.querySelector('.p-chat');
+  if(chat) chat.scrollTop = chat.scrollHeight;
+  try { var y = sessionStorage.getItem('p-scroll'); if(y !== null){ sessionStorage.removeItem('p-scroll'); window.scrollTo(0, +y); } } catch(e){}
+  var dirty = false, last = Date.now();
+  document.addEventListener('input', function(){ dirty = true; last = Date.now(); });
+  document.addEventListener('focusin', function(){ last = Date.now(); });
+  setInterval(function(){
+    if(document.visibilityState !== 'visible') return;
+    if(dirty || Date.now() - last < 90000) return;
+    if(document.querySelector('textarea:focus,input:focus')) return;
+    try { sessionStorage.setItem('p-scroll', String(window.scrollY)); } catch(e){}
+    location.reload();
+  }, 30000);
+})();
 if('serviceWorker' in navigator){ navigator.serviceWorker.register({{ sw_url|tojson }}, {scope: {{ sw_scope|tojson }}}).catch(function(){}); }
 </script>
 </body></html>"""
@@ -7665,7 +7716,12 @@ def portal_client_or_404(token):
     return c
 
 def portal_expired():
-    return simple_page("Ссылка устарела", "<p>Срок ссылки на личный кабинет истёк. Попросите студию прислать новую.</p>")
+    info = company_info()
+    contacts = " · ".join(x for x in (info.get("phone") or "", info.get("email") or "") if x)
+    contact_html = f"<p>Свяжитесь со студией: {_html.escape(contacts)}</p>" if contacts else ""
+    return simple_page("Ссылка устарела",
+                       "<p>Срок ссылки на личный кабинет истёк. Попросите студию прислать новую.</p>"
+                       f"{contact_html}")
 
 def portal_log(c, action, oid=None):
     try:
@@ -7692,7 +7748,14 @@ def portal_file_path(o, fid):
     if order_base(o).resolve() not in p.parents: abort(404)
     return r, p
 
-PORTAL_SW_JS = """const CACHE='client-portal-v1';
+PORTAL_SW_JS = """const CACHE='client-portal-v2';
+var OFFLINE = '<!doctype html><html lang="ru"><head><meta charset="utf-8">' +
+  '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Нет связи</title>' +
+  '<style>body{font-family:system-ui,-apple-system,sans-serif;background:#f1f5f4;color:#0f172a;' +
+  'text-align:center;padding:48px 20px;line-height:1.5}a{display:inline-block;margin-top:14px;' +
+  'padding:10px 20px;background:#0f766e;color:#fff;border-radius:10px;text-decoration:none;font-weight:600}' +
+  '</style></head><body><h2>Нет связи</h2><p>Проверьте интернет и попробуйте снова.</p>' +
+  '<a href="">Обновить</a></body></html>';
 self.addEventListener('install', function(){ self.skipWaiting(); });
 self.addEventListener('activate', function(e){ e.waitUntil(self.clients.claim()); });
 self.addEventListener('fetch', function(e){
@@ -7700,6 +7763,7 @@ self.addEventListener('fetch', function(e){
   if (r.method !== 'GET') return;
   try { if (new URL(r.url).origin !== self.location.origin) return; } catch (err) { return; }
   e.respondWith(fetch(r).catch(function(){
+    if (r.mode === 'navigate') return new Response(OFFLINE, {status: 503, headers: {'Content-Type': 'text/html; charset=utf-8'}});
     return new Response('Нет связи. Проверьте интернет и обновите страницу.',
       {status: 503, headers: {'Content-Type': 'text/plain; charset=utf-8'}});
   }));
@@ -7720,12 +7784,16 @@ def client_portal_manifest(token):
     """Манифест, чтобы кабинет устанавливался на телефон как приложение."""
     portal_client_or_404(token)
     from flask import jsonify
+    studio = (company_info().get("name") or "").strip()
     return jsonify({
         "id": url_for("client_portal", token=token),
-        "name": "Личный кабинет", "short_name": "Кабинет", "lang": "ru",
+        "name": f"{studio} — Личный кабинет" if studio else "Личный кабинет",
+        "short_name": (studio[:12].strip() or "Кабинет") if studio else "Кабинет",
+        "description": "Заказы, оплата, сообщения и готовые работы", "lang": "ru",
         "start_url": url_for("client_portal", token=token),
         "scope": url_for("client_portal", token=token),
-        "display": "standalone", "background_color": "#f1f5f4", "theme_color": "#0f766e",
+        "display": "standalone", "display_override": ["standalone"],
+        "background_color": "#f1f5f4", "theme_color": "#0f766e",
         "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
                   {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}],
     })
@@ -7748,9 +7816,11 @@ def client_portal(token):
         last_txt = ""
         if last:
             last_txt = ("Вы: " if last["author_type"] == "client" else "Студия: ") + (last["text"] or "").replace("\n", " ")[:80]
+        pend_n = db().execute("SELECT COUNT(*) FROM files WHERE order_id=? AND kind='result' "
+                              "AND (approval IS NULL OR approval='' OR approval='pending')", (o["id"],)).fetchone()[0]
         cards.append({"id": o["id"], "title": o["title"], "status": o["status"] or "", "deadline": o["deadline"],
                       "amount": float(o["amount"] or 0), "paid": order_paid(o["id"]), "debt": order_debt(o),
-                      "results": res_n, "msgs": msg_n, "last_msg": last_txt})
+                      "results": res_n, "pending": pend_n, "msgs": msg_n, "last_msg": last_txt})
     recent = db().execute(
         "SELECT m.*, o.title AS otitle FROM messages m JOIN orders o ON o.id=m.order_id "
         "WHERE o.client_id=? AND o.archived=0 ORDER BY m.id DESC LIMIT 6", (c["id"],)).fetchall()
@@ -7787,8 +7857,10 @@ def portal_order(token, oid):
                     "qty_text": (f"{float(i['qty'] or 0):g}" if float(i["qty"] or 0) != 1 else ""),
                     "sum": float(i["qty"] or 0) * float(i["price"] or 0)} for i in items]
     studio = company_info().get("name") or "Студия"
+    pending_n = sum(1 for f in results if (f["approval"] or "pending") == "pending")
     return render_template_string(PORTAL_ORDER_HTML, token=token, c=c, o=o, amount=amount, paid=paid, debt=debt,
                                   results=results, materials=materials, msgs=msgs, amap=amap, payments=payments,
+                                  pending_n=pending_n,
                                   quote_items=quote_items, quote_total=qtotal, quote_disc=qdisc,
                                   studio=studio, css=PORTAL_CSS,
                                   sw_url=url_for("client_portal_sw", token=token),
@@ -7805,7 +7877,7 @@ def portal_pay(token, oid):
         return redirect(url_for("portal_order", token=token, oid=oid))
     pt = ensure_pay_token(o)
     portal_log(c, "portal_pay", oid)
-    return redirect(url_for("pay_page", token=pt))
+    return redirect(url_for("pay_page", token=pt, cabinet=1))
 
 @app.route("/c/<token>/order/<int:oid>/message", methods=["POST"])
 def portal_message(token, oid):
@@ -9811,6 +9883,14 @@ def order_pay_check(oid):
     else: flash("Новых подтверждённых онлайн-платежей нет")
     return redirect(url_for("order", oid=oid) + "#paybox-" + str(oid))
 
+def pay_cabinet_link(o):
+    """Ссылка «Вернуться в личный кабинет» для страницы оплаты, если кабинет у клиента есть."""
+    if not o["client_id"]: return ""
+    c = db().execute("SELECT * FROM clients WHERE id=?", (o["client_id"],)).fetchone()
+    if not c or portal_state(c) != "ok": return ""
+    return (f"<p style='text-align:center;margin-top:18px'>"
+            f"<a href='{url_for('client_portal', token=c['portal_token'])}'>&larr; Вернуться в личный кабинет</a></p>")
+
 @app.route("/pay/<token>")
 def pay_page(token):
     o = db().execute("SELECT * FROM orders WHERE pay_token=?", (token,)).fetchone() or abort(404)
@@ -9846,6 +9926,7 @@ def pay_page(token):
     body += (f"<form method='post' action='{url_for('pay_report', token=token)}'>"
              f"<button>Я оплатил(а) {money(amount)}</button></form>"
              "<p class='mute'>Студия получит уведомление и подтвердит платёж.</p>")
+    body += pay_cabinet_link(o)
     css = ("body{max-width:560px}.paybtn{display:inline-block;padding:12px 22px;background:#0f766e;color:#fff;"
            "border-radius:10px;text-decoration:none;font-weight:600}form{margin:18px 0}")
     return simple_page("Оплата заказа", body, css)
@@ -9874,7 +9955,7 @@ def pay_report(token):
         push(f"💳 Клиент сообщил об оплате {money(amount)} по заказу №{o['id']} «{o['title']}»")
     log_share(o, "pay_report", o["pay_token"])
     return simple_page("Спасибо", f"<p>Спасибо! Мы получили сообщение об оплате {money(amount)}. "
-                                    f"Студия свяжется с вами, если понадобится уточнение.</p>")
+                                    f"Студия свяжется с вами, если понадобится уточнение.</p>" + pay_cabinet_link(o))
 
 # --- акт и акт сверки ---
 def act_number(o):
