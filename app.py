@@ -137,7 +137,7 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.30.0"
+APP_VERSION = "3.31.0"
 APP_STARTED = datetime.now()
 SCHEMA_VERSION = 10                                    # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
@@ -7435,30 +7435,424 @@ def client_portal_create(cid):
     flash("Ссылка кабинета обновлена. Старая ссылка больше не действует.")
     return redirect(url_for("client", cid=cid, portal=1))
 
-@app.route("/c/<token>")
-def client_portal(token):
-    c = db().execute("SELECT * FROM clients WHERE portal_token=?", (token,)).fetchone()
+@app.route("/client/<int:cid>/portal/qr.png")
+@manager_only
+def client_portal_qr(cid):
+    """QR-код ссылки кабинета, чтобы клиент открыл программу на телефоне."""
+    get_client(cid)
+    tok = ensure_portal_token(cid)
+    data = qr_png(url_for("client_portal", token=tok, _external=True))
+    if not data: abort(404)
+    resp = send_file(io.BytesIO(data), mimetype="image/png")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+# --- личный кабинет клиента: веб-программа для телефона и компьютера ---
+PORTAL_CSS = """
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;color:#0f172a;background:#f1f5f4;line-height:1.5}
+a{color:#0f766e}
+.p-shell{max-width:860px;margin:0 auto;padding:0 14px 40px}
+.p-top{background:#0f766e;color:#fff;padding:16px 0 18px;margin-bottom:14px}
+.p-top .p-shell{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;justify-content:space-between}
+.p-top h1{font-size:20px;margin:0;color:#fff}
+.p-sub{font-size:13px;opacity:.9}
+.p-sub a{color:#fff}
+.p-card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:14px 16px;margin:12px 0;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+.p-order h2{font-size:17px;margin:0 0 4px}
+.p-meta{color:#64748b;font-size:13px;margin:2px 0}
+.p-badge{display:inline-block;font-size:12px;padding:2px 10px;border-radius:999px;background:#e8f0ed;color:#0f766e;white-space:nowrap}
+.p-badge.done{background:#dcfce7;color:#166534}
+.p-badge.pending{background:#fef3c7;color:#92400e}
+.p-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
+.p-btn{display:inline-flex;align-items:center;justify-content:center;min-height:40px;padding:8px 16px;border:0;border-radius:10px;background:#0f766e;color:#fff;font:inherit;font-weight:600;text-decoration:none;cursor:pointer}
+.p-btn.ghost{background:#fff;color:#0f766e;border:1px solid #99c7bf}
+.p-btn.small{min-height:34px;padding:5px 12px;font-size:13px}
+.p-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-top:10px}
+.p-stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:8px 10px}
+.p-stat span{display:block;color:#64748b;font-size:12px}
+.p-stat b{font-size:16px}
+.p-summary{display:flex;flex-wrap:wrap;gap:12px}
+.p-summary div{flex:1 1 120px}
+.p-summary span{display:block;color:#64748b;font-size:12px}
+.p-summary b{font-size:17px}
+.p-file{border-top:1px solid #e2e8f0;padding:12px 0}
+.p-file:first-of-type{border-top:0;padding-top:2px}
+.p-fname{font-weight:600;color:#0f766e;text-decoration:none;word-break:break-word}
+.p-preview{position:relative;display:inline-block;max-width:100%;cursor:crosshair}
+.p-preview img{max-width:100%;max-height:420px;display:block;border-radius:10px;border:1px solid #e2e8f0;margin-top:8px}
+.p-dot{position:absolute;width:24px;height:24px;border-radius:50%;background:#b4472f;color:#fff;font-size:12px;display:flex;align-items:center;justify-content:center;transform:translate(-50%,-50%);box-shadow:0 0 0 2px #fff}
+.p-note{font-size:13px;background:#fdf3f0;border-left:3px solid #b4472f;padding:6px 9px;margin:6px 0;border-radius:4px}
+.p-chat{max-height:380px;overflow-y:auto;display:flex;flex-direction:column;gap:6px}
+.p-msg{padding:7px 11px;border-radius:11px;max-width:88%;font-size:14px;white-space:pre-wrap;word-break:break-word}
+.p-msg.manager{background:#e0f2f1;align-self:flex-start}
+.p-msg.client{background:#0f766e;color:#fff;align-self:flex-end}
+.p-msg .p-meta{font-size:11px;margin-bottom:2px}
+.p-msg.client .p-meta{color:#d1fae5}
+.p-noteform{margin:8px 0 0}
+input,textarea{width:100%;padding:9px 10px;border:1px solid #cbd5e1;border-radius:8px;font:inherit;background:#fff}
+textarea{resize:vertical}
+.p-form-row{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end}
+.p-form-row input{flex:1 1 180px}
+.p-empty{color:#64748b;text-align:center;padding:18px 8px}
+.p-foot{color:#64748b;font-size:12px;text-align:center;margin-top:22px}
+@media(min-width:700px){.p-top h1{font-size:23px}}
+@media print{.p-btn,.p-form-row,.p-noteform,.p-no-print{display:none!important}body{background:#fff}}
+"""
+
+PORTAL_HOME_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0f766e">
+<link rel="manifest" href="{{ url_for('client_portal_manifest', token=token) }}">
+<title>{{ studio }} — Личный кабинет</title><style>{{ css|safe }}</style></head><body>
+<header class="p-top"><div class="p-shell"><h1>{{ studio }}</h1><span class="p-sub">Личный кабинет · {{ c.name }}</span></div></header>
+<div class="p-shell">
+{% for m in get_flashed_messages() %}<div class="p-card" style="background:#fff7ed;border-color:#fed7aa">{{ m }}</div>{% endfor %}
+{% if cards %}
+<div class="p-card p-summary">
+  <div><span>Заказов</span><b>{{ cards|length }}</b></div>
+  <div><span>Сумма</span><b>{{ total|money }}</b></div>
+  <div><span>Оплачено</span><b>{{ paid|money }}</b></div>
+  <div><span>Остаток</span><b style="color:{{ '#b91c1c' if debt > 0 else '#166534' }}">{{ debt|money }}</b></div>
+</div>
+{% for o in cards %}
+<div class="p-card p-order">
+  <h2>№{{ o.id }} · {{ o.title }}</h2>
+  <p class="p-meta">Статус: <span class="p-badge {{ 'done' if o.status == 'Выполнен' else ('pending' if o.status == 'На проверке' else '') }}">{{ o.status }}</span>{% if o.deadline %} · Срок: {{ o.deadline|ru_date }}{% endif %}</p>
+  <div class="p-grid">
+    <div class="p-stat"><span>Стоимость</span><b>{{ o.amount|money }}</b></div>
+    <div class="p-stat"><span>Оплачено</span><b>{{ o.paid|money }}</b></div>
+    <div class="p-stat"><span>Остаток</span><b>{{ o.debt|money }}</b></div>
+  </div>
+  <p class="p-meta" style="margin-top:8px">Готовые работы: {{ o.results }} · Сообщений: {{ o.msgs }}{% if o.last_msg %} · {{ o.last_msg }}{% endif %}</p>
+  <div class="p-row">
+    <a class="p-btn" href="{{ url_for('portal_order', token=token, oid=o.id) }}">Открыть заказ</a>
+    {% if o.debt > 0 %}<a class="p-btn ghost" href="{{ url_for('portal_pay', token=token, oid=o.id) }}">Оплатить</a>{% endif %}
+  </div>
+</div>
+{% endfor %}
+{% if recent %}
+<div class="p-card"><h2 style="font-size:17px;margin:0 0 6px">Последние сообщения</h2>
+{% for m in recent %}<p class="p-meta" style="margin:8px 0"><b>{{ m.author_name or ('Студия' if m.author_type != 'client' else c.name) }}</b> · {{ m.created }} · заказ <a href="{{ url_for('portal_order', token=token, oid=m.order_id) }}#chat">№{{ m.order_id }} {{ m.otitle }}</a><br>{{ m.text|truncate(240) }}</p>{% endfor %}
+</div>
+{% endif %}
+{% else %}
+<div class="p-card"><p class="p-empty">Заказов пока нет.</p>
+{% if contacts %}<p class="p-meta" style="text-align:center">Свяжитесь со студией: {{ contacts }}</p>{% endif %}</div>
+{% endif %}
+<p class="p-foot">{{ studio }}{% if contacts %} · {{ contacts }}{% endif %}<br>
+Ссылка действует до {{ until_txt }}. Не передавайте её третьим лицам.</p>
+</div></body></html>"""
+
+PORTAL_ORDER_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0f766e">
+<title>Заказ №{{ o.id }} — {{ studio }}</title><style>{{ css|safe }}</style></head><body>
+<header class="p-top"><div class="p-shell"><h1>Заказ №{{ o.id }}</h1><span class="p-sub"><a href="{{ url_for('client_portal', token=token) }}">← В личный кабинет</a></span></div></header>
+<div class="p-shell">
+{% for m in get_flashed_messages() %}<div class="p-card" style="background:#fff7ed;border-color:#fed7aa">{{ m }}</div>{% endfor %}
+<div class="p-card">
+  <h2 style="font-size:19px;margin:0 0 4px">{{ o.title }}</h2>
+  <p class="p-meta">Статус: <span class="p-badge {{ 'done' if o.status == 'Выполнен' else ('pending' if o.status == 'На проверке' else '') }}">{{ o.status }}</span>{% if o.deadline %} · Срок: {{ o.deadline|ru_date }}{% endif %}{% if o.created %} · Создан: {{ o.created }}{% endif %}</p>
+  {% if o.description %}<p style="white-space:pre-wrap;margin:8px 0 0">{{ o.description }}</p>{% endif %}
+</div>
+<div class="p-card"><h2 style="font-size:17px;margin:0 0 6px">Оплата</h2>
+  <div class="p-summary">
+    <div><span>Стоимость</span><b>{{ amount|money }}</b></div>
+    <div><span>Оплачено</span><b>{{ paid|money }}</b></div>
+    <div><span>Остаток</span><b style="color:{{ '#b91c1c' if debt > 0 else '#166534' }}">{{ debt|money }}</b></div>
+  </div>
+  {% if debt > 0 %}<div class="p-row"><a class="p-btn" href="{{ url_for('portal_pay', token=token, oid=o.id) }}">Оплатить {{ debt|money }}</a></div>
+  <p class="p-meta" style="margin-top:6px">Оплата картой через ЮKassa или по ссылке студии.</p>{% elif amount > 0 %}<p class="p-meta" style="margin-top:8px;color:#166534">Заказ оплачен. Спасибо!</p>{% endif %}
+  {% if payments %}<div style="margin-top:10px"><p class="p-meta" style="margin:0 0 4px">Поступления:</p>
+  {% for p in payments %}<p class="p-meta" style="margin:2px 0">{{ p.created }} — {{ p.amount|money }}</p>{% endfor %}</div>{% endif %}
+</div>
+{% if quote_items %}
+<div class="p-card"><h2 style="font-size:17px;margin:0 0 6px">Состав работ (КП)</h2>
+  {% for q in quote_items %}<p class="p-meta" style="display:flex;justify-content:space-between;gap:10px;margin:4px 0"><span>{{ q.name }}{% if q.qty_text %} × {{ q.qty_text }}{% endif %}</span><b style="white-space:nowrap;color:#0f172a">{{ q.sum|money }}</b></p>{% endfor %}
+  <p class="p-meta" style="border-top:1px solid #e2e8f0;padding-top:6px;margin-top:8px">Итого: <b style="color:#0f172a">{{ quote_total|money }}</b>{% if quote_disc %} · скидка {{ quote_disc|round(2) }}%{% endif %}</p>
+</div>
+{% endif %}
+<h2 style="font-size:17px;margin:18px 6px 0" id="files">Готовые работы</h2>
+{% if results %}
+<div class="p-card">
+{% for f in results %}{% set ap = f.approval or 'pending' %}{% set is_img = f.name.lower().endswith(('.jpg','.jpeg','.png','.webp','.gif','.bmp')) %}
+<div class="p-file" id="file-{{ f.id }}">
+  <a class="p-fname" href="{{ url_for('portal_file', token=token, oid=o.id, fid=f.id) }}">{{ f.name }}</a>
+  <span class="p-meta">({{ (f.size or 0)//1024 }} КБ)</span>
+  <span class="p-badge {{ 'pending' if ap == 'pending' else ('done' if ap == 'approved' else '') }}" style="{{ 'background:#fee2e2;color:#991b1b' if ap == 'rejected' }}">{{ 'На проверке' if ap == 'pending' else ('Одобрено' if ap == 'approved' else 'Отклонено') }}</span>
+  {% if ap == 'pending' and not o.archived %}
+  <div class="p-row">
+    <form method="post" action="{{ url_for('portal_file_approve', token=token, oid=o.id, fid=f.id) }}"><button class="p-btn small">✓ Одобрить</button></form>
+    <form method="post" action="{{ url_for('portal_file_reject', token=token, oid=o.id, fid=f.id) }}"><button class="p-btn small ghost">✗ Отклонить</button></form>
+  </div>{% endif %}
+  {% if is_img %}
+  <div class="p-preview">
+    <img src="{{ url_for('portal_file_raw', token=token, oid=o.id, fid=f.id) }}" alt="{{ f.name }}" loading="lazy">
+    {% for a in amap.get(f.id, []) %}<span class="p-dot" style="left:{{ a.x }}%;top:{{ a.y }}%" title="{{ a.text }} — {{ a.author_name }}">{{ loop.index }}</span>{% endfor %}
+  </div>
+  <form class="p-noteform" method="post" action="{{ url_for('portal_annotate', token=token, oid=o.id, fid=f.id) }}">
+    <input type="hidden" name="x" value="50"><input type="hidden" name="y" value="50">
+    <div class="p-form-row"><input name="text" placeholder="Замечание: нажмите на макет и опишите, что поправить" required><button class="p-btn small" type="submit">Добавить</button></div>
+  </form>
+  <p class="p-meta" style="margin:4px 0 0">Нажмите на изображение, чтобы указать место замечания.</p>
+  {% endif %}
+  {% for a in amap.get(f.id, []) %}<div class="p-note"><b>{{ a.author_name or 'Клиент' }}</b> <span class="p-meta">{{ a.created }}</span><br>{{ a.text }}</div>{% endfor %}
+</div>{% endfor %}
+</div>
+{% else %}<div class="p-card"><p class="p-empty">Готовых работ пока нет.</p></div>{% endif %}
+{% if materials %}
+<h2 style="font-size:17px;margin:18px 6px 0">Материалы</h2>
+<div class="p-card">{% for f in materials %}<div class="p-file" style="display:flex;justify-content:space-between;gap:10px;align-items:center"><a class="p-fname" href="{{ url_for('portal_file', token=token, oid=o.id, fid=f.id) }}">{{ f.name }}</a><span class="p-meta" style="white-space:nowrap">{{ (f.size or 0)//1024 }} КБ</span></div>{% endfor %}</div>
+{% endif %}
+<h2 style="font-size:17px;margin:18px 6px 0" id="chat">Обсуждение</h2>
+<div class="p-card">
+  <div class="p-chat">
+  {% for m in msgs %}<div class="p-msg {{ m.author_type }}"><div class="p-meta"><b>{{ m.author_name or ('Студия' if m.author_type != 'client' else c.name) }}</b> · {{ m.created }}</div>{{ m.text }}</div>{% endfor %}
+  {% if not msgs %}<p class="p-empty" style="margin:0">Сообщений пока нет. Напишите нам.</p>{% endif %}
+  </div>
+  <form method="post" action="{{ url_for('portal_message', token=token, oid=o.id) }}" style="margin-top:10px">
+    <textarea name="text" rows="2" placeholder="Ваше сообщение..." required maxlength="2000"></textarea>
+    <div class="p-row"><button class="p-btn" type="submit">Отправить</button></div>
+  </form>
+</div>
+<p class="p-foot">{{ studio }} · <a href="{{ url_for('client_portal', token=token) }}">← В личный кабинет</a></p>
+</div>
+<script>
+document.querySelectorAll('.p-preview').forEach(function(box){
+  box.addEventListener('click',function(e){
+    var r=box.getBoundingClientRect();
+    var x=Math.max(0,Math.min(100,(e.clientX-r.left)/r.width*100));
+    var y=Math.max(0,Math.min(100,(e.clientY-r.top)/r.height*100));
+    var form=box.parentElement.querySelector('.p-noteform');
+    if(!form)return;
+    form.querySelector('input[name=x]').value=x.toFixed(1);
+    form.querySelector('input[name=y]').value=y.toFixed(1);
+    var old=box.querySelector('.p-dot.tmp');if(old)old.remove();
+    var d=document.createElement('span');d.className='p-dot tmp';d.style.left=x+'%';d.style.top=y+'%';d.textContent='+';box.appendChild(d);
+    form.querySelector('input[name=text]').focus();
+  });
+});
+</script>
+</body></html>"""
+
+def portal_client_or_404(token):
+    """Клиент по ссылке кабинета."""
+    c = db().execute("SELECT * FROM clients WHERE portal_token=? AND portal_token IS NOT NULL AND portal_token<>''",
+                     (token,)).fetchone()
     if not c: abort(404)
+    return c
+
+def portal_expired():
+    return simple_page("Ссылка устарела", "<p>Срок ссылки на личный кабинет истёк. Попросите студию прислать новую.</p>")
+
+def portal_log(c, action, oid=None):
     try:
         db().execute("INSERT INTO share_access(order_id,token,at,ip,action) VALUES(?,?,?,?,?)",
-                     (None, token, iso_now(), request.remote_addr, "portal_open")); db().commit()
+                     (oid, c["portal_token"], iso_now(), request.remote_addr, action)); db().commit()
     except sqlite3.Error:
         pass
+
+def portal_contacts():
+    info = company_info()
+    return " · ".join(x for x in (info.get("phone") or "", info.get("email") or "") if x)
+
+def portal_client_order_or_404(c, oid):
+    """Заказ из кабинета: только заказ этого клиента и не из архива."""
+    o = db().execute("SELECT * FROM orders WHERE id=? AND client_id=? AND archived=0", (oid, c["id"])).fetchone()
+    if not o: abort(404)
+    return o
+
+def portal_file_path(o, fid):
+    """Файл заказа, который видит клиент в кабинете: готовые работы и материалы."""
+    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=?", (fid, o["id"])).fetchone() or abort(404)
+    if r["kind"] not in ("result", "material"): abort(404)
+    p = (order_base(o) / KINDS[r["kind"]] / r["name"]).resolve()
+    if order_base(o).resolve() not in p.parents: abort(404)
+    return r, p
+
+@app.route("/c/<token>/manifest.webmanifest")
+def client_portal_manifest(token):
+    """Манифест, чтобы кабинет открывался с экрана телефона как приложение."""
+    portal_client_or_404(token)
+    from flask import jsonify
+    return jsonify({
+        "name": "Личный кабинет", "short_name": "Кабинет", "lang": "ru",
+        "start_url": url_for("client_portal", token=token),
+        "scope": url_for("client_portal", token=token),
+        "display": "standalone", "background_color": "#f1f5f4", "theme_color": "#0f766e",
+        "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                  {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}],
+    })
+
+@app.route("/c/<token>")
+def client_portal(token):
+    c = portal_client_or_404(token)
+    portal_log(c, "portal_open")
     if portal_state(c) == "expired":
-        return simple_page("Ссылка устарела", "<p>Срок ссылки на личный кабинет истёк. Попросите студию прислать новую.</p>")
+        return portal_expired()
     rows = db().execute("SELECT * FROM orders WHERE client_id=? AND archived=0 ORDER BY id DESC", (c["id"],)).fetchall()
-    if not rows:
-        return simple_page("Личный кабинет", f"<p class='mute'>{_html.escape(c['name'])}: заказов пока нет.</p>")
     total = sum(float(o["amount"] or 0) for o in rows)
     paid = sum(order_paid(o["id"]) for o in rows)
-    body = f"<h2>{_html.escape(c['name'])}</h2><p class='mute'>Заказов: {len(rows)} · Сумма: {money(total)} · Оплачено: {money(paid)} · Остаток: {money(total-paid)}</p>"
-    body += "<table><tr><th>№</th><th>Заказ</th><th>Статус</th><th>Срок</th><th>Сумма</th><th></th></tr>"
+    debt = max(0.0, total - paid)
+    cards = []
     for o in rows:
-        body += (f"<tr><td>{o['id']}</td><td>{_html.escape(o['title'])}</td><td>{_html.escape(o['status'])}</td>"
-                 f"<td>{_html.escape(o['deadline'] or '—')}</td><td>{money(o['amount'])}</td><td>"
-                 + (f"<a href='{url_for('client_view', token=o['share_token'])}'>Открыть</a>" if o["share_token"] else "—") + "</td></tr>")
-    body += "</table>"
-    return simple_page("Личный кабинет", body)
+        res_n = db().execute("SELECT COUNT(*) FROM files WHERE order_id=? AND kind='result'", (o["id"],)).fetchone()[0]
+        msg_n = db().execute("SELECT COUNT(*) FROM messages WHERE order_id=?", (o["id"],)).fetchone()[0]
+        last = db().execute("SELECT text, author_type FROM messages WHERE order_id=? ORDER BY id DESC LIMIT 1", (o["id"],)).fetchone()
+        last_txt = ""
+        if last:
+            last_txt = ("Вы: " if last["author_type"] == "client" else "Студия: ") + (last["text"] or "").replace("\n", " ")[:80]
+        cards.append({"id": o["id"], "title": o["title"], "status": o["status"] or "", "deadline": o["deadline"],
+                      "amount": float(o["amount"] or 0), "paid": order_paid(o["id"]), "debt": order_debt(o),
+                      "results": res_n, "msgs": msg_n, "last_msg": last_txt})
+    recent = db().execute(
+        "SELECT m.*, o.title AS otitle FROM messages m JOIN orders o ON o.id=m.order_id "
+        "WHERE o.client_id=? AND o.archived=0 ORDER BY m.id DESC LIMIT 6", (c["id"],)).fetchall()
+    studio = company_info().get("name") or "Студия"
+    until = portal_until(c)
+    until_txt = until.strftime("%d.%m.%Y") if until else "бессрочно"
+    return render_template_string(PORTAL_HOME_HTML, token=token, c=c, cards=cards, total=total, paid=paid,
+                                  debt=debt, recent=recent, studio=studio, contacts=portal_contacts(),
+                                  until_txt=until_txt, css=PORTAL_CSS)
+
+@app.route("/c/<token>/order/<int:oid>")
+def portal_order(token, oid):
+    c = portal_client_or_404(token)
+    if portal_state(c) == "expired":
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    portal_log(c, "portal_open", oid)
+    amount = float(o["amount"] or 0)
+    paid = order_paid(oid)
+    debt = order_debt(o)
+    files = db().execute("SELECT * FROM files WHERE order_id=? AND kind IN ('result','material') "
+                         "ORDER BY CASE kind WHEN 'result' THEN 0 ELSE 1 END, id DESC", (oid,)).fetchall()
+    results = [f for f in files if f["kind"] == "result"]
+    materials = [f for f in files if f["kind"] == "material"]
+    msgs = db().execute("SELECT * FROM messages WHERE order_id=? ORDER BY id ASC", (oid,)).fetchall()
+    anns = db().execute("SELECT * FROM annotations WHERE order_id=? ORDER BY id", (oid,)).fetchall()
+    amap = {}
+    for a in anns: amap.setdefault(a["file_id"], []).append(a)
+    payments = db().execute("SELECT * FROM payments WHERE order_id=? ORDER BY id DESC", (oid,)).fetchall()
+    items, base, qtotal, qdisc = quote_totals(o)
+    quote_items = [{"name": i["name"],
+                    "qty_text": (f"{float(i['qty'] or 0):g}" if float(i["qty"] or 0) != 1 else ""),
+                    "sum": float(i["qty"] or 0) * float(i["price"] or 0)} for i in items]
+    studio = company_info().get("name") or "Студия"
+    return render_template_string(PORTAL_ORDER_HTML, token=token, c=c, o=o, amount=amount, paid=paid, debt=debt,
+                                  results=results, materials=materials, msgs=msgs, amap=amap, payments=payments,
+                                  quote_items=quote_items, quote_total=qtotal, quote_disc=qdisc,
+                                  studio=studio, css=PORTAL_CSS)
+
+@app.route("/c/<token>/order/<int:oid>/pay")
+def portal_pay(token, oid):
+    c = portal_client_or_404(token)
+    if portal_state(c) == "expired":
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    if order_debt(o) <= 0:
+        flash("Заказ уже оплачен. Спасибо!")
+        return redirect(url_for("portal_order", token=token, oid=oid))
+    pt = ensure_pay_token(o)
+    portal_log(c, "portal_pay", oid)
+    return redirect(url_for("pay_page", token=pt))
+
+@app.route("/c/<token>/order/<int:oid>/message", methods=["POST"])
+def portal_message(token, oid):
+    c = portal_client_or_404(token)
+    if portal_state(c) == "expired":
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    if not rate_limit("portal_msg", 30, 600):
+        flash("Слишком много сообщений. Попробуйте через несколько минут.")
+        return redirect(url_for("portal_order", token=token, oid=oid) + "#chat")
+    text = (request.form.get("text") or "").strip()[:2000]
+    if text:
+        db().execute("INSERT INTO messages(order_id,author_type,author_name,text,created) VALUES(?,?,?,?,?)",
+                     (oid, "client", c["name"] or "Клиент", text, datetime.now().strftime("%d.%m.%Y %H:%M")))
+        db().commit(); touch(oid); mark_client_replied(oid)
+        push(f"💬 Клиент {c['name'] or ''} по заказу №{oid}: {text[:300]}".strip())
+    return redirect(url_for("portal_order", token=token, oid=oid) + "#chat")
+
+@app.route("/c/<token>/order/<int:oid>/file/<int:fid>/approve", methods=["POST"])
+def portal_file_approve(token, oid, fid):
+    c = portal_client_or_404(token)
+    if portal_state(c) == "expired":
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind IN ('result','material')",
+                     (fid, oid)).fetchone() or abort(404)
+    db().execute("UPDATE files SET approval='approved' WHERE id=?", (fid,)); db().commit(); touch(oid)
+    portal_log(c, "approve", oid)
+    push(f"✅ Клиент одобрил файл «{r['name']}» (заказ №{oid})")
+    flash("Файл одобрен. Спасибо!")
+    return redirect(url_for("portal_order", token=token, oid=oid) + f"#file-{fid}")
+
+@app.route("/c/<token>/order/<int:oid>/file/<int:fid>/reject", methods=["POST"])
+def portal_file_reject(token, oid, fid):
+    c = portal_client_or_404(token)
+    if portal_state(c) == "expired":
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind IN ('result','material')",
+                     (fid, oid)).fetchone() or abort(404)
+    db().execute("UPDATE files SET approval='rejected' WHERE id=?", (fid,)); db().commit(); touch(oid)
+    portal_log(c, "reject", oid)
+    push(f"❌ Клиент отклонил файл «{r['name']}» (заказ №{oid})")
+    flash("Файл отклонён. Напишите в замечании или в чате, что поправить.")
+    return redirect(url_for("portal_order", token=token, oid=oid) + f"#file-{fid}")
+
+@app.route("/c/<token>/order/<int:oid>/annotate/<int:fid>", methods=["POST"])
+def portal_annotate(token, oid, fid):
+    c = portal_client_or_404(token)
+    if portal_state(c) == "expired":
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    f = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind IN ('result','material')",
+                     (fid, oid)).fetchone() or abort(404)
+    if not rate_limit("portal_note", 30, 600):
+        flash("Слишком много замечаний. Попробуйте через несколько минут.")
+        return redirect(url_for("portal_order", token=token, oid=oid) + "#files")
+    text = (request.form.get("text") or "").strip()[:1000]
+    if not text:
+        flash("Напишите замечание")
+        return redirect(url_for("portal_order", token=token, oid=oid) + "#files")
+    try:
+        x = max(0.0, min(100.0, float(request.form.get("x") or 50)))
+        y = max(0.0, min(100.0, float(request.form.get("y") or 50)))
+    except ValueError:
+        x = y = 50.0
+    db().execute("INSERT INTO annotations(file_id,order_id,x,y,text,author_type,author_name,created) VALUES(?,?,?,?,?,?,?,?)",
+                 (fid, oid, x, y, text, "client", c["name"] or "Клиент", iso_now())); db().commit()
+    touch(oid)
+    portal_log(c, "annotate", oid)
+    push(f"💬 Заказ №{oid}: замечание клиента на макете «{f['name']}» — {text}")
+    flash("Замечание добавлено")
+    return redirect(url_for("portal_order", token=token, oid=oid) + "#files")
+
+@app.route("/c/<token>/order/<int:oid>/f/<int:fid>")
+def portal_file(token, oid, fid):
+    c = portal_client_or_404(token)
+    if portal_state(c) == "expired":
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    r, p = portal_file_path(o, fid)
+    if not p.is_file(): abort(404)
+    log_share(o, "download", c["portal_token"])
+    return send_file(p, as_attachment=True, download_name=r["name"])
+
+@app.route("/c/<token>/order/<int:oid>/f/<int:fid>/raw")
+def portal_file_raw(token, oid, fid):
+    c = portal_client_or_404(token)
+    if portal_state(c) == "expired":
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    r, p = portal_file_path(o, fid)
+    if p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp") or not p.is_file(): abort(404)
+    resp = send_file(p)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
 
 # --- календарь загрузки ---
 def _ics_escape(v):

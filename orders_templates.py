@@ -1347,7 +1347,8 @@ tick();
     <div class="box" style="margin-top:16px"><h2>Личный кабинет клиента</h2>
       <p class="mute">Одна постоянная ссылка: все заказы клиента, суммы и остаток.</p>
       {% if portal_url %}<input value="{{ portal_url }}" readonly onclick="this.select()" style="font-size:12px">
-      <p class="mute">Скопируйте ссылку и отправьте клиенту.</p>{% endif %}
+      <div style="margin:8px 0"><img src="{{ url_for('client_portal_qr', cid=c.id) }}" alt="QR-код ссылки кабинета" width="150" height="150" style="border:1px solid var(--line,#e2e8f0);border-radius:8px;padding:6px;background:#fff"></div>
+      <p class="mute">Скопируйте ссылку и отправьте клиенту или дайте отсканировать QR-код с телефона.</p>{% endif %}
       <form method="post" action="{{ url_for('client_portal_create', cid=c.id) }}"><button class="ghost" style="color:var(--ink)">{{ 'Показать ссылку' if not portal_url else 'Обновить ссылку' }}</button></form></div>
     <form method="post" action="{{ url_for('client_delete', cid=c.id) }}" onsubmit="return confirm('Удалить клиента?')"><button class="ghost">Удалить клиента</button></form>
     {% if merge_targets %}<form method="post" action="{{ url_for('client_merge', cid=c.id) }}" onsubmit="return confirm('Объединить клиентов? Эта карточка будет удалена, заказы и письма перейдут к выбранному клиенту.')">
