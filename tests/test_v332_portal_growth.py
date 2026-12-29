@@ -91,6 +91,21 @@ class PortalGrowthTests(unittest.TestCase):
                                 (oid, amount, "тест", "Тест", appmod.now())); appmod.db().commit()
 
     # --- вход по коду и сотрудники клиента ---
+    def test_login_page_without_studio_session(self):
+        # без входа сотрудника /c — публичная страница входа клиента, а не переход на /login
+        with self.client.session_transaction() as s:
+            s.clear()
+        r = self.client.get("/c")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Вход в личный кабинет", r.get_data(as_text=True))
+        r = self.client.post("/c", data={"code": "ZZZZZZ"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Код не подходит", r.get_data(as_text=True))
+        self.assertTrue(appmod.public_form_path("/c"))
+        self.assertFalse(appmod.public_form_path("/client/1"))
+        with self.client.session_transaction() as s:
+            s["uid"] = 1; s["epoch"] = 0
+
     def test_login_by_code_and_expired_link_access(self):
         cid = self._client("Клиент кода")
         portal = self._portal(cid)
@@ -100,7 +115,9 @@ class PortalGrowthTests(unittest.TestCase):
             code = appmod.db().execute("SELECT portal_code FROM clients WHERE id=?", (cid,)).fetchone()[0]
         self.assertTrue(code)
         self.assertIn(code, html)
-        # неверный код
+        # неверный код (без входа сотрудника в том же браузере)
+        with self.client.session_transaction() as s:
+            s.clear()
         r = self.client.post("/c", data={"code": "ZZZZZZ"})
         self.assertNotEqual(r.status_code, 302)
         self.assertIn("Код не подходит", r.get_data(as_text=True))
@@ -338,12 +355,16 @@ class PortalGrowthTests(unittest.TestCase):
         with appmod.app.app_context():
             s = appmod.db().execute("SELECT * FROM file_shares WHERE file_id=?", (fid,)).fetchone()
         self.assertTrue(s["token"])
-        self.client.post("/c/logout")
+        # получатель ссылки не входит в программу: сессия сотрудника очищена
+        with self.client.session_transaction() as sess:
+            sess.clear()
         r = self.client.get(f"/r/{s['token']}")
         self.assertEqual(r.status_code, 200)
         html = r.get_data(as_text=True)
         self.assertIn("вариант.png", html)
+        self.assertNotIn("Заказ ссылки", html)
         self.assertIn("noindex", r.headers.get("X-Robots-Tag", ""))
+        self.assertIn("no-store", r.headers.get("Cache-Control", ""))
         r = self.client.get(f"/r/{s['token']}/f")
         self.assertEqual(r.data, png)
         self.assertEqual(self.client.get(f"/r/{s['token']}/raw").data, png)
@@ -351,6 +372,53 @@ class PortalGrowthTests(unittest.TestCase):
         self.assertEqual(self.client.post(f"/c/{portal}/order/{oid}/share/{s['id']}/revoke").status_code, 302)
         self.assertEqual(self.client.get(f"/r/{s['token']}").status_code, 404)
         self.assertEqual(self.client.get(f"/r/нет-такой").status_code, 404)
+        # без сессии сотрудника
+        with self.client.session_transaction() as sess:
+            sess.clear()
+        self.assertEqual(self.client.get(f"/r/{s['token']}").status_code, 404)
+
+    # --- права: документы только у менеджера, удалённый сотрудник теряет доступ ---
+    def test_executor_cannot_upload_or_delete_documents(self):
+        cid = self._client("Клиент документов 2")
+        oid = self._order("Заказ документа 2", client_id=cid, client="Клиент документов 2", amount=100)
+        doc = self._file(oid, "document", "акт.pdf", b"%PDF-1.4 test")
+        with appmod.app.app_context():
+            db = appmod.db()
+            uid = db.execute("INSERT INTO users(username,full_name,password_hash,role) VALUES(?,?,?,?)",
+                             ("doc_test_exec", "doc_test_exec",
+                              appmod.generate_password_hash("Пароль123"), "executor")).lastrowid
+            db.execute("UPDATE orders SET assignee_id=? WHERE id=?", (uid, oid)); db.commit()
+        try:
+            with self.client.session_transaction() as s:
+                s["uid"] = uid; s["epoch"] = 0
+            r = self.client.post(f"/order/{oid}/upload/document",
+                                 data={"files": (io.BytesIO(b"%PDF"), "чёт.pdf")},
+                                 content_type="multipart/form-data")
+            self.assertEqual(r.status_code, 403)
+            self.client.post(f"/order/{oid}/files/bulk", data={"action": "delete", "ids": str(doc)})
+            with appmod.app.app_context():
+                self.assertIsNotNone(appmod.db().execute("SELECT 1 FROM files WHERE id=?", (doc,)).fetchone())
+        finally:
+            with appmod.app.app_context():
+                appmod.db().execute("DELETE FROM users WHERE id=?", (uid,)); appmod.db().commit()
+            with self.client.session_transaction() as s:
+                s["uid"] = 1; s["epoch"] = 0
+
+    def test_removed_portal_user_loses_session(self):
+        cid = self._client("Клиент удаления")
+        portal = self._portal(cid)
+        oid = self._order("Заказ удаления", client_id=cid, client="Клиент удаления", amount=100)
+        self.client.post(f"/client/{cid}/portal/users/add", data={"name": "Пётр", "role": "Менеджер"})
+        with appmod.app.app_context():
+            u = appmod.db().execute("SELECT * FROM portal_users WHERE client_id=?", (cid,)).fetchone()
+            old = (date.today() - timedelta(days=400)).strftime("%Y-%m-%d %H:%M:%S")
+            appmod.db().execute("UPDATE clients SET portal_token_at=? WHERE id=?", (old, cid)); appmod.db().commit()
+        self.client.post("/c/logout")
+        self.client.post("/c", data={"code": u["code"]})
+        self.assertEqual(self.client.get(f"/c/{portal}/order/{oid}").status_code, 200)
+        self.client.post(f"/client/{cid}/portal/users/{u['id']}/delete")
+        html = self.client.get(f"/c/{portal}/order/{oid}").get_data(as_text=True)
+        self.assertIn("Ссылка устарела", html)
 
     # --- аналитика, мессенджеры, уведомления ---
     def test_client_card_analytics_messengers_and_notifications(self):

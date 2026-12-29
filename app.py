@@ -190,6 +190,10 @@ app.jinja_env.globals["csrf_token"] = csrf_token
 # клиентские страницы и вебхуки живут без входа: их защищают токены в ссылке и лимиты
 CSRF_SAFE_PREFIX = ("/s/", "/c/", "/pay/", "/intake/", "/brief", "/login/storage")
 
+def public_form_path(path):
+    """Клиентские страницы без CSRF: вход по коду и страницы по токену в ссылке."""
+    return path == "/c" or any(path.startswith(p) for p in CSRF_SAFE_PREFIX)
+
 def csrf_field():
     t = csrf_token()
     return f'<input type="hidden" name="_csrf" value="{t}">' if t else ""
@@ -199,7 +203,7 @@ def csrf_protect():
     """Меняющие данные формы без токена отклоняются."""
     if request.method not in ("POST", "PUT", "PATCH", "DELETE"): return
     if app.config.get("TESTING"): return
-    if any(request.path.startswith(p) for p in CSRF_SAFE_PREFIX): return
+    if public_form_path(request.path): return
     if request.mimetype == "application/json":
         sent = request.headers.get("X-CSRF-Token", "")
     elif request.mimetype in ("application/x-www-form-urlencoded", "multipart/form-data"):
@@ -217,7 +221,7 @@ def csrf_inject(resp):
     if request.method != "GET" or resp.direct_passthrough: return resp
     if not (resp.mimetype or "").startswith("text/html"): return resp
     resp.headers.setdefault("Cache-Control", "no-store")
-    if any(request.path.startswith(p) for p in CSRF_SAFE_PREFIX): return resp
+    if public_form_path(request.path): return resp
     tok = csrf_token()
     if not tok: return resp
     try: html = resp.get_data(as_text=True)
@@ -1230,9 +1234,9 @@ def load_user():
     g.user = None
     if "_csrf" not in session: session["_csrf"] = secrets.token_urlsafe(24)
     if request.endpoint in ("static", "app_css", "app_js", "pwa_manifest", "pwa_sw", "pwa_icon", "pwa_offline"): return
-    if (request.path.startswith("/s/") or request.path.startswith("/brief")
-            or request.path.startswith("/c/") or request.path.startswith("/intake/")
-            or request.path.startswith("/pay/")): return
+    if (request.path == "/c" or request.path.startswith("/s/") or request.path.startswith("/r/")
+            or request.path.startswith("/brief") or request.path.startswith("/c/")
+            or request.path.startswith("/intake/") or request.path.startswith("/pay/")): return
     if db().execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
         if request.endpoint not in ("setup", "login_storage"): return redirect(url_for("setup"))
         return
@@ -1246,9 +1250,9 @@ def load_user():
         return redirect(url_for("login"))
     # проверка подписки/лицензии (в тестах отключена)
     if not app.config.get("TESTING") and request.endpoint not in LICENSE_WHITELIST \
-       and not (request.path.startswith("/s/") or request.path.startswith("/brief")
-                or request.path.startswith("/c/") or request.path.startswith("/intake/")
-                or request.path.startswith("/pay/")):
+       and not (request.path == "/c" or request.path.startswith("/s/") or request.path.startswith("/r/")
+                or request.path.startswith("/brief") or request.path.startswith("/c/")
+                or request.path.startswith("/intake/") or request.path.startswith("/pay/")):
         st, _ = license_status()
         if st == "expired":
             return redirect(url_for("activate"))
@@ -1311,7 +1315,7 @@ def readonly_guard():
         return
     if load_settings().get("READ_ONLY") != "1":
         return
-    if request.endpoint in ("owner_readonly", "login", "logout", "activate"):
+    if request.endpoint in ("owner_readonly", "login", "logout", "activate", "client_portal_login"):
         return
     abort(403)
 
@@ -3845,7 +3849,8 @@ def can_upload_kind(o, kind):
 def can_delete_file(o, f):
     if o["archived"]: return False
     if is_mgr(): return True
-    return f["kind"] != "material" and not (f["kind"] == "result" and o["status"] == "Выполнен")
+    if f["kind"] in ("material", "document"): return False
+    return not (f["kind"] == "result" and o["status"] == "Выполнен")
 
 def os_open(path, reveal=False):
     if os.name == "nt":
@@ -6383,7 +6388,7 @@ def task_new():
 @app.route("/order/<int:oid>/upload/<kind>", methods=["POST"])
 def upload(oid, kind):
     if kind not in KINDS: abort(404)
-    if kind == "material" and not is_mgr(): abort(403)
+    if kind in ("material", "document") and not is_mgr(): abort(403)
     o = get_order(oid)
     if o["archived"]: flash("Заказ в архиве. Сначала восстановите его."); return redirect(url_for("order", oid=oid))
     if kind == "result" and o["status"] == "Выполнен" and not is_mgr(): abort(403)
@@ -7522,7 +7527,10 @@ def portal_allowed(c):
     """Доступ к кабинету: ссылка действует или клиент вошёл по постоянному коду."""
     if portal_state(c) != "expired": return True
     p = portal_session()
-    return bool(p and p.get("cid") == c["id"])
+    if not p or p.get("cid") != c["id"]: return False
+    if not p.get("uid"): return True
+    return bool(db().execute("SELECT 1 FROM portal_users WHERE id=? AND client_id=? AND active=1",
+                             (p["uid"], c["id"])).fetchone())
 
 def portal_code_login(code):
     """Ищет клиента или сотрудника клиента по коду входа."""
@@ -7889,7 +7897,7 @@ PORTAL_ORDER_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8
 </div>{% endfor %}
 </div>
 {% if shares %}<div class="p-card"><h2 style="font-size:15px;margin:0 0 6px">Временные ссылки на работы</h2>
-{% for s in shares %}<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin:6px 0"><a href="{{ url_for('public_file_share', tok=s.token) }}" style="word-break:break-all;font-size:12px">{{ public_base_url }}/r/{{ s.token }}</a><form method="post" action="{{ url_for('portal_share_revoke', token=token, oid=o.id, sid=s.id) }}"><button class="p-btn small ghost">Закрыть</button></form></div>{% endfor %}</div>{% endif %}
+{% for s in shares %}<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin:6px 0"><a href="{{ public_base_url }}/r/{{ s.token }}" target="_blank" rel="noopener" style="word-break:break-all;font-size:12px">{{ public_base_url }}/r/{{ s.token }}</a><form method="post" action="{{ url_for('portal_share_revoke', token=token, oid=o.id, sid=s.id) }}"><button class="p-btn small ghost">Закрыть</button></form></div>{% endfor %}</div>{% endif %}
 {% else %}<div class="p-card"><p class="p-empty">Готовых работ пока нет.</p></div>{% endif %}
 {% if documents %}<h2 style="font-size:17px;margin:18px 6px 0" id="docs">Документы</h2>
 <div class="p-card">{% for d in documents %}<p style="margin:6px 0"><a class="p-fname" href="{{ url_for('portal_document', token=token, oid=o.id, fid=d.id) }}">📄 {{ d.name }}</a> <span class="p-meta">({{ (d.size or 0)//1024 }} КБ · {{ d.uploaded }})</span></p>{% endfor %}</div>{% endif %}
@@ -8009,12 +8017,19 @@ def portal_client_order_or_404(c, oid):
     if not o: abort(404)
     return o
 
+def _order_file_path(o, kind, name):
+    """Путь к файлу раздела заказа: файл обязан лежать внутри папки заказа."""
+    base = order_base(o).resolve()
+    p = (base / KINDS[kind] / name).resolve()
+    if base not in p.parents: abort(404)
+    return p
+
 def portal_file_path(o, fid):
-    """Файл заказа для клиента в кабинете: только готовые работы."""
-    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=?", (fid, o["id"])).fetchone() or abort(404)
-    if r["kind"] != "result": abort(404)
-    p = (order_base(o) / KINDS[r["kind"]] / r["name"]).resolve()
-    if order_base(o).resolve() not in p.parents: abort(404)
+    """Файл заказа для клиента в кабинете: только готовые работы и только существующий."""
+    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='result'",
+                     (fid, o["id"])).fetchone() or abort(404)
+    p = _order_file_path(o, "result", r["name"])
+    if not p.is_file(): abort(404)
     return r, p
 
 PORTAL_SW_JS = """const CACHE='client-portal-v2';
@@ -8125,9 +8140,7 @@ def portal_order(token, oid):
     amount = float(o["amount"] or 0)
     paid = order_paid(oid)
     debt = order_debt(o)
-    files = db().execute("SELECT * FROM files WHERE order_id=? AND kind='result' ORDER BY id DESC", (oid,)).fetchall()
-    results = files
-    materials = []
+    results = db().execute("SELECT * FROM files WHERE order_id=? AND kind='result' ORDER BY id DESC", (oid,)).fetchall()
     msgs = db().execute("SELECT * FROM messages WHERE order_id=? ORDER BY id ASC", (oid,)).fetchall()
     anns = db().execute("SELECT * FROM annotations WHERE order_id=? ORDER BY id", (oid,)).fetchall()
     amap = {}
@@ -8146,8 +8159,9 @@ def portal_order(token, oid):
         vs = db().execute("SELECT * FROM file_versions WHERE file_id=? ORDER BY version DESC", (f["id"],)).fetchall()
         if vs: versions[f["id"]] = vs
     documents = db().execute("SELECT * FROM files WHERE order_id=? AND kind='document' ORDER BY id DESC", (oid,)).fetchall()
-    shares = db().execute("SELECT * FROM file_shares WHERE order_id=? AND revoked=0 ORDER BY id DESC", (oid,)).fetchall()
-    shared_ids = {s["file_id"] for s in shares}
+    shares = db().execute("SELECT * FROM file_shares WHERE order_id=? AND revoked=0 "
+                          "AND (expires_at IS NULL OR expires_at='' OR expires_at>=?) ORDER BY id DESC",
+                          (oid, iso_now())).fetchall()
     feedback = db().execute("SELECT * FROM order_feedback WHERE order_id=? ORDER BY id DESC LIMIT 1", (oid,)).fetchone()
     # этапы заказа
     steps = [{"title": "Заказ создан", "done": True, "at": (o["created"] or "")[:16]}]
@@ -8176,7 +8190,7 @@ def portal_order(token, oid):
     return render_template_string(PORTAL_ORDER_HTML, token=token, c=c, o=o, amount=amount, paid=paid, debt=debt,
                                   results=results, msgs=msgs, amap=amap, payments=payments,
                                   pending_n=pending_n, approved_n=approved_n,
-                                  versions=versions, documents=documents, shares=shares, shared_ids=shared_ids,
+                                  versions=versions, documents=documents, shares=shares,
                                   feedback=feedback, steps=steps, progress_pct=progress_pct, next_step=next_step,
                                   quote_approved=quote_approved, quote_changed=quote_changed,
                                   quote_client_note=o["quote_client_note"] or "",
@@ -8274,7 +8288,7 @@ def portal_annotate(token, oid, fid):
     except ValueError:
         x = y = 50.0
     db().execute("INSERT INTO annotations(file_id,order_id,x,y,text,author_type,author_name,created) VALUES(?,?,?,?,?,?,?,?)",
-                 (fid, oid, x, y, text, "client", c["name"] or "Клиент", iso_now())); db().commit()
+                 (fid, oid, x, y, text, "client", portal_actor(c), iso_now())); db().commit()
     touch(oid)
     portal_log(c, "annotate", oid)
     push(f"💬 Заказ №{oid}: замечание клиента на макете «{f['name']}» — {text}")
@@ -8288,7 +8302,6 @@ def portal_file(token, oid, fid):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
     r, p = portal_file_path(o, fid)
-    if not p.is_file(): abort(404)
     log_share(o, "download", c["portal_token"])
     return send_file(p, as_attachment=True, download_name=r["name"])
 
@@ -8299,7 +8312,7 @@ def portal_file_raw(token, oid, fid):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
     r, p = portal_file_path(o, fid)
-    if p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp") or not p.is_file(): abort(404)
+    if p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"): abort(404)
     resp = send_file(p)
     resp.headers["X-Content-Type-Options"] = "nosniff"
     return resp
@@ -8332,7 +8345,7 @@ def portal_quote_approve(token, oid):
     if not portal_allowed(c):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
-    items, base, total, disc = quote_totals(o)
+    items, _base, total, _disc = quote_totals(o)
     if not items:
         flash("В заказе пока нет состава работ")
         return redirect(url_for("portal_order", token=token, oid=oid))
@@ -8425,8 +8438,7 @@ def portal_file_share(token, oid, fid):
     if not portal_allowed(c):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
-    r, p = portal_file_path(o, fid)
-    if not p.is_file(): abort(404)
+    _r, p = portal_file_path(o, fid)
     tok = secrets.token_urlsafe(12)
     exp = (datetime.now() + timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
     db().execute("INSERT INTO file_shares(token,file_id,order_id,client_id,created,expires_at,revoked) "
@@ -8459,7 +8471,7 @@ def portal_files_zip(token, oid):
     base = order_base(o).resolve()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for row in rows:
-            p = (order_base(o) / KINDS["result"] / row["name"]).resolve()
+            p = (base / KINDS["result"] / row["name"]).resolve()
             if base not in p.parents or not p.is_file(): continue
             name = row["name"]; i = 1
             while name in used:
@@ -8495,8 +8507,8 @@ def portal_document(token, oid, fid):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
     r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='document'", (fid, oid)).fetchone() or abort(404)
-    p = (order_base(o) / KINDS["document"] / r["name"]).resolve()
-    if order_base(o).resolve() not in p.parents or not p.is_file(): abort(404)
+    p = _order_file_path(o, "document", r["name"])
+    if not p.is_file(): abort(404)
     portal_log(c, "doc_download", oid)
     return send_file(p, as_attachment=True, download_name=r["name"])
 
@@ -8512,8 +8524,8 @@ def _public_share_or_404(tok):
 
 def _public_share_file(tok):
     s, o, f = _public_share_or_404(tok)
-    p = (order_base(o) / KINDS["result"] / f["name"]).resolve()
-    if order_base(o).resolve() not in p.parents or not p.is_file(): abort(404)
+    p = _order_file_path(o, "result", f["name"])
+    if not p.is_file(): abort(404)
     return s, o, f, p
 
 @app.route("/r/<tok>")
@@ -8523,7 +8535,7 @@ def public_file_share(tok):
     is_img = f["name"].lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"))
     preview = (f"<p style='text-align:center'><img src='{url_for('public_file_share_raw', tok=tok)}' "
                f"alt='{_html.escape(f['name'])}' style='max-width:100%;max-height:70vh;border-radius:10px;border:1px solid #e2e8f0'></p>") if is_img else ""
-    body = (f"<p><b>{_html.escape(studio)}</b> · заказ №{o['id']} «{_html.escape(o['title'])}»</p>"
+    body = (f"<p><b>{_html.escape(studio)}</b></p>"
             f"<p>Готовая работа: <b>{_html.escape(f['name'])}</b> ({(f['size'] or 0)//1024} КБ)</p>{preview}"
             f"<p><a class='btn' href='{url_for('public_file_share_download', tok=tok)}'>Скачать файл</a></p>"
             f"<p class='mute' style='text-align:center'>Ссылка временная. Не передавайте её третьим лицам.</p>")
@@ -8531,6 +8543,7 @@ def public_file_share(tok):
     resp = make_response(simple_page(f"Файл «{f['name']}» — {studio}", body, css))
     resp.headers["X-Robots-Tag"] = "noindex, nofollow"
     resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Cache-Control"] = "private, no-store"
     return resp
 
 @app.route("/r/<tok>/f")
@@ -8538,6 +8551,8 @@ def public_file_share_download(tok):
     s, o, f, p = _public_share_file(tok)
     resp = send_file(p, as_attachment=True, download_name=f["name"])
     resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Cache-Control"] = "private, no-store"
     return resp
 
 @app.route("/r/<tok>/raw")
@@ -8547,6 +8562,8 @@ def public_file_share_raw(tok):
     resp = send_file(p)
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Cache-Control"] = "private, no-store"
     return resp
 
 # --- календарь загрузки ---
