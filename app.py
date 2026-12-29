@@ -25,7 +25,7 @@ from contextlib import closing
 from functools import wraps
 from pathlib import Path
 from flask import (Flask, g, render_template_string, request, redirect,
-                   url_for, send_file, abort, flash, session, get_flashed_messages, Response)
+                   url_for, send_file, abort, flash, session, get_flashed_messages, Response, make_response)
 from werkzeug.security import generate_password_hash, check_password_hash
 from orders_format import human, fmt_time, fmt_date, parse_money
 import orders_backup
@@ -127,7 +127,7 @@ except OSError as e:                      # диска нет или нет пр
 DB_PATH = STORAGE_ROOT / "orders.db"
 KEY_PATH = STORAGE_ROOT / "secret.key"
 
-KINDS = {"material": "материалы", "result": "готовые_работы", "portfolio": "портфолио", "source": "исходники_портфолио"}
+KINDS = {"material": "материалы", "result": "готовые_работы", "portfolio": "портфолио", "source": "исходники_портфолио", "document": "документы"}
 
 
 
@@ -137,9 +137,9 @@ TASK_STATUSES = ["Новая", "В работу", "Выполнена", "Отм�
 ORDER_SOURCES = ["Сайт", "Телефон", "Telegram", "WhatsApp", "Рекомендация", "Повторный клиент"]
 ROLES = {"owner": "Владелец", "manager": "Менеджер", "executor": "Исполнитель", "viewer": "Наблюдатель"}
 SOON_DAYS = 2
-APP_VERSION = "3.32.0"
+APP_VERSION = "3.33.0"
 APP_STARTED = datetime.now()
-SCHEMA_VERSION = 10                                    # версия схемы БД (см. MIGRATIONS)
+SCHEMA_VERSION = 11                                    # версия схемы БД (см. MIGRATIONS)
 MIGRATIONS = {
     1: "базовая схема",
     2: "3.10: документы, деньги, безопасность",
@@ -151,6 +151,7 @@ MIGRATIONS = {
     8: "3.23: шаблоны заказов с задачами и позициями, аудит изменений",
     9: "3.25: чек-лист готовности, теги, версии КП, CRM-карточка, сводка, шаблоны документов",
     10: "3.30: онлайн-оплата, Telegram клиента, срок ссылок, проверка целостности",
+    11: "3.33: вход в кабинет по коду, сотрудники клиента, согласование КП, отзывы, документы, ссылки на работы",
 }
 SOON_ARCHIVE_DAYS = 7                                # за сколько дней показывать «Скоро в архив»
 
@@ -969,6 +970,18 @@ def init_db():
         CREATE TABLE IF NOT EXISTS client_tg_links(
             order_id INTEGER NOT NULL, client_id INTEGER, chat_id TEXT NOT NULL, created TEXT,
             PRIMARY KEY(order_id, chat_id));
+        CREATE TABLE IF NOT EXISTS portal_users(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, client_id INTEGER NOT NULL,
+            name TEXT, role TEXT, code TEXT UNIQUE, created TEXT, active INTEGER DEFAULT 1);
+        CREATE INDEX IF NOT EXISTS idx_portal_users_client ON portal_users(client_id);
+        CREATE TABLE IF NOT EXISTS order_feedback(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL,
+            client_id INTEGER, rating INTEGER, text TEXT, author TEXT, created TEXT);
+        CREATE INDEX IF NOT EXISTS idx_feedback_order ON order_feedback(order_id);
+        CREATE TABLE IF NOT EXISTS file_shares(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT UNIQUE, file_id INTEGER NOT NULL,
+            order_id INTEGER NOT NULL, client_id INTEGER, created TEXT, expires_at TEXT, revoked INTEGER DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS idx_file_shares_file ON file_shares(file_id);
         """)
         try:
             c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS orders_fts USING fts5(title, body, tokenize='unicode61')")
@@ -1018,6 +1031,12 @@ def init_db():
             c.execute("ALTER TABLE clients ADD COLUMN portal_token TEXT")
         if "portal_token_at" not in [r[1] for r in c.execute("PRAGMA table_info(clients)")]:
             c.execute("ALTER TABLE clients ADD COLUMN portal_token_at TEXT")
+        if "portal_code" not in [r[1] for r in c.execute("PRAGMA table_info(clients)")]:
+            c.execute("ALTER TABLE clients ADD COLUMN portal_code TEXT")
+        for col, typ in (("quote_client_status", "TEXT"), ("quote_client_total", "REAL"),
+                         ("quote_client_at", "TEXT"), ("quote_client_note", "TEXT")):
+            if col not in [r[1] for r in c.execute("PRAGMA table_info(orders)")]:
+                c.execute(f"ALTER TABLE orders ADD COLUMN {col} {typ}")
         c.execute("UPDATE clients SET portal_token_at=? WHERE portal_token IS NOT NULL AND portal_token<>'' "
                   "AND (portal_token_at IS NULL OR portal_token_at='')", (iso_now(),))
         if "preflight" not in [r[1] for r in c.execute("PRAGMA table_info(files)")]:
@@ -3773,7 +3792,7 @@ def agent_sample_delete(sid):
 
 
 # ---------- файлы заказа: миниатюры, просмотр, открытие, массовые действия ----------
-KIND_LABELS = {"material": "Материалы заказа", "result": "Выполненные работы", "portfolio": "Портфолио", "source": "Исходники для портфолио"}
+KIND_LABELS = {"material": "Материалы заказа", "result": "Выполненные работы", "portfolio": "Портфолио", "source": "Исходники для портфолио", "document": "Документы для клиента"}
 try:
     import fitz                                           # PyMuPDF (необязательно): миниатюры первой страницы PDF
     HAS_FITZ = True
@@ -3819,6 +3838,7 @@ def is_local(): return request.remote_addr in ("127.0.0.1", "::1")
 def can_upload_kind(o, kind):
     if o["archived"]: return False
     if kind == "material" and not is_mgr(): return False
+    if kind == "document" and not is_mgr(): return False
     if kind == "result" and o["status"] == "Выполнен" and not is_mgr(): return False
     return True
 
@@ -5649,7 +5669,11 @@ def client(cid):
                        url_for("order", oid=m["order_id"])))
     events.sort(key=lambda x: _feed_key(x[0]), reverse=True)
     merge_targets = [x for x in all_clients() if x["id"] != cid]
+    portal_code = ensure_portal_code(cid)
+    portal_users = db().execute("SELECT * FROM portal_users WHERE client_id=? ORDER BY id", (cid,)).fetchall()
+    portal_stats = portal_client_stats(cid)
     return render("client", c=c, orders=orders, portal_url=portal_url, portal_state=pstate, stats=stats,
+                  portal_code=portal_code, portal_users=portal_users, portal_stats=portal_stats,
                   timeline=events[:60], ltv=paid, repeat=len(orders) >= 2, merge_targets=merge_targets,
                   follow_due=bool((c["next_contact"] or "").strip() and c["next_contact"] <= date.today().isoformat()),
                   rec_from=date.today().replace(month=1, day=1).isoformat())
@@ -6008,7 +6032,9 @@ def order(oid):
                   materials=[x for x in files if x["kind"] == "material"],
                   sources=[x for x in files if x["kind"] == "source"], agent=agent_panel(o),
                   portfolio=[x for x in files if x["kind"] == "portfolio"],
-                  results=[x for x in files if x["kind"] == "result"], can_delete_result=is_mgr() or o["status"] != "Выполнен",
+                  results=[x for x in files if x["kind"] == "result"], documents=[x for x in files if x["kind"] == "document"],
+                  feedback=db().execute("SELECT * FROM order_feedback WHERE order_id=? ORDER BY id DESC LIMIT 1", (oid,)).fetchone(),
+                  can_delete_result=is_mgr() or o["status"] != "Выполнен",
                   tasks=_tasks, task_files_map={t["id"]: task_files(t["id"]) for t in _tasks}, fsig=files_signature(oid),
                   share_url=public_base() + url_for("client_view", token=ensure_share_token(oid)),
                   paid=order_paid(oid), payments=db().execute("SELECT * FROM payments WHERE order_id=? ORDER BY id DESC", (oid,)).fetchall(),
@@ -7456,6 +7482,99 @@ def ensure_portal_token(cid, refresh=False):
         db().execute("UPDATE clients SET portal_token_at=? WHERE id=?", (iso_now(), cid)); db().commit()
     return tok
 
+PORTAL_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+def _new_portal_code(prefix=""):
+    """Уникальный код входа в кабинет (без похожих букв и цифр)."""
+    for _ in range(30):
+        code = prefix + "".join(secrets.choice(PORTAL_CODE_ALPHABET) for _ in range(6))
+        if not db().execute("SELECT 1 FROM clients WHERE portal_code=?", (code,)).fetchone() and \
+           not db().execute("SELECT 1 FROM portal_users WHERE code=?", (code,)).fetchone():
+            return code
+    return prefix + secrets.token_hex(4).upper()
+
+def ensure_portal_code(cid):
+    """Постоянный код входа клиента: работает, даже когда срок ссылки истёк."""
+    c = get_client(cid)
+    if c["portal_code"]: return c["portal_code"]
+    code = _new_portal_code()
+    db().execute("UPDATE clients SET portal_code=? WHERE id=?", (code, cid)); db().commit()
+    return code
+
+def portal_session():
+    p = session.get("portal")
+    if isinstance(p, dict) and p.get("cid"): return p
+    return None
+
+def portal_session_client():
+    p = portal_session()
+    if not p: return None
+    return db().execute("SELECT * FROM clients WHERE id=?", (p["cid"],)).fetchone()
+
+def portal_actor(c):
+    """Имя того, кто сейчас в кабинете: клиент или его сотрудник."""
+    p = portal_session()
+    if p and p.get("cid") == c["id"]:
+        return p.get("name") or c["name"] or "Клиент"
+    return c["name"] or "Клиент"
+
+def portal_allowed(c):
+    """Доступ к кабинету: ссылка действует или клиент вошёл по постоянному коду."""
+    if portal_state(c) != "expired": return True
+    p = portal_session()
+    return bool(p and p.get("cid") == c["id"])
+
+def portal_code_login(code):
+    """Ищет клиента или сотрудника клиента по коду входа."""
+    code = (code or "").strip().upper().replace(" ", "")
+    if not code: return None
+    row = db().execute("SELECT id, name FROM clients WHERE portal_code=?", (code,)).fetchone()
+    if row: return {"cid": row["id"], "uid": 0, "name": row["name"] or "Клиент", "role": ""}
+    u = db().execute("SELECT * FROM portal_users WHERE code=? AND active=1", (code,)).fetchone()
+    if not u: return None
+    c = db().execute("SELECT * FROM clients WHERE id=?", (u["client_id"],)).fetchone()
+    if not c: return None
+    return {"cid": c["id"], "uid": u["id"], "name": u["name"] or c["name"] or "Клиент",
+            "role": u["role"] or ""}
+
+@app.route("/c", methods=["GET", "POST"])
+def client_portal_login():
+    """Вход в кабинет по постоянному коду: без истекающей ссылки."""
+    if request.method == "GET":
+        c = portal_session_client()
+        if c: return redirect(url_for("client_portal", token=ensure_portal_token(c["id"])))
+    err, code = "", ""
+    if request.method == "POST":
+        code = (request.form.get("code") or "").strip()
+        if not rate_limit("portal_login", 12, 600):
+            err = "Слишком много попыток. Попробуйте через несколько минут."
+        else:
+            rec = portal_code_login(code)
+            if rec:
+                session["portal"] = {"cid": rec["cid"], "uid": rec["uid"], "name": rec["name"]}
+                session.permanent = True
+                portal_log(get_client(rec["cid"]), "portal_login")
+                return redirect(url_for("client_portal", token=ensure_portal_token(rec["cid"])))
+            err = "Код не подходит. Проверьте код или попросите студию прислать новый."
+    studio = company_info().get("name") or "Студия"
+    contacts = portal_contacts()
+    body = (f"<p><b>{_html.escape(studio)}</b> · личный кабинет</p>"
+            f"<p>Введите код входа, который вам прислала студия. Код не истекает.</p>"
+            + (f"<p style='color:#b91c1c'>{_html.escape(err)}</p>" if err else "")
+            + f"<form method='post' action='{url_for('client_portal_login')}'>"
+              f"<label>Код входа</label><input name='code' value='{_html.escape(code)}' "
+              "autocomplete='one-time-code' autocapitalize='characters' required>"
+              "<button>Войти</button></form>"
+            + (f"<p class='mute' style='text-align:center'>Нет кода? Свяжитесь со студией: {_html.escape(contacts)}</p>" if contacts else "")
+            + "<p class='mute' style='text-align:center'>Если вы открывали ссылку из письма, просто пользуйтесь ей — вход по коду нужен, когда ссылка потерялась.</p>")
+    css = "body{max-width:480px}label{display:block;margin:12px 0 4px;color:#64748b;font-size:14px}input,button{width:100%;padding:10px;box-sizing:border-box;font:inherit}button{margin-top:14px;background:#0f766e;color:#fff;border:0;border-radius:8px;cursor:pointer;font-weight:600}form{margin:14px 0}"
+    return simple_page("Вход в личный кабинет", body, css)
+
+@app.route("/c/logout", methods=["POST"])
+def client_portal_logout():
+    session.pop("portal", None)
+    return redirect(url_for("client_portal_login"))
+
 @app.route("/client/<int:cid>/portal", methods=["POST"])
 @manager_only
 def client_portal_create(cid):
@@ -7464,6 +7583,43 @@ def client_portal_create(cid):
     ensure_portal_token(cid, refresh=True)
     audit("portal_new", "client", cid, note="выпущена новая ссылка кабинета")
     flash("Ссылка кабинета обновлена. Старая ссылка больше не действует.")
+    return redirect(url_for("client", cid=cid, portal=1))
+
+@app.route("/client/<int:cid>/portal/code", methods=["POST"])
+@manager_only
+def client_portal_code(cid):
+    """Новый постоянный код входа в кабинет (старый перестаёт работать)."""
+    get_client(cid)
+    code = _new_portal_code()
+    db().execute("UPDATE clients SET portal_code=? WHERE id=?", (code, cid)); db().commit()
+    audit("portal_code", "client", cid, note="новый код входа в кабинет")
+    flash("Код входа в кабинет обновлён. Старый код больше не действует.")
+    return redirect(url_for("client", cid=cid, portal=1))
+
+@app.route("/client/<int:cid>/portal/users/add", methods=["POST"])
+@manager_only
+def client_portal_user_add(cid):
+    """Дополнительный пользователь кабинета клиента (сотрудник компании)."""
+    get_client(cid)
+    name = (request.form.get("name") or "").strip()[:100]
+    role = (request.form.get("role") or "").strip()[:100]
+    if not name:
+        flash("Укажите имя сотрудника клиента")
+        return redirect(url_for("client", cid=cid, portal=1))
+    code = _new_portal_code("U")
+    db().execute("INSERT INTO portal_users(client_id,name,role,code,created,active) VALUES(?,?,?,?,?,1)",
+                 (cid, name, role, code, iso_now())); db().commit()
+    audit("portal_user_add", "client", cid, note=f"{name} ({role})")
+    flash(f"Доступ для «{name}» создан. Код входа: {code}")
+    return redirect(url_for("client", cid=cid, portal=1))
+
+@app.route("/client/<int:cid>/portal/users/<int:uid>/delete", methods=["POST"])
+@manager_only
+def client_portal_user_delete(cid, uid):
+    get_client(cid)
+    db().execute("DELETE FROM portal_users WHERE id=? AND client_id=?", (uid, cid)); db().commit()
+    audit("portal_user_del", "client", cid, note=f"доступ №{uid} удалён")
+    flash("Доступ сотрудника удалён")
     return redirect(url_for("client", cid=cid, portal=1))
 
 @app.route("/client/<int:cid>/portal/qr.png")
@@ -7528,6 +7684,16 @@ textarea{resize:vertical}
 .p-form-row input{flex:1 1 180px}
 .p-empty{color:#64748b;text-align:center;padding:18px 8px}
 .p-foot{color:#64748b;font-size:12px;text-align:center;margin-top:22px}
+.p-bar{height:8px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin:8px 0}
+.p-bar i{display:block;height:100%;background:#0f766e}
+.p-steps{list-style:none;margin:8px 0 0;padding:0;font-size:13px}
+.p-steps li{display:flex;gap:8px;align-items:baseline;padding:3px 0;color:#64748b}
+.p-steps li.done{color:#166534}
+.p-steps .c{width:16px;flex:0 0 16px;text-align:center}
+.p-hint{background:#f0fdfa;border:1px solid #99c7bf;border-radius:10px;padding:8px 10px;font-size:13px;margin:8px 0 0}
+.p-stars{display:flex;gap:6px;flex-wrap:wrap}
+.p-stars label{display:inline-flex;align-items:center;gap:4px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:4px 10px;cursor:pointer}
+.p-top .p-btn.ghost{background:#fff;color:#0f766e;min-height:0;padding:2px 8px;font-size:12px;font-weight:600}
 @media(min-width:700px){.p-top h1{font-size:23px}}
 @media print{.p-btn,.p-form-row,.p-noteform,.p-no-print{display:none!important}body{background:#fff}}
 """
@@ -7543,9 +7709,13 @@ PORTAL_HOME_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8"
 <link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="manifest" href="{{ url_for('client_portal_manifest', token=token) }}">
 <title>{{ studio }} — Личный кабинет</title><style>{{ css|safe }}</style></head><body>
-<header class="p-top"><div class="p-shell"><h1>{{ studio }}</h1><span class="p-sub">Личный кабинет · {{ c.name }}</span></div></header>
+<header class="p-top"><div class="p-shell"><h1>{{ studio }}</h1><span class="p-sub">Личный кабинет · {{ actor }}{% if logged_in %} <form method="post" action="{{ url_for('client_portal_logout') }}" style="display:inline;margin:0"><button class="p-btn small ghost">Выйти</button></form>{% else %} · <a href="{{ url_for('client_portal_login') }}">Вход по коду</a>{% endif %}</span></div></header>
 <div class="p-shell">
 {% for m in get_flashed_messages() %}<div class="p-card" style="background:#fff7ed;border-color:#fed7aa">{{ m }}</div>{% endfor %}
+<div class="p-card p-no-print" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between">
+  <span class="p-meta" style="margin:0">Уведомления в кабинете: напомним о новых работах и оплате.</span>
+  <button class="p-btn small ghost" type="button" id="p-notify">🔔 Включить уведомления</button>
+</div>
 {% if cards %}
 <div class="p-card p-summary">
   <div><span>Заказов</span><b>{{ cards|length }}</b></div>
@@ -7579,7 +7749,7 @@ PORTAL_HOME_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8"
 {% if contacts %}<p class="p-meta" style="text-align:center">Свяжитесь со студией: {{ contacts }}</p>{% endif %}</div>
 {% endif %}
 <p class="p-foot">{{ studio }}{% if contacts %} · {{ contacts }}{% endif %}<br>
-Ссылка действует до {{ until_txt }}. Не передавайте её третьим лицам.</p>
+{% if logged_in %}Вы вошли по постоянному коду. Код не истекает. Не передавайте его третьим лицам.{% else %}Ссылка действует до {{ until_txt }}. Не передавайте её третьим лицам.{% endif %}</p>
 <div class="p-card p-no-print" id="p-install-box" style="text-align:center" hidden>
   <button class="p-btn" type="button" id="p-install" hidden>Установить на телефон</button>
   <p class="p-meta" id="p-ios-hint" style="margin:6px 0 0" hidden>Чтобы установить программу на iPhone: нажмите «Поделиться» → «На экран „Домой“».</p>
@@ -7596,6 +7766,27 @@ PORTAL_HOME_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8"
   if(!standalone && /iphone|ipad|ipod/i.test(navigator.userAgent) && hint){ if(box) box.hidden=false; hint.hidden=false; }
   if('serviceWorker' in navigator){ navigator.serviceWorker.register({{ sw_url|tojson }}, {scope: {{ sw_scope|tojson }}}).catch(function(){}); }
   setInterval(function(){ if(document.visibilityState !== 'visible') return; location.reload(); }, 60000);
+  (function(){
+    var key={{ notify_key|tojson }}, text={{ notify_text|tojson }}, studio={{ studio|tojson }};
+    var nbtn=document.getElementById('p-notify');
+    function upd(){ if(!nbtn)return; if(!('Notification' in window)){ nbtn.hidden=true; return; }
+      nbtn.textContent = Notification.permission==='granted' ? '🔔 Уведомления включены' : '🔔 Включить уведомления'; }
+    function check(){
+      if(!('Notification' in window) || Notification.permission!=='granted') return;
+      var old=null; try{ old=localStorage.getItem('p-notify-key'); }catch(e){}
+      try{ localStorage.setItem('p-notify-key', key); }catch(e){}
+      if(old!==null && old!==key){
+        try{ new Notification(studio, {body: text, icon: '/icon-192.png', tag: 'portal-'+key}); }catch(e){}
+      }
+    }
+    upd();
+    if(nbtn) nbtn.addEventListener('click', function(){
+      if(!('Notification' in window)) return;
+      if(Notification.permission==='denied'){ alert('Уведомления запрещены в настройках браузера'); return; }
+      Notification.requestPermission().then(function(){ upd(); check(); });
+    });
+    check();
+  })();
 })();
 </script>
 </body></html>"""
@@ -7619,6 +7810,11 @@ PORTAL_ORDER_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8
   <p class="p-meta">Статус: <span class="p-badge {{ 'done' if o.status == 'Выполнен' else ('pending' if o.status == 'На проверке' else '') }}">{{ o.status }}</span>{% if o.deadline %} · Срок: {{ o.deadline|ru_date }}{% endif %}{% if o.created %} · Создан: {{ o.created }}{% endif %}</p>
   {% if o.description %}<p style="white-space:pre-wrap;margin:8px 0 0">{{ o.description }}</p>{% endif %}
 </div>
+<div class="p-card"><h2 style="font-size:17px;margin:0 0 6px">Этапы заказа</h2>
+  <div class="p-bar"><i style="width:{{ progress_pct }}%"></i></div>
+  <p class="p-meta" style="margin:0">Готово: {{ progress_pct }}% · Следующий шаг: <b>{{ next_step }}</b></p>
+  <ul class="p-steps">{% for s in steps %}<li class="{{ 'done' if s.done }}"><span class="c">{{ '✓' if s.done else '○' }}</span><span><b>{{ s.title }}</b>{% if s.at %} <span class="p-meta">· {{ s.at }}</span>{% endif %}</span></li>{% endfor %}</ul>
+</div>
 <div class="p-card"><h2 style="font-size:17px;margin:0 0 6px">Оплата</h2>
   <div class="p-summary">
     <div><span>Стоимость</span><b>{{ amount|money }}</b></div>
@@ -7626,17 +7822,39 @@ PORTAL_ORDER_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8
     <div><span>Остаток</span><b style="color:{{ '#b91c1c' if debt > 0 else '#166534' }}">{{ debt|money }}</b></div>
   </div>
   {% if debt > 0 %}<div class="p-row"><a class="p-btn" href="{{ url_for('portal_pay', token=token, oid=o.id) }}">Оплатить {{ debt|money }}</a></div>
-  <p class="p-meta" style="margin-top:6px">Оплата картой через ЮKassa или по ссылке студии.</p>{% elif amount > 0 %}<p class="p-meta" style="margin-top:8px;color:#166534">Заказ оплачен. Спасибо!</p>{% endif %}
+  <p class="p-meta" style="margin-top:6px">Оплата картой через ЮKassa или по ссылке студии.</p>
+  <details style="margin-top:8px"><summary class="p-meta" style="cursor:pointer">Оплатить часть суммы или частями</summary>
+    <form method="get" action="{{ url_for('portal_pay', token=token, oid=o.id) }}" class="p-form-row" style="margin-top:8px">
+      <input name="amount" type="number" min="1" max="{{ '%.2f'|format(debt) }}" step="0.01" placeholder="Своя сумма, ₽" inputmode="decimal" required>
+      <button class="p-btn small" type="submit">Оплатить часть</button>
+    </form>
+    <form method="post" action="{{ url_for('portal_installment', token=token, oid=o.id) }}" style="margin-top:10px">
+      <div class="p-form-row"><input name="text" placeholder="Например: удобно двумя платежами" maxlength="1000"><button class="p-btn small ghost" type="submit">Оплата частями</button></div>
+    </form>
+    <p class="p-meta" style="margin:4px 0 0">Можно внести любую сумму до остатка. Для оплаты частями студия согласует график.</p>
+  </details>{% elif amount > 0 %}<p class="p-meta" style="margin-top:8px;color:#166534">Заказ оплачен. Спасибо!</p>{% endif %}
   {% if payments %}<div style="margin-top:10px"><p class="p-meta" style="margin:0 0 4px">Поступления:</p>
   {% for p in payments %}<p class="p-meta" style="margin:2px 0">{{ p.created }} — {{ p.amount|money }}</p>{% endfor %}</div>{% endif %}
 </div>
 {% if quote_items %}
-<div class="p-card"><h2 style="font-size:17px;margin:0 0 6px">Состав работ (КП)</h2>
+<div class="p-card" id="quote"><h2 style="font-size:17px;margin:0 0 6px">Состав работ (КП)</h2>
   {% for q in quote_items %}<p class="p-meta" style="display:flex;justify-content:space-between;gap:10px;margin:4px 0"><span>{{ q.name }}{% if q.qty_text %} × {{ q.qty_text }}{% endif %}</span><b style="white-space:nowrap;color:#0f172a">{{ q.sum|money }}</b></p>{% endfor %}
   <p class="p-meta" style="border-top:1px solid #e2e8f0;padding-top:6px;margin-top:8px">Итого: <b style="color:#0f172a">{{ quote_total|money }}</b>{% if quote_disc %} · скидка {{ quote_disc|round(2) }}%{% endif %}</p>
+  {% if quote_approved and not quote_changed %}<p class="p-meta" style="margin:8px 0 0;color:#166534">✓ Состав и сумма согласованы{% if o.quote_client_at %} · {{ o.quote_client_at[:16] }}{% endif %}</p>
+  {% elif quote_changed %}<p class="p-hint">Состав работ изменился. Посмотрите новую сумму и согласуйте заново.</p>
+  {% elif quote_client_note %}<p class="p-hint">Вы просили изменить: {{ quote_client_note }}. Студия обновит состав работ.</p>{% endif %}
+  {% if not (quote_approved and not quote_changed) %}
+  <div class="p-row"><form method="post" action="{{ url_for('portal_quote_approve', token=token, oid=o.id) }}"><button class="p-btn small">✓ Согласовать состав и сумму</button></form></div>
+  <details style="margin-top:8px"><summary class="p-meta" style="cursor:pointer">Нужны правки в составе работ</summary>
+    <form method="post" action="{{ url_for('portal_quote_revise', token=token, oid=o.id) }}" class="p-form-row" style="margin-top:8px">
+      <input name="note" placeholder="Что изменить или добавить" required maxlength="1000"><button class="p-btn small ghost" type="submit">Отправить</button>
+    </form>
+  </details>{% endif %}
 </div>
 {% endif %}
-<h2 style="font-size:17px;margin:18px 6px 0" id="files">Готовые работы{% if pending_n %} <span class="p-badge pending">ждут вашего решения: {{ pending_n }}</span>{% endif %}</h2>
+<div class="p-row" style="margin:18px 6px 0;justify-content:space-between" id="files"><h2 style="font-size:17px;margin:0">Готовые работы{% if pending_n %} <span class="p-badge pending">ждут вашего решения: {{ pending_n }}</span>{% endif %}</h2>
+{% if results %}<div class="p-row" style="margin:0"><a class="p-btn small ghost" href="{{ url_for('portal_files_zip', token=token, oid=o.id) }}">⬇ Скачать всё архивом</a></div>{% endif %}</div>
+{% if pending_n > 1 %}<div class="p-card" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between"><span class="p-meta" style="margin:0">Ждут вашего решения работ: {{ pending_n }}</span><form method="post" action="{{ url_for('portal_approve_all', token=token, oid=o.id) }}" onsubmit="return confirm('Одобрить все работы, ждущие решения?')"><button class="p-btn small">✓ Одобрить все работы</button></form></div>{% endif %}
 {% if results %}
 <div class="p-card">
 {% for f in results %}{% set ap = f.approval or 'pending' %}{% set is_img = f.name.lower().endswith(('.jpg','.jpeg','.png','.webp','.gif','.bmp')) %}
@@ -7649,6 +7867,13 @@ PORTAL_ORDER_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8
     <form method="post" action="{{ url_for('portal_file_approve', token=token, oid=o.id, fid=f.id) }}"><button class="p-btn small">✓ Одобрить</button></form>
     <form method="post" action="{{ url_for('portal_file_reject', token=token, oid=o.id, fid=f.id) }}" onsubmit="return confirm('Отклонить файл? Напишите, что поправить, в замечании или в чате.')"><button class="p-btn small ghost">✗ Отклонить</button></form>
   </div>{% endif %}
+  {% if versions.get(f.id) %}<details style="margin:6px 0 0"><summary class="p-meta" style="cursor:pointer">История версий ({{ versions.get(f.id)|length }})</summary>
+    {% for v in versions.get(f.id, []) %}<p class="p-meta" style="margin:4px 0"><a href="{{ url_for('portal_file_version', token=token, oid=o.id, fid=f.id, vid=v.id) }}">Версия {{ v.version }} · {{ v.name }}</a> · {{ v.uploaded }}</p>{% endfor %}
+  </details>{% endif %}
+  <details style="margin:6px 0 0"><summary class="p-meta" style="cursor:pointer">Отправить коллеге на согласование</summary>
+    <form method="post" action="{{ url_for('portal_file_share', token=token, oid=o.id, fid=f.id) }}" style="margin-top:6px"><button class="p-btn small ghost" type="submit">Создать временную ссылку на 7 дней</button></form>
+    <p class="p-meta" style="margin:4px 0 0">Коллега увидит только этот готовый файл. Ссылку можно закрыть в любой момент.</p>
+  </details>
   {% if is_img %}
   <div class="p-preview">
     <img src="{{ url_for('portal_file_raw', token=token, oid=o.id, fid=f.id) }}" alt="{{ f.name }}" loading="lazy">
@@ -7663,7 +7888,11 @@ PORTAL_ORDER_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8
   {% for a in amap.get(f.id, []) %}<div class="p-note"><b>{{ a.author_name or 'Клиент' }}</b> <span class="p-meta">{{ a.created }}</span><br>{{ a.text }}</div>{% endfor %}
 </div>{% endfor %}
 </div>
+{% if shares %}<div class="p-card"><h2 style="font-size:15px;margin:0 0 6px">Временные ссылки на работы</h2>
+{% for s in shares %}<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin:6px 0"><a href="{{ url_for('public_file_share', tok=s.token) }}" style="word-break:break-all;font-size:12px">{{ public_base_url }}/r/{{ s.token }}</a><form method="post" action="{{ url_for('portal_share_revoke', token=token, oid=o.id, sid=s.id) }}"><button class="p-btn small ghost">Закрыть</button></form></div>{% endfor %}</div>{% endif %}
 {% else %}<div class="p-card"><p class="p-empty">Готовых работ пока нет.</p></div>{% endif %}
+{% if documents %}<h2 style="font-size:17px;margin:18px 6px 0" id="docs">Документы</h2>
+<div class="p-card">{% for d in documents %}<p style="margin:6px 0"><a class="p-fname" href="{{ url_for('portal_document', token=token, oid=o.id, fid=d.id) }}">📄 {{ d.name }}</a> <span class="p-meta">({{ (d.size or 0)//1024 }} КБ · {{ d.uploaded }})</span></p>{% endfor %}</div>{% endif %}
 <h2 style="font-size:17px;margin:18px 6px 0" id="chat">Обсуждение</h2>
 <div class="p-card">
   <div class="p-chat">
@@ -7675,6 +7904,15 @@ PORTAL_ORDER_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8
     <div class="p-row"><button class="p-btn" type="submit">Отправить</button></div>
   </form>
 </div>
+{% if o.status == 'Выполнен' %}
+<div class="p-card" id="feedback"><h2 style="font-size:17px;margin:0 0 6px">Оценка работы</h2>
+{% if feedback %}<p class="p-meta" style="margin:0 0 6px">Ваша оценка: <b>{{ '★' * feedback.rating }}{{ '☆' * (5 - feedback.rating) }}</b> · {{ feedback.created[:16] }}{% if feedback.author %} · {{ feedback.author }}{% endif %}</p>{% if feedback.text %}<p style="white-space:pre-wrap;margin:4px 0 8px">{{ feedback.text }}</p>{% endif %}{% endif %}
+<form method="post" action="{{ url_for('portal_feedback', token=token, oid=o.id) }}">
+  <div class="p-stars">{% for i in range(1, 6) %}<label><input type="radio" name="rating" value="{{ i }}" {{ 'checked' if (feedback and feedback.rating == i) or (not feedback and i == 5) }} style="width:auto"> {{ i }} ★</label>{% endfor %}</div>
+  <textarea name="text" rows="3" maxlength="2000" placeholder="Что понравилось, что можно улучшить" style="margin-top:8px">{{ feedback.text if feedback else '' }}</textarea>
+  <div class="p-row"><button class="p-btn" type="submit">{{ 'Обновить отзыв' if feedback else 'Отправить отзыв' }}</button></div>
+</form></div>
+{% endif %}
 <p class="p-foot">{{ studio }} · <a href="{{ url_for('client_portal', token=token) }}">← В личный кабинет</a></p>
 </div>
 <script>
@@ -7738,6 +7976,32 @@ def portal_log(c, action, oid=None):
 def portal_contacts():
     info = company_info()
     return " · ".join(x for x in (info.get("phone") or "", info.get("email") or "") if x)
+
+def portal_client_stats(cid):
+    """Аналитика кабинета для студии: входы, последнее действие, работы ждут одобрения."""
+    c = db().execute("SELECT * FROM clients WHERE id=?", (cid,)).fetchone()
+    tok = c["portal_token"] if c and c["portal_token"] else ""
+    res = {"opens": 0, "opens30": 0, "last": "", "pending": 0, "oldest": 0}
+    if tok:
+        month_ago = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+        res["opens"] = db().execute("SELECT COUNT(*) FROM share_access WHERE token=? AND action='portal_open'",
+                                    (tok,)).fetchone()[0]
+        res["opens30"] = db().execute("SELECT COUNT(*) FROM share_access WHERE token=? AND action='portal_open' AND at>=?",
+                                      (tok, month_ago)).fetchone()[0]
+        last = db().execute("SELECT MAX(at) FROM share_access WHERE token=? AND action<>'portal_open'",
+                            (tok,)).fetchone()[0]
+        res["last"] = (last or "")[:16]
+    pend = db().execute(
+        "SELECT f.uploaded FROM files f JOIN orders o ON o.id=f.order_id "
+        "WHERE o.client_id=? AND o.archived=0 AND f.kind='result' "
+        "AND (f.approval IS NULL OR f.approval='' OR f.approval='pending')", (cid,)).fetchall()
+    res["pending"] = len(pend)
+    for p in pend:
+        try: dt = datetime.strptime(p["uploaded"] or "", "%d.%m.%Y %H:%M")
+        except (TypeError, ValueError): continue
+        d = (datetime.now() - dt).days
+        if d > res["oldest"]: res["oldest"] = d
+    return res
 
 def portal_client_order_or_404(c, oid):
     """Заказ из кабинета: только заказ этого клиента и не из архива."""
@@ -7807,7 +8071,7 @@ def client_portal_manifest(token):
 def client_portal(token):
     c = portal_client_or_404(token)
     portal_log(c, "portal_open")
-    if portal_state(c) == "expired":
+    if not portal_allowed(c):
         return portal_expired()
     rows = db().execute("SELECT * FROM orders WHERE client_id=? AND archived=0 ORDER BY id DESC", (c["id"],)).fetchall()
     total = sum(float(o["amount"] or 0) for o in rows)
@@ -7833,15 +8097,28 @@ def client_portal(token):
     until = portal_until(c)
     until_txt = until.strftime("%d.%m.%Y") if until else "бессрочно"
     sw_url = url_for("client_portal_sw", token=token)
+    pending_total = sum(x["pending"] for x in cards)
+    last_studio_id = db().execute(
+        "SELECT COALESCE(MAX(m.id),0) FROM messages m JOIN orders o ON o.id=m.order_id "
+        "WHERE o.client_id=? AND o.archived=0 AND m.author_type<>'client'", (c["id"],)).fetchone()[0]
+    nt = []
+    if pending_total:
+        nt.append(f"Ждут вашего одобрения готовых работ: {pending_total}")
+    if debt > 0:
+        nt.append(f"Остаток к оплате: {money(debt)}")
+    notify_key = f"{pending_total}:{last_studio_id}"
+    notify_text = "; ".join(nt) if nt else "Новые события в личном кабинете"
     return render_template_string(PORTAL_HOME_HTML, token=token, c=c, cards=cards, total=total, paid=paid,
                                   debt=debt, recent=recent, studio=studio, contacts=portal_contacts(),
                                   until_txt=until_txt, css=PORTAL_CSS,
+                                  actor=portal_actor(c), logged_in=bool(portal_session()),
+                                  pending_total=pending_total, notify_key=notify_key, notify_text=notify_text,
                                   sw_url=sw_url, sw_scope=url_for("client_portal", token=token))
 
 @app.route("/c/<token>/order/<int:oid>")
 def portal_order(token, oid):
     c = portal_client_or_404(token)
-    if portal_state(c) == "expired":
+    if not portal_allowed(c):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
     portal_log(c, "portal_open", oid)
@@ -7862,18 +8139,57 @@ def portal_order(token, oid):
                     "sum": float(i["qty"] or 0) * float(i["price"] or 0)} for i in items]
     studio = company_info().get("name") or "Студия"
     pending_n = sum(1 for f in results if (f["approval"] or "pending") == "pending")
+    approved_n = sum(1 for f in results if f["approval"] == "approved")
+    # версии готовых работ (для клиента — только по готовым работам)
+    versions = {}
+    for f in results:
+        vs = db().execute("SELECT * FROM file_versions WHERE file_id=? ORDER BY version DESC", (f["id"],)).fetchall()
+        if vs: versions[f["id"]] = vs
+    documents = db().execute("SELECT * FROM files WHERE order_id=? AND kind='document' ORDER BY id DESC", (oid,)).fetchall()
+    shares = db().execute("SELECT * FROM file_shares WHERE order_id=? AND revoked=0 ORDER BY id DESC", (oid,)).fetchall()
+    shared_ids = {s["file_id"] for s in shares}
+    feedback = db().execute("SELECT * FROM order_feedback WHERE order_id=? ORDER BY id DESC LIMIT 1", (oid,)).fetchone()
+    # этапы заказа
+    steps = [{"title": "Заказ создан", "done": True, "at": (o["created"] or "")[:16]}]
+    quote_approved = (o["quote_client_status"] == "approved")
+    quote_changed = bool(quote_approved and o["quote_client_total"] is not None
+                         and abs(float(o["quote_client_total"] or 0) - float(qtotal or 0)) > 0.009)
+    if quote_items:
+        steps.append({"title": "Состав работ согласован",
+                      "done": quote_approved and not quote_changed,
+                      "at": (o["quote_client_at"] or "")[:16] if quote_approved else ""})
+    steps.append({"title": "Работа в процессе",
+                  "done": o["status"] in ("В работе", "На проверке", "Выполнен") or bool(results), "at": ""})
+    steps.append({"title": "Готовые работы переданы", "done": bool(results),
+                  "at": ((results[-1]["uploaded"] or "") if results else "")})
+    steps.append({"title": "Работы приняты клиентом",
+                  "done": bool(results) and pending_n == 0 and approved_n > 0, "at": ""})
+    steps.append({"title": "Заказ выполнен", "done": o["status"] == "Выполнен",
+                  "at": (o["completed_at"] or "")[:16]})
+    if amount > 0:
+        last_pay = db().execute("SELECT created FROM payments WHERE order_id=? ORDER BY id DESC LIMIT 1", (oid,)).fetchone()
+        steps.append({"title": "Оплачено", "done": debt <= 0,
+                      "at": ((last_pay["created"] or "")[:16] if last_pay and debt <= 0 else "")})
+    done_n = sum(1 for s in steps if s["done"])
+    progress_pct = int(round(100.0 * done_n / len(steps))) if steps else 0
+    next_step = next((s["title"] for s in steps if not s["done"]), "Всё готово")
     return render_template_string(PORTAL_ORDER_HTML, token=token, c=c, o=o, amount=amount, paid=paid, debt=debt,
                                   results=results, msgs=msgs, amap=amap, payments=payments,
-                                  pending_n=pending_n,
+                                  pending_n=pending_n, approved_n=approved_n,
+                                  versions=versions, documents=documents, shares=shares, shared_ids=shared_ids,
+                                  feedback=feedback, steps=steps, progress_pct=progress_pct, next_step=next_step,
+                                  quote_approved=quote_approved, quote_changed=quote_changed,
+                                  quote_client_note=o["quote_client_note"] or "",
                                   quote_items=quote_items, quote_total=qtotal, quote_disc=qdisc,
-                                  studio=studio, css=PORTAL_CSS,
+                                  studio=studio, css=PORTAL_CSS, actor=portal_actor(c),
+                                  public_base_url=public_base(), logged_in=bool(portal_session()),
                                   sw_url=url_for("client_portal_sw", token=token),
                                   sw_scope=url_for("client_portal", token=token))
 
 @app.route("/c/<token>/order/<int:oid>/pay")
 def portal_pay(token, oid):
     c = portal_client_or_404(token)
-    if portal_state(c) == "expired":
+    if not portal_allowed(c):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
     if order_debt(o) <= 0:
@@ -7881,12 +8197,21 @@ def portal_pay(token, oid):
         return redirect(url_for("portal_order", token=token, oid=oid))
     pt = ensure_pay_token(o)
     portal_log(c, "portal_pay", oid)
+    debt = order_debt(o)
+    raw = (request.args.get("amount") or "").strip().replace(",", ".")
+    if raw:
+        try:
+            amt = round(float(raw), 2)
+            if 0 < amt < debt:
+                return redirect(url_for("pay_page", token=pt, cabinet=1, amount=f"{amt:.2f}"))
+        except ValueError:
+            pass
     return redirect(url_for("pay_page", token=pt, cabinet=1))
 
 @app.route("/c/<token>/order/<int:oid>/message", methods=["POST"])
 def portal_message(token, oid):
     c = portal_client_or_404(token)
-    if portal_state(c) == "expired":
+    if not portal_allowed(c):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
     if not rate_limit("portal_msg", 30, 600):
@@ -7895,15 +8220,15 @@ def portal_message(token, oid):
     text = (request.form.get("text") or "").strip()[:2000]
     if text:
         db().execute("INSERT INTO messages(order_id,author_type,author_name,text,created) VALUES(?,?,?,?,?)",
-                     (oid, "client", c["name"] or "Клиент", text, datetime.now().strftime("%d.%m.%Y %H:%M")))
+                     (oid, "client", portal_actor(c), text, datetime.now().strftime("%d.%m.%Y %H:%M")))
         db().commit(); touch(oid); mark_client_replied(oid)
-        push(f"💬 Клиент {c['name'] or ''} по заказу №{oid}: {text[:300]}".strip())
+        push(f"💬 Клиент {portal_actor(c)} по заказу №{oid}: {text[:300]}".strip())
     return redirect(url_for("portal_order", token=token, oid=oid) + "#chat")
 
 @app.route("/c/<token>/order/<int:oid>/file/<int:fid>/approve", methods=["POST"])
 def portal_file_approve(token, oid, fid):
     c = portal_client_or_404(token)
-    if portal_state(c) == "expired":
+    if not portal_allowed(c):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
     r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='result'",
@@ -7917,7 +8242,7 @@ def portal_file_approve(token, oid, fid):
 @app.route("/c/<token>/order/<int:oid>/file/<int:fid>/reject", methods=["POST"])
 def portal_file_reject(token, oid, fid):
     c = portal_client_or_404(token)
-    if portal_state(c) == "expired":
+    if not portal_allowed(c):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
     r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='result'",
@@ -7931,7 +8256,7 @@ def portal_file_reject(token, oid, fid):
 @app.route("/c/<token>/order/<int:oid>/annotate/<int:fid>", methods=["POST"])
 def portal_annotate(token, oid, fid):
     c = portal_client_or_404(token)
-    if portal_state(c) == "expired":
+    if not portal_allowed(c):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
     f = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='result'",
@@ -7959,7 +8284,7 @@ def portal_annotate(token, oid, fid):
 @app.route("/c/<token>/order/<int:oid>/f/<int:fid>")
 def portal_file(token, oid, fid):
     c = portal_client_or_404(token)
-    if portal_state(c) == "expired":
+    if not portal_allowed(c):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
     r, p = portal_file_path(o, fid)
@@ -7970,13 +8295,258 @@ def portal_file(token, oid, fid):
 @app.route("/c/<token>/order/<int:oid>/f/<int:fid>/raw")
 def portal_file_raw(token, oid, fid):
     c = portal_client_or_404(token)
-    if portal_state(c) == "expired":
+    if not portal_allowed(c):
         return portal_expired()
     o = portal_client_order_or_404(c, oid)
     r, p = portal_file_path(o, fid)
     if p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp") or not p.is_file(): abort(404)
     resp = send_file(p)
     resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
+
+@app.route("/c/<token>/order/<int:oid>/approve-all", methods=["POST"])
+def portal_approve_all(token, oid):
+    """Приёмка всех готовых работ одним нажатием."""
+    c = portal_client_or_404(token)
+    if not portal_allowed(c):
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    ids = [r["id"] for r in db().execute(
+        "SELECT id FROM files WHERE order_id=? AND kind='result' AND (approval IS NULL OR approval='' OR approval='pending')",
+        (oid,)).fetchall()]
+    if ids:
+        db().execute("UPDATE files SET approval='approved' WHERE order_id=? AND kind='result' "
+                     "AND (approval IS NULL OR approval='' OR approval='pending')", (oid,)); db().commit()
+        touch(oid)
+        portal_log(c, "approve_all", oid)
+        push(f"✅ Клиент одобрил все готовые работы ({len(ids)}) по заказу №{oid} «{o['title']}»")
+        flash(f"Одобрено работ: {len(ids)}. Спасибо!")
+    else:
+        flash("Нет работ, ждущих одобрения")
+    return redirect(url_for("portal_order", token=token, oid=oid) + "#files")
+
+@app.route("/c/<token>/order/<int:oid>/quote/approve", methods=["POST"])
+def portal_quote_approve(token, oid):
+    """Согласование состава работ и суммы (КП) прямо в кабинете."""
+    c = portal_client_or_404(token)
+    if not portal_allowed(c):
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    items, base, total, disc = quote_totals(o)
+    if not items:
+        flash("В заказе пока нет состава работ")
+        return redirect(url_for("portal_order", token=token, oid=oid))
+    db().execute("UPDATE orders SET quote_client_status='approved', quote_client_total=?, quote_client_at=?, "
+                 "quote_client_note='' WHERE id=?", (float(total or 0), iso_now(), oid)); db().commit()
+    touch(oid)
+    portal_log(c, "quote_approve", oid)
+    push(f"✅ Клиент согласовал состав работ и сумму {money(total)} по заказу №{oid} «{o['title']}»")
+    flash("Состав работ и сумма согласованы. Спасибо!")
+    return redirect(url_for("portal_order", token=token, oid=oid) + "#quote")
+
+@app.route("/c/<token>/order/<int:oid>/quote/revise", methods=["POST"])
+def portal_quote_revise(token, oid):
+    """Клиент просит изменить состав работ или сумму."""
+    c = portal_client_or_404(token)
+    if not portal_allowed(c):
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    note = (request.form.get("note") or "").strip()[:1000]
+    if not note:
+        flash("Напишите, что изменить в составе работ")
+        return redirect(url_for("portal_order", token=token, oid=oid) + "#quote")
+    if not rate_limit("portal_note", 30, 600):
+        flash("Слишком много сообщений. Попробуйте через несколько минут.")
+        return redirect(url_for("portal_order", token=token, oid=oid) + "#quote")
+    db().execute("UPDATE orders SET quote_client_status='revision', quote_client_total=NULL, "
+                 "quote_client_at=?, quote_client_note=? WHERE id=?", (iso_now(), note, oid)); db().commit()
+    touch(oid)
+    portal_log(c, "quote_revise", oid)
+    push(f"✏️ Клиент просит изменить состав работ по заказу №{oid} «{o['title']}»: {note[:300]}")
+    flash("Замечания по составу работ отправлены студии")
+    return redirect(url_for("portal_order", token=token, oid=oid) + "#quote")
+
+@app.route("/c/<token>/order/<int:oid>/installment", methods=["POST"])
+def portal_installment(token, oid):
+    """Запрос клиента на оплату частями (рассрочку)."""
+    c = portal_client_or_404(token)
+    if not portal_allowed(c):
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    if order_debt(o) <= 0:
+        flash("Заказ уже оплачен. Спасибо!")
+        return redirect(url_for("portal_order", token=token, oid=oid))
+    if not rate_limit("portal_inst", 10, 600):
+        flash("Слишком много запросов. Попробуйте через несколько минут.")
+        return redirect(url_for("portal_order", token=token, oid=oid))
+    text = (request.form.get("text") or "").strip()[:1000]
+    who = portal_actor(c)
+    msg = f"Прошу оплату частями. Остаток по заказу: {money(order_debt(o))}" + (f". {text}" if text else "")
+    db().execute("INSERT INTO messages(order_id,author_type,author_name,text,created) VALUES(?,?,?,?,?)",
+                 (oid, "client", who, msg, datetime.now().strftime("%d.%m.%Y %H:%M")))
+    db().commit(); touch(oid); mark_client_replied(oid)
+    portal_log(c, "installment", oid)
+    push(f"💳 Клиент {who} просит оплату частями по заказу №{oid} «{o['title']}»")
+    flash("Запрос на оплату частями отправлен студии. Мы свяжемся с вами.")
+    return redirect(url_for("portal_order", token=token, oid=oid) + "#chat")
+
+@app.route("/c/<token>/order/<int:oid>/feedback", methods=["POST"])
+def portal_feedback(token, oid):
+    """Оценка и отзыв клиента после сдачи заказа."""
+    c = portal_client_or_404(token)
+    if not portal_allowed(c):
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    if o["status"] != "Выполнен":
+        flash("Отзыв можно оставить после выполнения заказа")
+        return redirect(url_for("portal_order", token=token, oid=oid))
+    try: rating = int(request.form.get("rating") or 0)
+    except (TypeError, ValueError): rating = 0
+    rating = max(1, min(5, rating))
+    text = (request.form.get("text") or "").strip()[:2000]
+    who = portal_actor(c)
+    old = db().execute("SELECT id FROM order_feedback WHERE order_id=? ORDER BY id DESC LIMIT 1", (oid,)).fetchone()
+    if old:
+        db().execute("UPDATE order_feedback SET rating=?, text=?, author=?, created=? WHERE id=?",
+                     (rating, text, who, iso_now(), old["id"]))
+    else:
+        db().execute("INSERT INTO order_feedback(order_id,client_id,rating,text,author,created) VALUES(?,?,?,?,?,?)",
+                     (oid, c["id"], rating, text, who, iso_now()))
+    db().commit(); touch(oid)
+    portal_log(c, "feedback", oid)
+    push(f"⭐ Отзыв клиента {who} по заказу №{oid}: оценка {rating}/5" + (f" — {text[:200]}" if text else ""))
+    flash("Спасибо за отзыв!")
+    return redirect(url_for("portal_order", token=token, oid=oid) + "#feedback")
+
+@app.route("/c/<token>/order/<int:oid>/file/<int:fid>/share", methods=["POST"])
+def portal_file_share(token, oid, fid):
+    """Временная публичная ссылка на готовую работу для согласования с коллегами."""
+    c = portal_client_or_404(token)
+    if not portal_allowed(c):
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    r, p = portal_file_path(o, fid)
+    if not p.is_file(): abort(404)
+    tok = secrets.token_urlsafe(12)
+    exp = (datetime.now() + timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    db().execute("INSERT INTO file_shares(token,file_id,order_id,client_id,created,expires_at,revoked) "
+                 "VALUES(?,?,?,?,?,?,0)", (tok, fid, oid, c["id"], iso_now(), exp)); db().commit()
+    portal_log(c, "share_file", oid)
+    link = public_base() + url_for("public_file_share", tok=tok)
+    flash(f"Ссылка на согласование создана (действует 7 дней): {link}")
+    return redirect(url_for("portal_order", token=token, oid=oid) + f"#file-{fid}")
+
+@app.route("/c/<token>/order/<int:oid>/share/<int:sid>/revoke", methods=["POST"])
+def portal_share_revoke(token, oid, sid):
+    c = portal_client_or_404(token)
+    if not portal_allowed(c):
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    db().execute("UPDATE file_shares SET revoked=1 WHERE id=? AND order_id=?", (sid, oid)); db().commit()
+    portal_log(c, "share_revoke", oid)
+    flash("Ссылка на согласование закрыта")
+    return redirect(url_for("portal_order", token=token, oid=oid) + "#files")
+
+@app.route("/c/<token>/order/<int:oid>/files.zip")
+def portal_files_zip(token, oid):
+    """Все готовые работы заказа одним архивом."""
+    c = portal_client_or_404(token)
+    if not portal_allowed(c):
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    rows = db().execute("SELECT * FROM files WHERE order_id=? AND kind='result' ORDER BY name", (oid,)).fetchall()
+    buf = io.BytesIO(); used = set()
+    base = order_base(o).resolve()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for row in rows:
+            p = (order_base(o) / KINDS["result"] / row["name"]).resolve()
+            if base not in p.parents or not p.is_file(): continue
+            name = row["name"]; i = 1
+            while name in used:
+                name = f"{Path(row['name']).stem} ({i}){Path(row['name']).suffix}"; i += 1
+            used.add(name); zf.write(p, name)
+    if not used:
+        flash("Готовых работ пока нет")
+        return redirect(url_for("portal_order", token=token, oid=oid) + "#files")
+    buf.seek(0)
+    portal_log(c, "zip_download", oid)
+    return send_file(buf, mimetype="application/zip", as_attachment=True,
+                     download_name=f"Заказ_{oid}_готовые_работы.zip")
+
+@app.route("/c/<token>/order/<int:oid>/f/<int:fid>/v/<int:vid>")
+def portal_file_version(token, oid, fid, vid):
+    """Старая версия готовой работы из истории версий."""
+    c = portal_client_or_404(token)
+    if not portal_allowed(c):
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='result'", (fid, oid)).fetchone() or abort(404)
+    v = db().execute("SELECT * FROM file_versions WHERE id=? AND file_id=?", (vid, fid)).fetchone() or abort(404)
+    p = Path(v["path"]).resolve()
+    if order_base(o).resolve() not in p.parents or not p.is_file(): abort(404)
+    portal_log(c, "download", oid)
+    return send_file(p, as_attachment=True, download_name=v["name"])
+
+@app.route("/c/<token>/order/<int:oid>/doc/<int:fid>")
+def portal_document(token, oid, fid):
+    """Документ для клиента (чек, акт, договор), загруженный студией."""
+    c = portal_client_or_404(token)
+    if not portal_allowed(c):
+        return portal_expired()
+    o = portal_client_order_or_404(c, oid)
+    r = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='document'", (fid, oid)).fetchone() or abort(404)
+    p = (order_base(o) / KINDS["document"] / r["name"]).resolve()
+    if order_base(o).resolve() not in p.parents or not p.is_file(): abort(404)
+    portal_log(c, "doc_download", oid)
+    return send_file(p, as_attachment=True, download_name=r["name"])
+
+def _public_share_or_404(tok):
+    """Публичная ссылка на готовую работу: только действующая и только для готовой работы."""
+    s = db().execute("SELECT * FROM file_shares WHERE token=? AND revoked=0", (tok,)).fetchone() or abort(404)
+    if s["expires_at"] and s["expires_at"] < iso_now(): abort(404)
+    o = db().execute("SELECT * FROM orders WHERE id=?", (s["order_id"],)).fetchone()
+    f = db().execute("SELECT * FROM files WHERE id=? AND order_id=? AND kind='result'",
+                     (s["file_id"], s["order_id"])).fetchone()
+    if not o or not f: abort(404)
+    return s, o, f
+
+def _public_share_file(tok):
+    s, o, f = _public_share_or_404(tok)
+    p = (order_base(o) / KINDS["result"] / f["name"]).resolve()
+    if order_base(o).resolve() not in p.parents or not p.is_file(): abort(404)
+    return s, o, f, p
+
+@app.route("/r/<tok>")
+def public_file_share(tok):
+    s, o, f = _public_share_or_404(tok)
+    studio = company_info().get("name") or "Студия"
+    is_img = f["name"].lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"))
+    preview = (f"<p style='text-align:center'><img src='{url_for('public_file_share_raw', tok=tok)}' "
+               f"alt='{_html.escape(f['name'])}' style='max-width:100%;max-height:70vh;border-radius:10px;border:1px solid #e2e8f0'></p>") if is_img else ""
+    body = (f"<p><b>{_html.escape(studio)}</b> · заказ №{o['id']} «{_html.escape(o['title'])}»</p>"
+            f"<p>Готовая работа: <b>{_html.escape(f['name'])}</b> ({(f['size'] or 0)//1024} КБ)</p>{preview}"
+            f"<p><a class='btn' href='{url_for('public_file_share_download', tok=tok)}'>Скачать файл</a></p>"
+            f"<p class='mute' style='text-align:center'>Ссылка временная. Не передавайте её третьим лицам.</p>")
+    css = "body{max-width:720px}.btn{display:inline-block;padding:11px 20px;background:#0f766e;color:#fff;border-radius:10px;text-decoration:none;font-weight:600}"
+    resp = make_response(simple_page(f"Файл «{f['name']}» — {studio}", body, css))
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+@app.route("/r/<tok>/f")
+def public_file_share_download(tok):
+    s, o, f, p = _public_share_file(tok)
+    resp = send_file(p, as_attachment=True, download_name=f["name"])
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return resp
+
+@app.route("/r/<tok>/raw")
+def public_file_share_raw(tok):
+    s, o, f, p = _public_share_file(tok)
+    if p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"): abort(404)
+    resp = send_file(p)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow"
     return resp
 
 # --- календарь загрузки ---
@@ -9864,6 +10434,13 @@ def pay_yk_start(token):
     if not yookassa_configured():
         return simple_page("Оплата", "<p>Онлайн-оплата пока не подключена.</p>")
     amount = order_debt(o) or float(o["amount"] or 0)
+    raw = (request.form.get("amount") or "").strip().replace(",", ".")
+    if raw:
+        try:
+            part = round(float(raw), 2)
+            if 0 < part <= amount: amount = part
+        except ValueError:
+            pass
     if amount <= 0:
         return simple_page("Оплата", "<p>Заказ уже оплачен. Спасибо!</p>")
     if not rate_limit("pay_yk", 15, 600):
@@ -9906,16 +10483,29 @@ def pay_page(token):
             (o["id"],)).fetchone()):
         try: yk_sync_payments(o["id"]); o = db().execute("SELECT * FROM orders WHERE id=?", (o["id"],)).fetchone()
         except Exception: pass
-    amount = order_debt(o) or float(o["amount"] or 0)
+    debt = order_debt(o) or float(o["amount"] or 0)
+    amount = debt
+    partial = False
+    raw = (request.args.get("amount") or "").strip().replace(",", ".")
+    if raw:
+        try:
+            part = round(float(raw), 2)
+            if 0 < part < debt:
+                amount, partial = part, True
+        except ValueError:
+            pass
+    amount_input = (f"<input type='hidden' name='amount' value='{amount:.2f}'>" if partial else "")
     link = pay_link_url(o, amount)
     cl = get_client(o["client_id"]) if o["client_id"] else None
     paid = float(order_paid(o["id"]) or 0)
     body = (f"<p><b>Заказ №{o['id']}</b> · {_html.escape(o['title'])}</p>"
             f"<p>К оплате: <b style='font-size:22px'>{money(amount)}</b>"
             + (f" <span class='mute'>(оплачено {money(paid)} из {money(o['amount'] or 0)})</span>" if paid else "")
+            + (f" <span class='mute'>· частичная оплата, остаток {money(debt)}</span>" if partial else "")
             + "</p>")
     if yookassa_configured() and amount > 0:
         body += (f"<form method='post' action='{url_for('pay_yk_start', token=token)}' style='margin:14px 0'>"
+                 f"{amount_input}"
                  f"<button class='paybtn' style='border:0;cursor:pointer;font:inherit;font-weight:600'>Оплатить картой {money(amount)}</button>"
                  "<p class='mute' style='margin:6px 0 0'>Оплата через ЮKassa. Подтверждение придёт автоматически.</p></form>")
     if link:
@@ -9928,6 +10518,7 @@ def pay_page(token):
         body += ("<p class='mute'>Онлайн-оплата не подключена. Переведите сумму по реквизитам из счёта "
                  "и нажмите кнопку ниже.</p>")
     body += (f"<form method='post' action='{url_for('pay_report', token=token)}'>"
+             f"{amount_input}"
              f"<button>Я оплатил(а) {money(amount)}</button></form>"
              "<p class='mute'>Студия получит уведомление и подтвердит платёж.</p>")
     body += pay_cabinet_link(o)
@@ -9943,6 +10534,13 @@ def pay_report(token):
     if not rate_limit("pay_report", 5, 600):
         return simple_page("Оплата", "<p>Слишком много попыток. Попробуйте позже.</p>")
     amount = order_debt(o) or float(o["amount"] or 0)
+    raw = (request.form.get("amount") or "").strip().replace(",", ".")
+    if raw:
+        try:
+            part = round(float(raw), 2)
+            if 0 < part <= amount: amount = part
+        except ValueError:
+            pass
     if amount <= 0:
         return simple_page("Оплата", "<p>Заказ уже оплачен. Спасибо!</p>")
     recent = db().execute("SELECT 1 FROM pay_links WHERE order_id=? AND reported>?",

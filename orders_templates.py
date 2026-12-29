@@ -1351,6 +1351,22 @@ tick();
       <div style="margin:8px 0"><button type="button" class="ghost" onclick="var b=this,i=document.getElementById('portalUrlInput');i.select();var ok=function(){b.textContent='Скопировано'};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(i.value).then(ok,function(){document.execCommand('copy');ok()})}else{document.execCommand('copy');ok()}">Скопировать ссылку</button></div>
       <div style="margin:8px 0"><img src="{{ url_for('client_portal_qr', cid=c.id) }}" alt="QR-код ссылки кабинета" width="150" height="150" style="border:1px solid var(--line,#e2e8f0);border-radius:8px;padding:6px;background:#fff"></div>
       <p class="mute">Отправьте клиенту ссылку в мессенджере или дайте отсканировать QR-код с телефона. На телефоне клиент может нажать «Установить на телефон» и пользоваться кабинетом как приложением.</p>{% endif %}
+      {% if portal_url %}<div style="margin:10px 0;display:flex;gap:6px;flex-wrap:wrap">
+        <a class="ghost" style="display:inline-block;padding:6px 10px;border:1px solid var(--line);border-radius:8px;text-decoration:none" target="_blank" rel="noopener" href="https://t.me/share/url?url={{ portal_url|urlencode }}&text={{ ('Личный кабинет — ' ~ (c.name or ''))|urlencode }}">✈ Отправить в Telegram</a>
+        <a class="ghost" style="display:inline-block;padding:6px 10px;border:1px solid var(--line);border-radius:8px;text-decoration:none" target="_blank" rel="noopener" href="https://wa.me/{% if c.whatsapp %}{{ c.whatsapp|replace('+','')|replace(' ','')|replace('-','') }}{% endif %}?text={{ ((c.name or '') ~ ', ваш личный кабинет: ' ~ portal_url)|urlencode }}">🟢 WhatsApp</a>
+        <a class="ghost" style="display:inline-block;padding:6px 10px;border:1px solid var(--line);border-radius:8px;text-decoration:none" href="sms:{% if c.phone %}{{ c.phone }}{% endif %}?body={{ ((c.name or '') ~ ', ваш личный кабинет: ' ~ portal_url)|urlencode }}">✉ SMS</a>
+      </div>{% endif %}
+      <div style="margin:12px 0;padding:10px;border:1px solid var(--line);border-radius:8px">
+        <p class="mute" style="margin:0 0 4px">Постоянный код входа (не истекает): <b style="font-size:16px;letter-spacing:1px">{{ portal_code }}</b></p>
+        <p class="mute" style="margin:0">Клиент открывает <b>адрес программы + /c</b> и вводит код. Код можно передать в письме или мессенджере вместо ссылки.</p>
+        <form method="post" action="{{ url_for('client_portal_code', cid=c.id) }}" style="margin-top:6px" onsubmit="return confirm('Выпустить новый код? Старый код перестанет работать.')"><button class="ghost" style="color:var(--ink)">Новый код входа</button></form>
+      </div>
+      <div style="margin:12px 0">
+        <p class="mute" style="margin:0 0 4px">Сотрудники клиента (свой код входа, те же заказы):</p>
+        {% if portal_users %}<table>{% for u in portal_users %}<tr><td>{{ u.name }}</td><td class="mute">{{ u.role or '—' }}</td><td><b>{{ u.code }}</b></td><td><form method="post" action="{{ url_for('client_portal_user_delete', cid=c.id, uid=u.id) }}" onsubmit="return confirm('Закрыть доступ сотрудника?')"><button class="ghost" style="margin:0">✕</button></form></td></tr>{% endfor %}</table>{% endif %}
+        <form method="post" action="{{ url_for('client_portal_user_add', cid=c.id) }}" class="row" style="margin-top:6px"><input name="name" placeholder="Имя сотрудника" required><input name="role" placeholder="Должность"><button class="ghost" style="color:var(--ink);flex:none">Добавить доступ</button></form>
+      </div>
+      {% if portal_stats %}<p class="mute" style="margin:8px 0 0">Открытий кабинета: {{ portal_stats.opens }} (за 30 дней: {{ portal_stats.opens30 }}){% if portal_stats.last %} · последнее действие: {{ portal_stats.last }}{% endif %}{% if portal_stats.pending %} · ждут одобрения работ: {{ portal_stats.pending }}{% if portal_stats.oldest %} (самая старая {{ portal_stats.oldest }} дн.){% endif %}{% endif %}</p>{% endif %}
       <form method="post" action="{{ url_for('client_portal_create', cid=c.id) }}"><button class="ghost" style="color:var(--ink)">{{ 'Показать ссылку' if portal_state == 'none' else ('Обновить ссылку' if portal_state == 'expired' else 'Обновить ссылку') }}</button></form></div>
     <form method="post" action="{{ url_for('client_delete', cid=c.id) }}" onsubmit="return confirm('Удалить клиента?')"><button class="ghost">Удалить клиента</button></form>
     {% if merge_targets %}<form method="post" action="{{ url_for('client_merge', cid=c.id) }}" onsubmit="return confirm('Объединить клиентов? Эта карточка будет удалена, заказы и письма перейдут к выбранному клиенту.')">
@@ -2117,6 +2133,7 @@ tick();setInterval(tick,1000);})();
     </div>{% endmacro %}
     {{ files(materials, 'material', 'Материалы заказа', 'Вложений пока нет.', mgr, mgr) }}
     {{ files(results, 'result', 'Выполненные работы', 'Готовых работ пока нет. После загрузки статус станет «На проверке».', mgr or o.status != 'Выполнен', can_delete_result) }}
+    {{ files(documents, 'document', 'Документы для клиента', 'Чеки, акты, договоры: клиент увидит их в кабинете в разделе «Документы».', mgr, mgr) }}
     {{ files(sources, 'source', 'Исходники для портфолио', 'Загрузите сюда фото готовой работы, скриншоты и тексты: из них агент соберёт портфолио.', True, True, 'cards') }}
     <div class="box taskbox collapsed" id="sec-tasks">
       <div class="fhead"><h2>Задачи</h2><span class="mute">Всего: {{ tasks|length }} · открыто: {{ tasks|selectattr('status','ne','Выполнена')|selectattr('status','ne','Отменена')|list|length }}</span></div>
@@ -2229,6 +2246,7 @@ tick();setInterval(tick,1000);})();
         </div>
       </div>
       {% if mgr and cl.notes %}<p class="cl-notes">{{ cl.notes }}</p>{% endif %}
+      {% if mgr and feedback %}<div style="margin-top:8px;padding:8px;border:1px solid var(--line);border-radius:8px"><b>Отзыв клиента:</b> {{ '★' * feedback.rating }}{{ '☆' * (5 - feedback.rating) }} <span class="mute">{{ feedback.created[:16] }}{% if feedback.author %} · {{ feedback.author }}{% endif %}</span>{% if feedback.text %}<p style="margin:4px 0 0;white-space:pre-wrap">{{ feedback.text }}</p>{% endif %}</div>{% endif %}
     </div>{% endif %}
     {% if mgr %}<details class="box paybox" id="paybox-{{ o.id }}">
       <summary><h2>💰 Оплата</h2><span class="mute paybox-summeta">{{ o.amount|money }} · оплачено {{ paid|money }} · остаток {{ (o.amount - paid)|money }}</span></summary>
@@ -2257,6 +2275,7 @@ tick();setInterval(tick,1000);})();
       <script>(function(){var d=document.getElementById('paybox-{{ o.id }}');if(!d)return;var k='paybox-{{ o.id }}';try{d.open=localStorage.getItem(k)!=='0';}catch(e){d.open=true;}d.addEventListener('toggle',function(){try{localStorage.setItem(k,d.open?'1':'0');}catch(e){}});})();</script>
     <details class="box foldbox docbox" id="docbox"><summary><h2>📄 Документы</h2><span class="mute">{{ o.quote_kind or 'КП' }} · {{ o.quote_status or 'Черновик' }}</span></summary>
       <div class="fold-body doclist">
+        {% if o.quote_client_status %}<p class="mute" style="margin:0 0 8px">Клиент в кабинете: {% if o.quote_client_status == 'approved' %}✅ согласовал состав работ и сумму{% if o.quote_client_at %} ({{ o.quote_client_at[:16] }}){% endif %}{% else %}✏️ просит изменить состав: {{ o.quote_client_note }}{% endif %}</p>{% endif %}
         <div class="docrow"><a class="docmain" href="{{ url_for('quote_page', oid=o.id) }}"><span class="docic">📄</span><span>{{ o.quote_kind or 'КП' }} {{ o.quote_no or '' }}<small>{{ o.quote_status or 'Черновик' }}</small></span></a><span class="docsub"><a href="{{ url_for('quote_pdf', oid=o.id) }}">PDF</a><a href="{{ url_for('quote_doc', oid=o.id) }}">Документ</a></span></div>
         <div class="docrow"><a class="docmain" href="{{ url_for('doc_tpl_page', oid=o.id, kind='contract') }}"><span class="docic">📝</span><span>Договор</span></a></div>
         <div class="docrow"><a class="docmain" href="{{ url_for('doc_tpl_page', oid=o.id, kind='act') }}"><span class="docic">✅</span><span>Акт</span></a><span class="docsub"><a href="{{ url_for('act_pdf', oid=o.id) }}">PDF</a></span></div>
